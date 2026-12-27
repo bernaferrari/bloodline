@@ -8,76 +8,17 @@ pub struct TrialFacts {
 }
 pub struct Branches {
     join_facts: Option<TrialFacts> = .None, replay_facts: Option<TrialFacts> = .None
-    left: str = "", right: str = "", counts: Vec<u64> = [], error: str = ""
-    merge: Snapshot = Snapshot {}, replay: Snapshot = Snapshot {}
-    forced: Snapshot = Snapshot {}, staged: Snapshot = Snapshot {}
-    blocked: str = ""
-}
-
-priv fn branch_tree(dest: Ref, source: Ref, local: Vec<Commit>, incoming: Vec<Commit>, base: Commit, join: bool, replay: bool, stage: bool) -> Snapshot {
-    let commits: Vec<Commit> = []
-    let tip = dest.id.clone()
-    let advance = !stage && !join && local.is_empty() && !incoming.is_empty()
-    if join {
-        tip = "future:merge"
-        commits.push(Commit { id: tip.clone(),parents: [dest.id.clone(),source.id.clone()],author: "",date: "",subject: merge_subject(Request { op: .Merge,id: source.id.clone(),reference: if source.kind == .Remote { "refs/remotes/${source.name}" } else { "refs/heads/${source.name}" } },dest.name) })
-    } else if advance { tip = source.id.clone() }
-    if replay && !local.is_empty() && !incoming.is_empty() {
-        tip = "future:${local[0].id}"
-        for i in 0..local.len() {
-            let row = local[i].clone()
-            row.id = "future:${row.id}"
-            row.parents = [if i+1 == local.len() { source.id.clone() } else { "future:${local[i+1].id}" }]
-            commits.push(move row)
-        }
-    } else {
-        for c in local { commits.push(c.clone()) }
-    }
-    if !stage { for c in incoming { commits.push(c.clone()) } }
-    commits.push(base.clone())
-    for c in mut commits {
-        if c.id == tip { c.label = dest.name.clone() }
-        if c.id == source.id && !stage { c.label = if c.id == tip { "${dest.name}  ·  ${source.name}" } else { source.name.clone() } }
-    }
-    // A side branch can fork before the merge base. Keep the original
-    // parent IDs on the rows but stop those rails at the displayed slice.
-    let visible: Set<str> = Set.new()
-    for c in commits { visible.insert(c.id.clone()) }
-    let slice: Vec<Commit> = []
-    for c in commits {
-        let inside: Vec<str> = []
-        for parent in c.parents { if visible.contains(parent) { inside.push(parent.clone()) } }
-        slice.push(Commit { id: c.id.clone(),parents: move inside,author: "",subject: "",date: "" })
-    }
-    let (lanes,columns) = graph(slice)
-    // Keep the incoming branch green when it moves under a replayed line.
-    for i in 0..commits.len() {
-        if commits[i].id == source.id && !stage {
-            for j in i..commits.len()-1 {
-                if !replay && !advance { break }
-                if lanes[j].lane == 0 {
-                    lanes[j].color = 1
-                    for e in mut lanes[j].edges { if e.color == 0 { e.color = 1 } }
-                }
-            }
-            break
-        }
-    }
-    Snapshot { commits: move commits,head: move tip,branch: dest.name.clone(),lanes: move lanes,columns }
+    left: str = "", right: str = "", counts: Vec<u64> = [], error: str = "", blocked: str = ""
+    // Newest first. The base is present once the comparison has arrived.
+    ours: Vec<Commit> = [], theirs: Vec<Commit> = [], base: Option<Commit> = .None
 }
 
 pub fn branches(left: Ref, right: Ref, a: Vec<Commit>, b: Vec<Commit>, base: Commit, directed: bool, counts: Vec<u64>) -> Branches {
-    let result = Branches { left: left.id.clone(),right: right.id.clone(),counts: counts.clone() }
-    result.merge = branch_tree(left,right,a,b,base,!a.is_empty() && !b.is_empty(),false,false)
-    if a.is_empty() && !b.is_empty() { result.forced = branch_tree(left,right,a,b,base,true,false,false) }
-    result.staged = branch_tree(left,right,a,b,base,false,false,true)
+    let result = Branches { left: left.id.clone(),right: right.id.clone(),counts: counts.clone(),ours: a.clone(),theirs: b.clone(),base: .Some(base.clone()) }
     let local = if directed { b } else { a }
     if counts[if directed { 1u64 } else { 0u64 }] > 60 { result.blocked = "Rebase supports up to 60 local commits." }
     for c in local {
-        if c.parents.len() != 1 { result.blocked = "This range includes a merge or root. Choose Merge to preserve its history."; break }
-    }
-    if result.blocked == "" {
-        result.replay = if directed { branch_tree(right,left,b,a,base,false,true,false) } else { branch_tree(left,right,a,b,base,false,true,false) }
+        if c.parents.len() != 1 { result.blocked = "This range includes a merge or root. Merge keeps its history."; break }
     }
     move result
 }

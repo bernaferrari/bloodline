@@ -48,23 +48,16 @@ priv fn workspace_view(a: App, mut v: ui.View<Msg>) {
             let edge = if framed { FRAME_RIGHT } else { 0.0f32 }
             // Neighbouring panes overlap by their one-point borders.
             v.row("body", ui.Box { h: .Fill, gap: if framed { -1.0 } else { 0.0 }, pad: ui.Insets { top: if framed { FRAME_TOP } else { 0.0 }, right: edge }, style: surface(mut v, if framed { NAV } else { BG }) }) { mut v =>
-                if a.form == .Integration {
-                    let side = if width>=1530.0 && !a.studio.editing && a.plan.is_none() { nav } else { 0.0f32 }
-                    if side>0.0 { sidebar(a,mut v,side) }
-                    let room = width-side
-                    if !a.studio.editing && a.plan.is_none() && eligible(a,a.studio.peer) && a.repo.branch != "" {
-                        studio(a,mut v,room)
-                        return
-                    }
-                    let graph = if a.studio.editing && a.plan.is_none() { std.num.clamp(room-920.0,204.0f32,480.0f32) } else { std.num.min(room*0.315,470.0f32) }
+                if a.form == .Integration && !a.modal() {
+                    let graph = if a.studio.editing && a.plan.is_none() { std.num.clamp(width-920.0,204.0f32,480.0f32) } else { std.num.min(width*0.315,470.0f32) }
                     if a.studio.editing && a.plan.is_none() && a.studio.todo_stamp=="" && !a.studio.show_now && eligible(a,a.studio.peer) {
                         draft_history(a,mut v,graph)
                     } else { live_history(a,mut v,graph) }
                     rule(mut v,"seam",true)
-                    if a.plan.is_none() { studio(a,mut v,room-graph-1.0); return }
+                    if a.plan.is_none() { studio(a,mut v,width-graph-1.0); return }
                     let chart = if !a.wide && width>=1220.0 && a.plan is .Some(p) && p.projection.is_some() { width*0.275 } else { 0.0f32 }
                     if chart>0.0 { outcomes(a,mut v,chart); rule(mut v,"between",true) }
-                    inspector(a,mut v,room-graph-chart-2.0)
+                    inspector(a,mut v,width-graph-chart-2.0)
                     return
                 }
                 if a.plan is .Some(p) && p.pick is .Some(result) && a.form == .Operation && !a.wide {
@@ -196,7 +189,7 @@ priv fn route(mut a: App, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg
         cmds.focus(draft_key(a))
     } else if msg is .ComposeJoin && !a.locked && a.plan.is_none() {
         a.act(.ComposeJoin)
-        cmds.focus(ui.key("root").child("app").child("body").child("studio").child("sheet").child("modes").child("subject"))
+        cmds.focus(dialog_key().child("outcomes").child("content").child("details").child("subject"))
     } else if msg is .Join(.Verb(i,.Reword)) && !a.locked && a.plan.is_none() {
         a.act(.Join(.Verb(i,.Reword)))
         cmds.focus(ui.key("root").child("app").child("body").child("studio").child("sheet").child("steps").index(i).child("message"))

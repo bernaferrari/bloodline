@@ -12,7 +12,7 @@ Native, small and fast. Written entirely in [Blood](https://github.com/anomalyco
 
 </div>
 
-<img src="docs/images/history.webp" alt="The Bloodline window. Branches on the left, and a commit graph with coloured lines, author initials and branch labels. A small green gecko sits on the current commit.">
+<img src="docs/images/history.webp" alt="The Bloodline window in Crimson. Branches and a small calendar of ruby tiles on the left, and a commit graph with coloured lines, author initials and branch labels. A small red gecko sits on the current commit.">
 
 The gecko marks where you are. When you commit or switch, it climbs to the new place.
 
@@ -28,13 +28,13 @@ It isn't only for show. Pick a merge and trace its parents, and everything that 
 
 ## Merge or rebase? Look at both
 
-Most clients ask you to choose, then show you the result. Bloodline tries both in the background, without touching your files, and draws the two histories next to the one you have now. It also tells you if either would conflict, and whether you end up with the same files.
+Most clients ask you to choose, then show you the result. Bloodline tries merge, rebase and squash in the background, without touching your files, and draws all three next to the history you have now. It tells you if any of them would conflict, and whether you end up with the same files. Pick one, and your commits slide into their new places.
 
-<img src="docs/images/merge.webp" alt="Three columns named Now, Merge and Rebase, each with its own commit graph. Both options report no conflicts, and a line below says: Same files either way. Merge keeps the original commits. Rebase rewrites them.">
+<img src="docs/images/merge.webp" alt="A dialog titled Merge main into feature/soil-moisture. Next to a panel named Now are three cards: Keep both histories, Make one straight history, and Bring it in as one commit. Each lists the commits as they would end up, reports no overlapping changes, and says what it adds or rewrites.">
 
 Before anything changes, you see the exact Git command, the graph before and after, and every file it touches.
 
-<img src="docs/images/preview.webp" alt="A merge preview with the resulting commit graph on the left, small diagrams of the current and expected history in the middle, and the changed files on the right.">
+<img src="docs/images/preview.webp" alt="The review of a merge. The resulting commit graph is on the left, the card for the chosen outcome in the middle, and the exact Git command and changed files on the right.">
 
 ## Rebase without holding your breath
 
@@ -56,14 +56,16 @@ Search every file as it is today, or every change ever made to it.
 
 ## Three moods
 
+The pictures above use **Crimson**, with ruby tiles for the days you committed. There are two more.
+
 <table>
 <tr>
-<td width="50%"><img src="docs/images/crimson.webp" alt="The Crimson theme, near-black with red accents and a small calendar of ruby tiles."></td>
+<td width="50%"><img src="docs/images/violet.webp" alt="The Violet theme, dark blue-grey with soft violet accents."></td>
 <td width="50%"><img src="docs/images/light.webp" alt="The Light theme."></td>
 </tr>
 <tr>
-<td align="center"><b>Crimson</b>, with ruby tiles for the days you committed</td>
-<td align="center"><b>Light</b>. The pictures above use <b>Violet</b></td>
+<td align="center"><b>Violet</b>, the default</td>
+<td align="center"><b>Light</b></td>
 </tr>
 </table>
 

@@ -25,7 +25,7 @@ namespace lizard
     Origins(OriginAction)
     CompareTips(CompareAction), FilterTips(str), ReviewNoteText(str), CopyNotes
     Bookmark(str,str,bool), OpenBookmark(str,str), Mark(u64,str,bool), Selection(SelectionAction)
-    ComposeJoin, JoinSubject(str), InspectResult(u64), FollowCommit(str,u64), PinBranch(str), Orbit(Orbit), Join(Join), TimelineView(bool), Alternative, Cherry(bool), CherryParent(u64), CherryCycle(bool), CherryBatch, CherryRemove(u64), CherryMove(u64,bool), Reword(u64,str), RebaseDrag(u64)
+    ComposeJoin, JoinSubject(str), InspectResult(u64), FollowCommit(str,u64), Orbit(Orbit), Join(Join), TimelineView(bool), Alternative, Cherry(bool), CherryParent(u64), CherryCycle(bool), CherryBatch, CherryRemove(u64), CherryMove(u64,bool), Reword(u64,str), RebaseDrag(u64)
     Group, ToggleGroup(u64), PreviewGroup, TrustGroup, ApplyGroup
     Summarize, External(bool)
     Inbox, InspectRequest(u64), Decide(bool)
@@ -511,7 +511,6 @@ pub fn App.act(mut a: App, move msg: Msg) {
             a.join_action(.Choice(choice))
             a.studio.pin = if a.studio.pin == id { "" } else { id.clone() }
         }
-        .PinBranch(id) => if a.form == .Integration { a.studio.pin = if a.studio.pin == id { "" } else { id.clone() } }
         .Join(op) => a.join_action(op)
         .CherryBatch => if a.choosing_pick() { a.toggle_batch() }
         .CherryRemove(i) => if a.choosing_pick() { a.remove_pick(i) }

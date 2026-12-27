@@ -2,7 +2,7 @@ namespace lizard
 
 // The same vertical rail represents draft replays and verified cherry-picks.
 // Only a rebase row can focus an editor step. No node is a Git selection.
-priv fn result_rail(mut v: ui.View<Msg>, rows: Vec<lizard.core.ResultRow>, w: f32, focus: Option<u64>) {
+priv fn result_rail(mut v: ui.View<Msg>, palette: Palette, rows: Vec<lizard.core.ResultRow>, w: f32, focus: Option<u64>) {
     v.scroll("result-rail",ui.Box { h: .Fill }) { mut v =>
         for i in 0..rows.len() {
             let item = rows[i]
@@ -14,24 +14,25 @@ priv fn result_rail(mut v: ui.View<Msg>, rows: Vec<lizard.core.ResultRow>, w: f3
             let style = if item.role == .Replay { clickable(mut v,active,7.0) } else { surface(mut v,BG) }
             v.row_ix(i,ui.Box { align: .Center,gap: 8.0,h: .Fixed(56.0),pad: ui.Insets.xy(8.0,0.0),style }) { mut v =>
                 if item.role == .Replay { v.on_click(.Join(.Focus(item.source))) }
+                let tone = if existing { palette.dim } else if blocked { GOLD } else if staged { palette.added } else { palette.accent }
                 v.canvas_static("node",ui.Size { w: 24.0,h: 56.0 }) { mut c =>
-                    if i>0 { c.line(pt(12.0,0.0),pt(12.0,28.0),stroke(ink,2.0)) }
+                    if i>0 { c.line(pt(12.0,0.0),pt(12.0,28.0),stroke(tone,2.0)) }
                     if i+1<rows.len() {
-                        let below = if rows[i+1].role == .Existing { DIM } else { ink }
+                        let below = if rows[i+1].role == .Existing { palette.dim } else { tone }
                         c.line(pt(12.0,28.0),pt(12.0,56.0),stroke(below,2.0))
                     }
-                    let bg = if active { SELECTED } else { BG }
-                    if existing { dot(mut c,12.0,28.0,4.5,ink) }
+                    let bg = if active { palette.selected } else { palette.bg }
+                    if existing { dot(mut c,12.0,28.0,4.5,tone) }
                     else {
                         dot(mut c,12.0,28.0,8.0,bg)
                         if staged || blocked {
                             for j in 0..6u64 {
                                 let start = j.to_f32()*1.047198
-                                c.arc(pt(12.0,28.0),6.0,start,start+0.65,stroke(ink,2.0))
+                                c.arc(pt(12.0,28.0),6.0,start,start+0.65,stroke(tone,2.0))
                             }
                         } else {
-                            c.arc(pt(12.0,28.0),6.0,0.0,6.283185,stroke(ink,2.2))
-                            if i==0 || active { dot(mut c,12.0,28.0,2.8,ink) }
+                            c.arc(pt(12.0,28.0),6.0,0.0,6.283185,stroke(tone,2.2))
+                            if i==0 || active { dot(mut c,12.0,28.0,2.8,tone) }
                         }
                     }
                 }
@@ -68,7 +69,7 @@ priv fn pick_history(a: App, mut v: ui.View<Msg>, w: f32, p: lizard.core.Plan, r
         branch_name(mut v,"dest",p.branch,ACCENT,w-80.0)
         if request.mainline is .Some(m) { mono(mut v,"parent","From parent ${m.number}   ${lizard.core.short(m.id)}",12.0,SOFT) }
         rule(mut v,"before",false)
-        result_rail(mut v,rows,w,.None)
+        result_rail(mut v,colors(a),rows,w,.None)
         rule(mut v,"line",false)
         if conflict {
             let file = result.conflicts[0]
@@ -118,7 +119,7 @@ priv fn draft_history(a: App, mut v: ui.View<Msg>, w: f32) {
         }
         branch_name(mut v,"name",current.name,ACCENT,w-63.0)
         rule(mut v,"start",false)
-        result_rail(mut v,rows,w-4.0,.Some(if dropped { std.u64.MAX } else { active }))
+        result_rail(mut v,colors(a),rows,w-4.0,.Some(if dropped { std.u64.MAX } else { active }))
         rule(mut v,"end",false)
         let label = if dropped { "Omitted   ${lizard.core.short(s.steps[s.cursor].id)}" } else { "${if s.steps.len()==1 { "1 step" } else { "${s.steps.len()} steps" }}   →   ${commit_count(count)}" }
         txt(mut v,"steps",label,12.5,if dropped { GOLD } else { SOFT })

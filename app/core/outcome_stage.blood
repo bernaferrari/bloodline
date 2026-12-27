@@ -1,0 +1,99 @@
+namespace lizard.core
+
+// The history after a choice, one commit per row and oldest first. A commit
+// keeps its key wherever it lands, so a view can move it there.
+@derive(Copy,Eq) pub enum StageInk { Base, Target, Source, Copied, Join, Draft, Earlier(bool) }
+@derive(Eq) pub struct StageRow { key: str, title: str, ink: StageInk, lane: u64 = 0, branch: str = "", id: str = "" }
+@derive(Copy,Eq) pub enum StageShape { Now, Join, Advance, Replay, Draft }
+
+// Two branches and the commit they share. Lists are newest first and can be
+// shorter than their counts.
+pub struct Fork {
+    dest: str, source: str, local: Vec<Commit>, incoming: Vec<Commit>, base: Commit, ahead: u64, behind: u64
+}
+
+priv fn Fork.series(f: Fork, mut rows: Vec<StageRow>, incoming: bool, lane: u64, ink: StageInk, branch: str) {
+    let commits = if incoming { f.incoming.clone() } else { f.local.clone() }
+    let total = if incoming { f.behind } else { f.ahead }
+    let shown = std.num.min(2u64,commits.len())
+    if total > shown {
+        let n = total-shown
+        rows.push(StageRow { key: if incoming { "earlier-source" } else { "earlier-target" },title: if n == 1 { "1 earlier commit" } else { "$n earlier commits" },ink: .Earlier(incoming),lane })
+    }
+    for i in 0..shown {
+        let c = commits[shown-1-i]
+        rows.push(StageRow { key: c.id.clone(),title: c.subject.clone(),ink,lane,id: c.id.clone() })
+    }
+    let n = rows.len()
+    if total > 0 && n > 0 { rows[n-1].branch = branch.clone() }
+}
+
+pub fn Fork.stage(f: Fork, shape: StageShape) -> Vec<StageRow> {
+    let rows: Vec<StageRow> = [StageRow { key: "base",title: f.base.subject.clone(),ink: .Base,id: f.base.id.clone() }]
+    if shape == .Advance || shape == .Replay {
+        f.series(mut rows,true,0,.Source,if f.ahead == 0 { f.dest.clone() } else { f.source.clone() })
+        f.series(mut rows,false,0,.Copied,f.dest)
+        return move rows
+    }
+    if f.ahead == 0 { rows[0].branch = f.dest.clone() }
+    f.series(mut rows,false,0,.Target,f.dest)
+    if shape == .Draft {
+        rows.push(StageRow { key: "result",title: "All of ${f.source}, as one commit",ink: .Draft })
+        return move rows
+    }
+    f.series(mut rows,true,1,.Source,f.source)
+    if shape == .Join {
+        for row in mut rows { if row.lane == 0 { row.branch = "" } }
+        rows.push(StageRow { key: "result",title: "Joining commit",ink: .Join,branch: f.dest.clone() })
+    }
+    move rows
+}
+
+// The row each line comes from. The first is the row directly below on the
+// same lane; a joining commit also reaches the other branch's tip.
+pub fn stage_parents(rows: Vec<StageRow>, i: u64) -> Vec<u64> {
+    let found: Vec<u64> = []
+    if i == 0 || i >= rows.len() { return move found }
+    let own = 0u64
+    let side = 0u64
+    for j in 1..i {
+        if rows[j].lane == rows[i].lane { own = j }
+        if rows[j].lane == 1 { side = j }
+    }
+    found.push(own)
+    if rows[i].ink == .Join && side > 0 { found.push(side) }
+    move found
+}
+
+priv fn stage_commit(id: str) -> Commit { Commit { id: id.clone(),parents: [],author: "",date: "",subject: "Do $id" } }
+priv fn stage_demo(ahead: u64, behind: u64) -> Fork {
+    let local: Vec<Commit> = []
+    let incoming: Vec<Commit> = []
+    for i in 0..ahead { local.push(stage_commit("l$i")) }
+    for i in 0..behind { incoming.push(stage_commit("i$i")) }
+    Fork { dest: "topic",source: "main",local: move local,incoming: move incoming,base: stage_commit("base"),ahead,behind }
+}
+
+test "every outcome keeps each commit's identity and names the branch that moves" {
+    let f = stage_demo(4,3)
+    let now = f.stage(.Now)
+    assert now.len() == 7 && now[0].key == "base" && now[3].key == "l0" && now[3].branch == "topic"
+    assert now[1].title == "2 earlier commits" && now[4].title == "1 earlier commit"
+    assert now[6].key == "i0" && now[6].lane == 1 && now[6].branch == "main"
+    let join = f.stage(.Join)
+    assert join.len() == 8 && join[7].ink == .Join && join[7].branch == "topic" && join[3].branch == ""
+    assert stage_parents(join,7) == [3u64,6]
+    assert stage_parents(join,4) == [0u64]
+    let replay = f.stage(.Replay)
+    assert replay.len() == 7 && replay[3].branch == "main" && replay[6].key == "l0" && replay[6].ink == .Copied && replay[6].branch == "topic"
+    let draft = f.stage(.Draft)
+    assert draft.len() == 5 && draft[4].ink == .Draft && draft[3].branch == "topic"
+}
+
+test "a branch with nothing of its own moves forward without a joining commit" {
+    let f = stage_demo(0,2)
+    let after = f.stage(.Advance)
+    assert after.len() == 3 && after[2].key == "i0" && after[2].branch == "topic" && after[2].lane == 0
+    assert f.stage(.Now)[0].branch == "topic"
+    assert stage_parents(f.stage(.Join),3) == [0u64,2]
+}

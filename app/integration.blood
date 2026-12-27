@@ -1,7 +1,7 @@
 namespace lizard
 
 @derive(Copy,Eq) pub enum Join {
-    Open, Tip(u64), Branch(u64), Graph(u64), Drop(u64,u64), Cycle(bool), Choice(u64), Preview, Edit, Back
+    Open, Branch(u64), Graph(u64), Drop(u64,u64), Cycle(bool), Choice(u64), Preview, Edit, Back
     FoldReview, ToggleFold(u64), ApplyFolds, DraftUndo(bool)
     Reverse, Restore, Pause(u64), Focus(u64), Move(u64,i64), Verb(u64,lizard.core.ReplayVerb), Switch
 }
@@ -11,7 +11,7 @@ pub struct Studio {
     todo_stamp: str = "", todo_branch: str = ""
     join_message: str = "", typing: bool = false, inspect_files: bool = false
     trees: lizard.core.Branches = lizard.core.Branches {}, pin: str = ""
-    after: bool = false, future: lizard.core.Snapshot = lizard.core.Snapshot {}
+    plays: Vec<u64> = [], after: bool = false, future: lizard.core.Snapshot = lizard.core.Snapshot {}
     offset: i64 = 0, peer: u64 = std.u64.MAX, choice: u64 = 0, editing: bool = false, cursor: u64 = 0
     steps: Vec<lizard.core.ReplayStep> = [], original: Vec<lizard.core.ReplayStep> = []
     source: u64 = std.u64.MAX, target: u64 = std.u64.MAX
@@ -123,12 +123,6 @@ pub fn App.join_action(mut a: App, op: Join) {
     let (checkout,r) = a.pair(a.studio.choice == 1)
     let switch = checkout.name != a.repo.branch
     match op {
-        .Tip(i) => if i < a.repo.commits.len() && !a.studio.editing {
-            for j in 0..a.repo.refs.len() {
-                let ref = a.repo.refs[j]
-                if eligible(a,j) && ref.name == a.repo.commits[i].label && ref.id == a.repo.commits[i].id { a.pick_peer(j); break }
-            }
-        }
         .Open | .Branch(_) | .Graph(_) | .Drop(_,_) => {}
         .Cycle(next) => {
             let len = a.repo.refs.len()
@@ -137,7 +131,10 @@ pub fn App.join_action(mut a: App, op: Join) {
                 if eligible(a,index) { a.pick_peer(index); return }
             }
         }
-        .Choice(i) => if i < 5 { a.studio.choice = i; a.studio.editing = false; a.studio.typing = false; a.error = "" }
+        .Choice(i) => if i < 5 {
+            // Choosing a card plays its history again.
+            if i != a.studio.choice { a.studio.plays.push(i) }
+            a.studio.choice = i; a.studio.editing = false; a.studio.typing = false; a.error = "" }
         .Reverse => {
             if !a.busy { a.ticket += 1 }
             a.studio.join_message = ""
@@ -233,6 +230,11 @@ pub fn App.refresh_join(mut a: App, move next: lizard.core.Snapshot) {
     if changed { a.notice = "Graph refreshed. Review the latest branches before applying." }
 }
 
+// The three histories on offer. Fast-forward and an explicit joining commit
+// are variants of the first.
+const OUTCOMES: [u64;3] = [0,1,4]
+pub fn outcome_slot(choice: u64) -> u64 { match choice { 1 => 1u64, 4 => 2u64, _ => 0u64 } }
+
 priv fn studio_keys(a: App, mut v: ui.View<Msg>) {
     let none = ui.Mods {}
     if a.studio.folds.is_some() { v.key(.Enter,none,.Join(.ApplyFolds)); return }
@@ -259,11 +261,12 @@ priv fn studio_keys(a: App, mut v: ui.View<Msg>) {
     }
     v.key(.Up,none,.Join(.Cycle(false)))
     v.key(.Down,none,.Join(.Cycle(true)))
-    v.key(.Left,none,.Join(.Choice(0)))
-    v.key(.Right,none,.Join(.Choice(1)))
+    let at = outcome_slot(a.studio.choice)
+    v.key(.Left,none,.Join(.Choice(OUTCOMES[(at+2)%3])))
+    v.key(.Right,none,.Join(.Choice(OUTCOMES[(at+1)%3])))
     v.key(.Char { ch: 'x' },none,.Join(.Reverse))
     v.key(.Char { ch: 'e' },none,.Join(.Edit))
-    for i in 0..5u64 { v.key(.Char { ch: '1'+i.to_u32() },none,.Join(.Choice(i))) }
+    for i in 0..3u64 { v.key(.Char { ch: '1'+i.to_u32() },none,.Join(.Choice(OUTCOMES[i]))) }
 }
 
 

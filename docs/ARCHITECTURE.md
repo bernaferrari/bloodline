@@ -22,7 +22,8 @@ Every path and command on this page is relative to the `app/` folder.
 | `state.blood`, `replies.blood`, `commands.blood`, `bindings.blood`, `navigation.blood`, `changes.blood`, `tabs.blood`, `draft.blood`, `graph_search.blood`, `integration.blood` | Message reduction, selection, navigation, forms and modal state |
 | `core/outcome_rows.blood`, `views/result_history.blood` | Render first-parent cherry-pick outcomes and the live rebase draft from typed data. |
 | `git/desktop_tools.blood`, `desktop.blood` | Launch independent windows, TextEdit and FileMerge through Blood processes. Register Orbit’s material with Blood UI. |
-| `git/branches.blood`, `core/branch_preview.blood`, `views/branch_preview.blood` | Read two pinned histories and show their alternative shapes before a Git trial. |
+| `git/branches.blood`, `core/branch_preview.blood` | Read two pinned histories and explain why a rebase is unavailable. |
+| `core/outcome_stage.blood`, `views/outcome_picker.blood` | Turn those histories into rows for merge, rebase and squash, and draw the dialog that compares them. |
 | `core/future.blood`, `views/live_history.blood`, `views/outcomes.blood` | Project reviewed actions onto loaded history and display the current and expected graph. Projected rows never become action targets. |
 | `core/bloodline.blood`, `git/impact.blood`, `bloodline.blood`, `views/bloodline.blood`, `views/glass.blood` | 3D projection and ancestry, camera and playback state, scene controls and Metal material |
 | `views/` | Native presentation, stable keys, focus, hit targets and input routing |

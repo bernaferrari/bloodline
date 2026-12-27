@@ -105,12 +105,11 @@ test "forecast requires both tips and a finished trial and selects by identity" 
     assert forecast(s,future_plan(r,shape)).commits.is_empty()
 }
 
-test "branch preview stops side rails at the displayed range and explains non-linear rebase" {
+test "branch comparison keeps both ranges and explains a non-linear rebase" {
     let s = future_sample()
     s.commits[0].parents.push("side")
     let side = Commit { id: "side",parents: ["earlier"],author: "Al",date: "",subject: "Other fork" }
     let pair = branches(s.refs[0],s.refs[1],[s.commits[0].clone(),s.commits[1].clone(),s.commits[2].clone(),side],[s.commits[3].clone()],s.commits[4],false,[4,1])
-    assert pair.blocked != "" && pair.replay.commits.is_empty()
-    assert pair.merge.commits[4].parents == ["earlier"]
-    assert pair.merge.lanes[pair.merge.lanes.len()-1].edges.is_empty()
+    assert pair.blocked != "" && pair.ours.len() == 4 && pair.theirs.len() == 1
+    assert pair.base is .Some(c) && c.id == s.commits[4].id
 }

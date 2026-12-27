@@ -1,0 +1,419 @@
+namespace lizard
+
+// Choosing how two branches come together is choosing a picture: the history
+// now, beside the three it can become. Nothing here changes the repository.
+priv const STAGE_ROW: f32 = 34.0
+priv const STAGE_RAIL: f32 = 46.0
+
+priv struct OutcomeCopy { title: str, tagline: str, explainer: str, term: str }
+priv fn outcome_copy(slot: u64) -> OutcomeCopy {
+    match slot {
+        1 => OutcomeCopy { title: "Make one straight history",term: "rebase"
+            tagline: "Your commits are replayed on top, as if you started from the latest work."
+            explainer: "Your branch’s own commits are made again after the incoming work, giving one tidy line. They become new commits, so avoid this if someone else already has them." }
+        2 => OutcomeCopy { title: "Bring it in as one commit",term: "squash"
+            tagline: "Stage the incoming changes together. Your branch stays in place until you commit."
+            explainer: "Review the combined changes in Changes and write one commit message. The source branch keeps its individual commits." }
+        _ => OutcomeCopy { title: "Keep both histories",term: "merge"
+            tagline: "Everything stays as it was. One new commit joins the two lines."
+            explainer: "Both histories stay intact. A joining commit ties them together, so you can always trace where work came from. This is the safest choice when other people already have these commits." }
+    }
+}
+
+priv fn App.fork(a: App, rebase: bool) -> Option<lizard.core.Fork> {
+    let t = a.studio.trees
+    let .Some(base) = t.base else { return .None }
+    if t.counts.len() != 2 { return .None }
+    let (dest,other) = a.pair(rebase)
+    let swap = rebase && a.studio.directed()
+    .Some(lizard.core.Fork { dest: dest.name.clone(),source: other.name.clone(),base: base.clone()
+        local: if swap { t.theirs.clone() } else { t.ours.clone() },incoming: if swap { t.ours.clone() } else { t.theirs.clone() }
+        ahead: t.counts[if swap { 1u64 } else { 0u64 }],behind: t.counts[if swap { 0u64 } else { 1u64 }] })
+}
+
+priv fn outcome_shape(f: lizard.core.Fork, choice: u64) -> lizard.core.StageShape {
+    if choice == 1 { return .Replay }
+    if choice == 4 { return .Draft }
+    if choice == 3 || f.ahead > 0 { .Join } else { .Advance }
+}
+
+// Every card shares one height, so a commit can be followed across them.
+priv fn App.stage_rows(a: App) -> u64 {
+    let .Some(f) = a.fork(false) else { return 6 }
+    std.num.max(f.stage(.Now).len(),f.stage(outcome_shape(f,if outcome_slot(a.studio.choice) == 0 { a.studio.choice } else { 0 })).len())
+}
+
+priv fn App.nothing_new(a: App) -> bool {
+    if a.fork(false) is .Some(f) { f.behind == 0 } else { false }
+}
+
+// Two lines at most, broken between words. The second line is cut if needed.
+priv fn two_lines(mut v: ui.View<Msg>, raw: str, width: f32) -> (str,str) {
+    let f = ui.Font.sized(12.0,ui.FACE_MEDIUM)
+    let text = lizard.core.display(raw)
+    if v.measure_text(text,f) <= width { return (text,"") }
+    let split = 0u64
+    for i in 0..text.len() {
+        if text.byte(i) != 32 { continue }
+        if v.measure_text(text[0..i],f) > width { break }
+        split = i
+    }
+    if split == 0 { return (fit(mut v,text,width,12.0,ui.FACE_MEDIUM),"") }
+    let rest = text[split+1..text.len()].clone()
+    (text[0..split].clone(),fit(mut v,rest,width,12.0,ui.FACE_MEDIUM))
+}
+
+priv fn stage_ink(ink: lizard.core.StageInk, p: Palette) -> u32 {
+    match ink {
+        .Base => p.dim
+        .Source | .Earlier(true) => p.added
+        .Draft => GOLD
+        _ => p.accent
+    }
+}
+priv fn stage_x(lane: u64) -> f32 { if lane == 0 { 14.0 } else { 32.0 } }
+
+priv fn stage_y(count: u64, i: u64) -> f32 { (count-1-i).to_f32()*STAGE_ROW+STAGE_ROW*0.5 }
+
+// Lines curve where a branch splits off or joins, and run straight between.
+priv fn stage_lines(mut c: ui.canvas.Ctx, rows: Vec<lizard.core.StageRow>, count: u64, alpha: f32, p: Palette) {
+    for i in 1..rows.len() {
+        let parents = lizard.core.stage_parents(rows,i)
+        for n in 0..parents.len() {
+            let below = parents[n]
+            let ink = stage_ink(if n == 1 { rows[below].ink } else { rows[i].ink },p)
+            let st = ui.canvas.StrokeStyle { ink: ui.Color.from_rgb(ink,alpha),width: 2.0 }
+            let from = pt(stage_x(rows[i].lane),stage_y(count,i))
+            let to = pt(stage_x(rows[below].lane),stage_y(count,below))
+            if from.x == to.x { c.line(from,to,st); continue }
+            if from.x > to.x {
+                let bend = to.y-STAGE_ROW
+                c.line(from,pt(from.x,bend),st)
+                c.cubic_bezier(pt(from.x,bend),pt(from.x,bend+STAGE_ROW*0.6),pt(to.x,to.y-STAGE_ROW*0.4),to,st)
+            } else {
+                let bend = from.y+STAGE_ROW
+                c.cubic_bezier(from,pt(from.x,from.y+STAGE_ROW*0.4),pt(to.x,bend-STAGE_ROW*0.6),pt(to.x,bend),st)
+                c.line(pt(to.x,bend),to,st)
+            }
+        }
+    }
+}
+
+priv fn stage_chip(a: App, mut v: ui.View<Msg>, name: str, room: f32) {
+    let current = name == a.repo.branch
+    let parts: Vec<str> = name.split("/")
+    let label = fit(mut v,parts[parts.len()-1],room,11.0,ui.FACE_MEDIUM)
+    let style = v.style(ui.Style { radius: 9.0,bg: .Some(ui.Color.from_rgb(if current { ACCENT } else { GREEN },if current { 1.0 } else { 0.14 })) })
+    let ink = if current { ON_ACCENT } else { GREEN }
+    v.row("chip",ui.Box { w: .Hug,h: .Fixed(19.0),align: .Center,gap: 4.0,pad: ui.Insets.xy(7.0,0.0),style }) { mut v =>
+        icon(mut v,"branch","arrow.triangle.branch",9.0,ink)
+        txt(mut v,"name",label,11.0,ink)
+    }
+}
+
+// Each commit slides from its row now to its row in the result. New lines and
+// new commits fade in once the others are on their way.
+priv fn stage_tree(a: App, mut v: ui.View<Msg>, rows: Vec<lizard.core.StageRow>, from: Vec<lizard.core.StageRow>, count: u64, t: f32, w: f32, choice: Option<u64>) {
+    let palette = colors(a)
+    v.stack("stage",ui.Box { w: .Fixed(w),h: .Fixed(count.to_f32()*STAGE_ROW) }) { mut v =>
+        v.canvas_static("lines",ui.Size { w,h: count.to_f32()*STAGE_ROW }) { mut c =>
+            for i in 1..count { c.line(pt(0.0,i.to_f32()*STAGE_ROW),pt(w,i.to_f32()*STAGE_ROW),ui.canvas.StrokeStyle { ink: ui.Color.from_rgb(palette.dim,0.07),width: 1.0 }) }
+            if t < 0.5 { stage_lines(mut c,from,count,1.0-t*2.0,palette) }
+            if t > 0.3 { stage_lines(mut c,rows,count,ramp(t,0.3,1.0),palette) }
+        }
+        v.decorative()
+        for i in 0..rows.len() {
+            let row = rows[i]
+            let old: Option<u64> = .None
+            for j in 0..from.len() { if from[j].key == row.key { old = .Some(j); break } }
+            // Commits leave one after another so crossing rows stay readable.
+            let late = i.to_f32()*0.035
+            let go = ramp(t,late,0.7+late)
+            let to = (count-1-i).to_f32()*STAGE_ROW
+            let y = if old is .Some(j) { (count-1-j).to_f32()*STAGE_ROW*(1.0-go)+to*go } else { to }
+            let x = if old is .Some(j) { stage_x(from[j].lane)*(1.0-go)+stage_x(row.lane)*go } else { stage_x(row.lane) }
+            // Incoming commits dim while yours pass over them.
+            let crossing = row.ink == .Source || row.ink == .Earlier(true)
+            let shown = if old is .Some(j) { if crossing && j != i { 1.0-0.85*(1.0-(go*2.0-1.0)*(go*2.0-1.0)) } else { 1.0f32 } } else { ramp(t,0.5,1.0) }
+            v.col("at$i",ui.Box { w: .Fixed(w),h: .Hug,pad: ui.Insets { top: y,specified: true } }) { mut v =>
+                let pinned = row.id != "" && row.id == a.studio.pin
+                let fresh = row.ink == .Join || row.ink == .Draft
+                let bg = if pinned { color(SELECTED) } else if fresh { ui.Color.from_rgb(ACCENT,0.05) } else { ui.Color.clear() }
+                let style = v.style(ui.Style { opacity: shown,bg: .Some(bg),radius: 6.0 })
+                v.row("row",ui.Box { w: .Fixed(w),h: .Fixed(STAGE_ROW),align: .Center,gap: 6.0,style }) { mut v =>
+                    if choice is .Some(n) && row.id != "" { v.on_click(.FollowCommit(row.id.clone(),n)) }
+                    v.canvas_static("dot",ui.Size { w: STAGE_RAIL-6.0,h: STAGE_ROW }) { mut c =>
+                        let ink = stage_ink(row.ink,palette)
+                        let hollow = row.ink == .Copied || row.ink is .Earlier(_)
+                        dot(mut c,x,STAGE_ROW*0.5,if fresh { 6.0 } else { 4.8 },ink)
+                        if hollow { dot(mut c,x,STAGE_ROW*0.5,2.7,palette.panel) }
+                    }
+                    let note = match row.ink { .Join => "new",.Draft => "draft",.Copied => if row.branch == "" { "recreated" } else { "" },_ => "" }
+                    let room = w-STAGE_RAIL-(if note == "" { 4.0f32 } else if row.ink == .Copied { 76.0f32 } else { 48.0f32 })
+                    if row.branch != "" {
+                        let parts: Vec<str> = row.branch.split("/")
+                        let wide = std.num.min(76.0f32,v.measure_text(parts[parts.len()-1],ui.Font.sized(11.0,ui.FACE_MEDIUM)))
+                        stage_chip(a,mut v,row.branch,wide+1.0)
+                        room -= wide+(if std.os.target_os() == 1 { 37.0f32 } else { 21.0f32 })
+                    }
+                    let (first,second) = two_lines(mut v,if row.ink == .Join && a.studio.join_message.trim() != "" { a.studio.join_message.trim() } else { row.title.clone() },room)
+                    let ink = if row.ink is .Earlier(_) { DIM } else { INK }
+                    v.col("title",ui.Box { w: .Fixed(room),gap: 1.0 }) { mut v =>
+                        txt(mut v,"first",first,12.0,ink)
+                        if second != "" { txt(mut v,"second",second,12.0,ink) }
+                    }
+                    if note != "" { badge(mut v,"note",note,if row.ink == .Copied { SOFT } else if row.ink == .Draft { GOLD } else { ACCENT }) }
+                }
+            }
+        }
+    }
+}
+
+priv fn fact(mut v: ui.View<Msg>, key: str, text: str, ink: u32, w: f32) {
+    v.row(key,ui.Box { h: .Fixed(20.0),align: .Center,gap: 7.0 }) { mut v =>
+        txt(mut v,"mark",if ink == GREEN { "✓" } else if ink == GOLD { "!" } else { "•" },12.0,ink)
+        txt(mut v,"text",fit(mut v,text,w-20.0,12.0,ui.FACE_MEDIUM),12.0,ink)
+    }
+}
+
+priv fn outcome_card(a: App, mut v: ui.View<Msg>, choice: u64, w: f32, review: bool) {
+    let slot = outcome_slot(choice)
+    let copy = outcome_copy(slot)
+    let on = !review && outcome_slot(a.studio.choice) == slot
+    let rebase = slot == 1
+    let trees = a.studio.trees
+    let fork = a.fork(rebase)
+    let forward = fork is .Some(f) && f.ahead == 0 && choice != 3 && slot != 2
+    let inner = w-24.0
+    let count = a.stage_rows()
+    let edge = if on { ACCENT } else { LINE }
+    let style = v.style(ui.Style { radius: 12.0,clip_children: true,bg: .Some(if on { ui.Color.from_rgb(ACCENT,0.018) } else { ui.Color.clear() })
+        hover_bg: if review { .None } else { .Some(ui.Color.from_rgb(ACCENT,if on { 0.04 } else { 0.015 })) }
+        border: .Some(color(edge)),hover_border: if review || on { .None } else { .Some(color(BUTTON_HOVER)) },border_w: if on { 2.0 } else { 1.0 } })
+    v.col("card$slot",ui.Box { w: .Fixed(w),h: .Hug,pad: ui.Insets.all(12.0),style }) { mut v =>
+        if !review {
+            v.on_click(.Join(.Choice(choice)))
+            v.describe(if on { ui.SELECTED } else { 0u8 },"${copy.title}, git ${copy.term}")
+        }
+        v.row("head",ui.Box { h: .Fixed(24.0),align: .Center,gap: 8.0 }) { mut v =>
+            if !review {
+                let disc = v.style(ui.Style { radius: 10.0,bg: .Some(if on { color(ACCENT) } else { ui.Color.clear() }),border: .Some(color(if on { ACCENT } else { BUTTON_HOVER })),border_w: 1.0 })
+                v.row("disc",ui.Box { w: .Fixed(20.0),h: .Fixed(20.0),align: .Center,justify: .Center,style: disc }) { mut v =>
+                    v.text("n",if on { "✓" } else { "${slot+1}" },font(mut v,10.5,if on { ON_ACCENT } else { SOFT },ui.FACE_SEMIBOLD))
+                }
+            }
+            v.text("title",copy.title,font(mut v,13.0,INK,ui.FACE_SEMIBOLD))
+            v.space()
+            if slot == 0 && !review && w >= 260.0 { badge(mut v,"best","Recommended",ACCENT) }
+        }
+        v.spacer("a",.Hug,.Fixed(8.0))
+        let tagline = if forward { "You have no commits of your own here. Your branch moves forward to the latest work." } else { copy.tagline.clone() }
+        v.text_box("tagline",tagline,.Fixed(inner),.Fixed(32.0),font(mut v,12.0,SOFT,ui.FACE_REGULAR))
+        v.spacer("b",.Hug,.Fixed(8.0))
+        let stopped = if rebase { trees.blocked.clone() } else if choice == 2 && fork is .Some(f) && f.ahead > 0 { "The branches have diverged, so this one cannot simply move forward." } else { "" }
+        let height = count.to_f32()*STAGE_ROW
+        if fork is .Some(f) && stopped == "" {
+            // The first arrival plays once, then again each time it is chosen.
+            let turn = 1u64
+            for n in a.studio.plays { if outcome_slot(n) == slot { turn += 1 } }
+            let target = turn.to_f32()
+            let still = review || a.workspace.preferences.reduce_motion
+            let p = v.spring("play",target,ui.motion.DRIFT)
+            stage_tree(a,mut v,f.stage(outcome_shape(f,choice)),f.stage(.Now),count,if still { 1.0 } else { std.num.clamp(1.0-(target-p),0.0f32,1.0f32) },inner,if review { .None } else { .Some(choice) })
+        } else {
+            let _ = v.spring("play",0.0,ui.motion.DRIFT)
+            v.col("waiting",ui.Box { h: .Fixed(height),pad: ui.Insets.xy(0.0,10.0) }) { mut v =>
+                let text = if stopped != "" { stopped.clone() } else if trees.error != "" { trees.error.clone() } else { "Drawing this history…" }
+                v.text_box("text",text,.Fixed(inner),.Hug,font(mut v,12.5,SOFT,ui.FACE_REGULAR))
+            }
+        }
+        v.spacer("c",.Hug,.Fixed(12.0))
+        rule(mut v,"line",false)
+        v.spacer("d",.Hug,.Fixed(8.0))
+        let facts = if rebase { trees.replay_facts } else { trees.join_facts }
+        if stopped != "" { fact(mut v,"state","Not available here",GOLD,inner) }
+        else if facts is .Some(found) {
+            let n = found.conflicts.len()
+            if found.unavailable { fact(mut v,"state","Could not check for overlapping changes",GOLD,inner) }
+            else if n > 0 { fact(mut v,"state",if n == 1 { "You’ll choose what to keep in 1 file" } else { "You’ll choose what to keep in $n files" },GOLD,inner) }
+            else { fact(mut v,"state","No overlapping changes",GREEN,inner) }
+        } else { fact(mut v,"state","Checking what would happen…",SOFT,inner) }
+        if stopped == "" && fork is .Some(f) {
+            if slot == 2 { fact(mut v,"effect","The original commits stay on ${f.source}",SOFT,inner) }
+            else if forward { fact(mut v,"effect","No new commits. Every ID stays the same",SOFT,inner) }
+            else if rebase { fact(mut v,"effect",if f.ahead == 1 { "Rewrites 1 of your commits" } else { "Rewrites ${f.ahead} of your commits" },GOLD,inner) }
+            else { fact(mut v,"effect","Adds one joining commit",SOFT,inner) }
+        } else { v.spacer("effect",.Hug,.Fixed(20.0)) }
+        v.spacer("e",.Hug,.Fixed(8.0))
+        mono(mut v,"term","git: ${copy.term}",11.0,DIM)
+    }
+}
+
+priv fn outcome_sources(a: App) -> Vec<u64> {
+    let found: Vec<u64> = []
+    if a.studio.directed() { return move found }
+    for i in 0..a.repo.refs.len() { if eligible(a,i) && (a.repo.refs[i].kind == .Local || i == a.studio.peer) { found.push(i) } }
+    // Keep the chosen one in view when the list is cut short.
+    if found.len() > 5 {
+        let chosen = a.studio.peer
+        found.truncate(5)
+        if !found.contains(chosen) { found[4] = chosen }
+    }
+    move found
+}
+
+priv fn App.can_join(a: App) -> bool { eligible(a,a.studio.peer) && a.repo.branch != "" }
+
+priv fn outcome_height(a: App, w: f32) -> f32 {
+    if !a.can_join() { return 190.0 }
+    let head = 87.0f32+(if outcome_sources(a).len() > 1 { 38.0f32 } else { 0.0f32 })
+    if a.nothing_new() { return head+230.0 }
+    head+40.0+184.0+a.stage_rows().to_f32()*STAGE_ROW+(if w < 960.0 { 41.0f32 } else { 0.0f32 })+86.0+59.0
+}
+
+priv fn outcome_picker(a: App, mut v: ui.View<Msg>, w: f32, tight: bool) {
+    let s = a.studio
+    v.col("outcomes",ui.Box { w: .Fill,h: .Fill }) { mut v =>
+        if !a.can_join() {
+            v.col("empty",ui.Box { h: .Fill,gap: 18.0,pad: ui.Insets.all(24.0) }) { mut v =>
+                dialog_head(mut v,"arrow.triangle.merge",ACCENT,"Merge or rebase",if a.repo.branch == "" { "Switch to a local branch first. Then you can bring other work into it." } else { "Create or fetch a second branch first. Then you can bring it into this one." },w)
+                v.space()
+                v.row("controls",ui.Box { h: .Hug }) { mut v => v.space(); button(mut v,"close","Close",.Cancel,false) }
+            }
+            return
+        }
+        let slot = outcome_slot(s.choice)
+        let (dest,other) = a.pair(slot == 1)
+        let switch = dest.name != a.repo.branch
+        let sources = outcome_sources(a)
+        v.col("head",ui.Box { h: .Hug,gap: 7.0,pad: ui.Insets.xy(24.0,16.0) }) { mut v =>
+            v.row("title",ui.Box { h: .Fixed(30.0),align: .Center,gap: 8.0 }) { mut v =>
+                icon(mut v,"symbol","arrow.triangle.merge",15.0,ACCENT)
+                let pick_dest = s.directed() && full_ref(dest) == full_ref(a.repo.refs[s.peer])
+                let limit = (w-400.0)*0.5
+                let words = font(mut v,16.0,INK,ui.FACE_SEMIBOLD)
+                v.text("verb",match slot { 1 => "Use",2 => "Squash",_ => "Merge" },words)
+                v.describe_heading()
+                if pick_dest { branch_name(mut v,"peer",other.name,GREEN,limit) } else { branch_trigger(mut v,"peer",other.name,GREEN,limit) }
+                v.text("into",if slot == 1 { "as the base for" } else { "into" },words)
+                if pick_dest { branch_trigger(mut v,"dest",dest.name,ACCENT,limit) } else { branch_name(mut v,"dest",dest.name,ACCENT,limit) }
+                v.space()
+                if a.read_only { badge(mut v,"ro","Preview only",GOLD) }
+                if other.kind == .Local { tool(mut v,"switch","arrow.left.arrow.right","Reverse direction",.Join(.Reverse)) }
+            }
+            let note = if a.nothing_new() { "No merge is needed. Your working tree will stay as it is." }
+                else if switch { "Pick how you want the history to look afterwards. You’ll switch to ${dest.name} first." }
+                else { "Pick how you want the history to look afterwards. Nothing changes until you confirm." }
+            v.text("note",note,font(mut v,13.0,SOFT,ui.FACE_REGULAR))
+            if sources.len() > 1 {
+                v.row("from",ui.Box { h: .Fixed(31.0),align: .Center,gap: 7.0,pad: ui.Insets { top: 5.0,specified: true } }) { mut v =>
+                    txt(mut v,"label","From",12.0,DIM)
+                    for i in sources {
+                        let on = i == s.peer
+                        let st = ui.Style { radius: 13.0,bg: .Some(if on { color(PRIMARY) } else { ui.Color.clear() }),hover_bg: .Some(color(if on { PRIMARY_HOVER } else { HOVER })),color: .Some(color(if on { ON_PRIMARY } else { SOFT }))
+                            font: ui.Font.sized(12.0,ui.FACE_MEDIUM),border_w: 1.0,border: .Some(color(if on { PRIMARY } else { BUTTON_HOVER })) }
+                        label_button(mut v,"source$i",fit(mut v,a.repo.refs[i].name,150.0,12.0,ui.FACE_MEDIUM),st,11.0,26.0,.Join(.Branch(i)))
+                        v.describe(if on { ui.SELECTED } else { 0u8 },"Preview bringing in ${a.repo.refs[i].name}")
+                    }
+                }
+            }
+        }
+        rule(mut v,"head-line",false)
+        if a.nothing_new() {
+            v.col("same",ui.Box { h: .Fill,align: .Center,justify: .Center,gap: 9.0 }) { mut v =>
+                txt(mut v,"tick","✓",24.0,GREEN)
+                v.text("title","Already up to date",font(mut v,16.0,INK,ui.FACE_SEMIBOLD))
+                txt(mut v,"why",fit(mut v,"${dest.name} already has everything on ${other.name}.",w-60.0,13.0,ui.FACE_MEDIUM),13.0,SOFT)
+                button(mut v,"another","Choose another branch",.BranchPicker(.Open),false)
+            }
+            return
+        }
+        if tight { v.scroll("content",ui.Box { h: .Fill }) { mut v => outcome_body(a,mut v,w) } }
+        else { v.col("content",ui.Box { h: .Fill }) { mut v => outcome_body(a,mut v,w) } }
+        rule(mut v,"foot-line",false)
+        v.row("foot",ui.Box { h: .Fixed(58.0),align: .Center,gap: 8.0,pad: ui.Insets.xy(24.0,0.0),style: surface(mut v,NAV) }) { mut v =>
+            let hint = if switch && a.read_only { "Open a writable window to switch branches." }
+                else if switch { "Switch to ${dest.name} first. Each step is reviewed on its own." }
+                else if !a.repo.changes.is_empty() { "This compares commits only. Commit or stash your changes before applying." }
+                else { match slot { 1 => "Rebase rewrites commit IDs. Avoid it if others use this branch.",2 => "Review the staged files in Changes. Nothing is committed yet.",_ => "Both histories stay intact. You’ll see the exact command next." } }
+            icon(mut v,"info","info.circle",12.0,if switch { GOLD } else { DIM })
+            txt(mut v,"hint",fit(mut v,hint,w-330.0,12.0,ui.FACE_MEDIUM),12.0,if switch { GOLD } else { SOFT })
+            v.space()
+            quiet(mut v,"cancel","Cancel",.Cancel)
+            if !(switch && a.read_only) {
+                button(mut v,"preview",if a.busy { "Preparing…" } else if switch { "Review switch  ↵" } else { match slot { 1 => "Review rebase  ↵",2 => "Review staging  ↵",_ => "Review merge  ↵" } },.Join(.Preview),true)
+            }
+        }
+    }
+}
+
+priv fn outcome_body(a: App, mut v: ui.View<Msg>, w: f32) {
+    let s = a.studio
+    let slot = outcome_slot(s.choice)
+    let first = if slot == 0 { s.choice } else { 0u64 }
+    let room = w-40.0
+    v.col("choices",ui.Box { h: .Hug,gap: 12.0,pad: ui.Insets.all(20.0) }) { mut v =>
+        if w < 960.0 {
+            v.row("tabs",ui.Box { h: .Fixed(29.0),gap: 7.0 }) { mut v =>
+                for i in 0..3u64 { toggle(mut v,"tab$i",outcome_copy(i).title,.Join(.Choice(if i == 0 { first } else { OUTCOMES[i] })),slot == i) }
+            }
+            outcome_card(a,mut v,s.choice,room,false)
+            return
+        }
+        let wide = w >= 1130.0
+        let card = if wide { (room-64.0)/3.85 } else { (room-24.0)/3.0 }
+        v.row("cards",ui.Box { h: .Hug,gap: 12.0,align: .Center }) { mut v =>
+            if wide {
+                let own = card*0.85
+                v.col("now",ui.Box { w: .Fixed(own),h: .Hug,pad: ui.Insets.all(12.0),style: v.style(ui.Style { radius: 12.0,bg: .Some(ui.Color.from_rgb(DIM,0.03)) }) }) { mut v =>
+                    v.row("head",ui.Box { h: .Fixed(24.0),align: .Center }) { mut v => txt(mut v,"title","Now",12.5,SOFT) }
+                    v.spacer("a",.Hug,.Fixed(8.0))
+                    v.text_box("tagline",if a.fork(false) is .Some(f) && f.ahead == 0 { "Your branch is behind the latest work." } else { "Two separate lines of work." },.Fixed(own-24.0),.Fixed(32.0),font(mut v,12.0,SOFT,ui.FACE_REGULAR))
+                    v.spacer("b",.Hug,.Fixed(8.0))
+                    let count = a.stage_rows()
+                    if a.fork(false) is .Some(f) { stage_tree(a,mut v,f.stage(.Now),[],count,1.0,own-24.0,.None) }
+                    else { v.spacer("waiting",.Hug,.Fixed(count.to_f32()*STAGE_ROW)) }
+                    // As tall as the cards, so the same commit sits on the same line.
+                    v.spacer("foot",.Hug,.Fixed(83.0))
+                }
+                v.row("arrow",ui.Box { w: .Fixed(16.0),h: .Hug,justify: .Center }) { mut v => icon(mut v,"to","arrow.right",13.0,DIM) }
+            }
+            outcome_card(a,mut v,first,card,false)
+            outcome_card(a,mut v,1,card,false)
+            outcome_card(a,mut v,4,card,false)
+        }
+    }
+    rule(mut v,"details-line",false)
+    v.row("details",ui.Box { h: .Fixed(85.0),align: .Center,gap: 16.0,pad: ui.Insets.xy(24.0,0.0) }) { mut v =>
+        let trees = s.trees
+        let facts = if slot == 1 { trees.replay_facts } else { trees.join_facts }
+        let (dest,_) = a.pair(slot == 1)
+        let switch = dest.name != a.repo.branch
+        let fork = a.fork(slot == 1)
+        let joins = slot == 0 && s.choice != 2 && fork is .Some(f) && (f.ahead > 0 || s.choice == 3)
+        if s.typing && joins {
+            v.field("subject","Joining commit message",s.join_message,ui.FieldSpec { w: .Fill,h: .Fixed(32.0),style: input_style(mut v,s.join_message == "",BG) }) { move text => .JoinSubject(move text) }
+            quiet(mut v,"reset","Reset",.Cancel)
+            return
+        }
+        let side = 330.0f32
+        v.col("words",ui.Box { w: .Fixed(w-48.0-side-16.0),gap: 6.0 }) { mut v =>
+            v.text_box("explainer",outcome_copy(slot).explainer,.Fill,.Hug,font(mut v,12.0,INK,ui.FACE_REGULAR))
+            let more = if facts is .Some(found) && !found.conflicts.is_empty() { "You’ll choose which edits to keep in ${found.conflicts[0]}${if found.conflicts.len() > 1 { " and ${found.conflicts.len()-1} more" } else { "" }}." }
+                else if slot != 2 && trees.join_facts is .Some(m) && trees.replay_facts is .Some(r) && m.tree != "" && r.tree != "" {
+                    if m.tree == r.tree { "Merging or rebasing gives the same files either way." } else { "Merging and rebasing give different files here. Compare them before choosing." }
+                } else { "" }
+            if more != "" { txt(mut v,"more",fit(mut v,more,w-48.0-side-16.0,12.0,ui.FACE_MEDIUM),12.0,if facts is .Some(found) && !found.conflicts.is_empty() { GOLD } else { SOFT }) }
+        }
+        v.row("tools",ui.Box { w: .Fixed(side),align: .Center,gap: 8.0 }) { mut v =>
+            v.space()
+            if switch { return }
+            if slot == 1 && trees.blocked == "" { button(mut v,"edit","Edit commits…",.Join(.Edit),false) }
+            if joins { button(mut v,"message",if s.join_message == "" { "Write the message…" } else { "Edit the message…" },.ComposeJoin,false) }
+            if slot == 0 && fork is .Some(f) && f.ahead == 0 { toggle(mut v,"join","Add a joining commit",.Join(.Choice(if s.choice == 3 { 0 } else { 3 })),s.choice == 3) }
+            if facts is .Some(found) && !found.unavailable && !(slot == 2 && !found.conflicts.is_empty()) && !(slot == 1 && trees.blocked != "") {
+                button(mut v,"inspect",if !found.conflicts.is_empty() { "See conflicts" } else if found.files == 1 { "View 1 file" } else { "View ${found.files} files" },.InspectResult(s.choice),false)
+            }
+        }
+    }
+}

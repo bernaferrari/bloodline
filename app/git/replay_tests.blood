@@ -219,19 +219,17 @@ test "branch comparison projects both directions without writing refs or objects
             let objects = run(root,["count-objects","-v"])?
             let pair = branch_comparison(root,left,right,false)?
             assert pair.counts == [4,1] && pair.blocked == ""
-            assert pair.merge.commits.len() == 7 && pair.merge.commits[0].parents == [head.clone(),onto.clone()]
-            assert pair.merge.commits[0].subject == "Merge branch 'incoming' into main"
-            assert pair.replay.commits.len() == 6 && pair.replay.commits[3].parents == [onto.clone()]
-            assert pair.staged.commits.len() == 5 && pair.staged.head == head
+            assert pair.ours.len() == 4 && pair.ours[0].id == head && pair.theirs.len() == 1 && pair.theirs[0].id == onto
+            let .Some(base) = pair.base else { assert false; return }
+            assert pair.ours[3].parents == [base.id.clone()] && pair.theirs[0].parents == [base.id.clone()]
             let reverse = branch_comparison(root,left,right,true)?
-            assert reverse.replay.commits[0].subject == "Incoming" && reverse.replay.commits[0].parents == [head.clone()]
-            let mut_base = left.clone()
-            mut_base.id = pair.merge.commits[6].id.clone()
-            let ff = branch_comparison(root,mut_base,right,false)?
-            assert ff.merge.head == onto && ff.replay.head == onto && ff.forced.commits[0].parents.len() == 2
-            assert ff.merge.commits[0].label == "main  ·  incoming"
+            assert reverse.counts == [4,1] && reverse.blocked == "" && reverse.theirs[0].subject == "Incoming"
+            let behind = left.clone()
+            behind.id = base.id.clone()
+            let ff = branch_comparison(root,behind,right,false)?
+            assert ff.counts == [0,1] && ff.ours.is_empty() && ff.theirs[0].id == onto
             let same = branch_comparison(root,left,left,false)?
-            assert same.merge.head == head && same.merge.commits.len() == 1
+            assert same.counts == [0,0] && same.ours.is_empty() && same.theirs.is_empty()
             assert before == run(root,["show-ref"])? && objects == run(root,["count-objects","-v"])?
         }?
     }

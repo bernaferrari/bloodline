@@ -1,12 +1,13 @@
 namespace lizard
 
 // Everything that asks one thing opens here, over a workspace that stays as
-// it was. Work that needs room, such as Sync or a merge, keeps its own pane.
+// it was. Work that needs room, such as Sync or a review, keeps its own pane.
 pub fn App.modal_form(a: App) -> bool {
     if a.home || a.repo.root == "" || a.editor.is_some() { return false }
     match a.form {
         .Operation => a.op != .Pick
         .Settings => a.hook.is_none() && a.rules.is_none() && a.lfs.inventory.is_none()
+        .Integration => !a.studio.editing
         .Branch | .Tag | .Shortcuts | .Account => true
         _ => false
     }
@@ -65,6 +66,12 @@ priv fn dialog_view(a: App, mut v: ui.View<Msg>) {
     match a.form {
         .Settings => dialog_frame(mut v,"dialog",640.0,.Some(680.0),.Cancel) { mut v => bindings(a,mut v); settings(a,mut v,640.0) }
         .Shortcuts => dialog_frame(mut v,"dialog",600.0,.Some(600.0),.Cancel) { mut v => bindings(a,mut v); shortcuts_view(a,mut v,600.0) }
+        .Integration => {
+            let w = std.num.min(1248.0f32,v.width()-48.0)
+            let h = outcome_height(a,w)
+            let tight = h > v.height()-72.0
+            dialog_frame(mut v,"dialog",w,.Some(h),.Cancel) { mut v => bindings(a,mut v); outcome_picker(a,mut v,w,tight) }
+        }
         .Account => dialog_frame(mut v,"dialog",440.0,.None,.Cancel) { mut v => bindings(a,mut v); account_dialog(a,mut v,440.0) }
         _ => dialog_frame(mut v,"dialog",480.0,.None,.Cancel) { mut v => bindings(a,mut v); ask_view(a,mut v,480.0) }
     }

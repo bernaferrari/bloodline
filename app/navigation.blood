@@ -19,9 +19,9 @@ pub fn App.has_footer(a: App) -> bool {
     a.repo.root != "" && !a.home || a.error != "" || a.writing || a.notice != "" || a.stale
 }
 // History, Changes and details share one inset card beside the sidebar.
-// Integration uses the whole window for its own set of panels.
+// The rebase editor and a merge review use the whole window.
 pub fn App.framed(a: App) -> bool {
-    a.repo.root != "" && !a.home && a.form != .Integration && !(a.plan is .Some(p) && p.pick.is_some() && a.form == .Operation && !a.wide)
+    a.repo.root != "" && !a.home && (a.form != .Integration || a.modal()) && !(a.plan is .Some(p) && p.pick.is_some() && a.form == .Operation && !a.wide)
 }
 pub fn App.body_height(a: App, h: f32) -> f32 {
     h - 47.0 - a.tab_height() - (if a.has_footer() { STATUS_H } else { 0.0f32 }) - (if a.framed() { FRAME_TOP } else { 0.0f32 }) - a.terminal_height(h)

@@ -10,12 +10,15 @@ pub fn main() -> u8 {
         let view = ""
         // How far a rendered replay has played, in steps of 50 ms.
         let frames: u64 = 68
+        // The theme of a rendered view. A normal launch reads it from settings.
+        let theme: Option<lizard.core.Theme> = .None
         let i: u64 = 0
         while i < args.len() {
             let arg = args[i]
             if arg == "--read-only" { read_only = true }
             else if arg == "--view" && i+1 < args.len() { i += 1; view = args[i].clone() }
             else if arg == "--frame" && i+1 < args.len() { i += 1; frames = std.num.min(std.num.parse_u64(args[i]) ?? 68,2000) }
+            else if arg == "--theme" && i+1 < args.len() { i += 1; theme = match args[i] { "crimson" => .Some(.Crimson), "light" => .Some(.Light), _ => .Some(.Violet) } }
             else if arg == "--changes" { changes = true }
             else if arg == "--render" && i+1 < args.len() { i += 1; png = args[i].clone() }
             else if arg.starts_with("-") {
@@ -26,6 +29,7 @@ pub fn main() -> u8 {
         }
         let a = App { read_only }
         if png == "" && !read_only { a.workspace = lizard.storage.read(); a.split = a.workspace.preferences.split }
+        if png != "" && theme is .Some(t) { a.workspace.preferences.theme = t }
         if path != "" { a.open(path) }
         let jobs = std.sync.Channel.unbounded<Job>()
         defer (move jobs).release()
@@ -100,7 +104,7 @@ pub fn main() -> u8 {
                         }
                         "integrate" | "integrate-small" | "integrate-replay" | "studio" | "rebase" | "integration-review" => {
                             a.act(.Join(.Open))
-                            if view.starts_with("integrate") {
+                            if view.starts_with("integrat") {
                                 if view == "integrate-small" { a.height = 620.0 }
                                 if view == "integrate-replay" { a.act(.Join(.Choice(1))) }
                                 for _ in 0..3u64 {

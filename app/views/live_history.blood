@@ -11,28 +11,17 @@ priv fn live_history(a: App, mut v: ui.View<Msg>, w: f32) {
 priv fn draw_history(a: App, s: lizard.core.Snapshot, mut v: ui.View<Msg>, w: f32, compare: bool, after: bool) {
     let n = s.commits.len()
     let pitch = a.row_height()
-    let choosing = !a.studio.editing && a.plan.is_none() && eligible(a,a.studio.peer) && a.repo.branch != ""
-    let height = std.num.max(1.0f32,a.body_height(v.height())-if choosing { 356.0f32 } else { 56.0f32 })
+    let height = std.num.max(1.0f32,a.body_height(v.height())-56.0)
     let at = visible(n,a.studio.offset,height,pitch)
     let columns = if s.columns == 0 { 1u64 } else { lizard.core.visible_columns(s.lanes,at.first,at.end) }
     let cols = std.num.min(columns,if w<320.0 { 3u64 } else { 5u64 })
     let m = graph_metrics(a)
     let room = w-m.x(cols-1)-m.gutter-12.0
     let tip = if eligible(a,a.studio.peer) { a.repo.refs[a.studio.peer].id.clone() } else { "" }
-    let roles = RailRoles {}
-    if choosing && s.columns > 0 {
-        let (local,other) = a.pair(a.studio.choice == 1)
-        for i in 0..s.commits.len() {
-            if s.commits[i].id == local.id { roles.local = s.lanes[i].color }
-            if s.commits[i].id == other.id { roles.incoming = s.lanes[i].color }
-            if roles.local != std.u64.MAX && roles.incoming != std.u64.MAX { break }
-        }
-    }
-    let box = if choosing { v.style(ui.Style { radius: 13.0,clip_children: true,bg: .Some(color(BG)),border: .Some(color(BUTTON_HOVER)),border_w: 1.0 }) } else { surface(mut v,BG) }
-    v.col("live",ui.Box { w: .Fixed(w),h: .Fill,pad: ui.Insets.all(if choosing { 2.0 } else { 0.0 }),style: box }) { mut v =>
-        v.col("top",ui.Box { h: .Fixed(if choosing { 70.0 } else { 55.0 }),gap: 6.0,justify: .Center,pad: ui.Insets.xy(15.0,0.0),style: if choosing { v.style(ui.Style { radius: 10.0,bg: .Some(color(PANEL)) }) } else { surface(mut v,BG) } }) { mut v =>
+    v.col("live",ui.Box { w: .Fixed(w),h: .Fill,style: surface(mut v,BG) }) { mut v =>
+        v.col("top",ui.Box { h: .Fixed(55.0),gap: 6.0,justify: .Center,pad: ui.Insets.xy(15.0,0.0),style: surface(mut v,BG) }) { mut v =>
             v.row("title",ui.Box { align: .Center,gap: 9.0 }) { mut v =>
-                v.text("heading",if choosing { "Now" } else { "Commit graph" },font(mut v,if choosing { 16.0 } else { 15.0 },INK,ui.FACE_SEMIBOLD))
+                v.text("heading","Commit graph",font(mut v,15.0,INK,ui.FACE_SEMIBOLD))
                 v.space()
                 if compare {
                     toggle(mut v,"current","Now",.TimelineView(false),!after)
@@ -42,23 +31,18 @@ priv fn draw_history(a: App, s: lizard.core.Snapshot, mut v: ui.View<Msg>, w: f3
                 } else if a.stale { badge(mut v,"changed","Changed",GOLD) }
                 else if a.workspace.preferences.watch { badge(mut v,"status","Live",GREEN) }
             }
-            if choosing { txt(mut v,"branch",fit(mut v,"On ${a.repo.branch}",w-34.0,12.5,ui.FACE_MEDIUM),12.5,SOFT) }
         }
-        if !choosing { rule(mut v,"line",false) }
+        rule(mut v,"line",false)
         v.list("list",ui.Box { h: .Fill },at) { mut v =>
             for i in at.first..at.end {
                 let c = s.commits[i]
                 let head = c.id == s.head
-                let active = if after { head } else if a.studio.editing && a.studio.cursor<a.studio.steps.len() { c.id == a.studio.steps[a.studio.cursor].id } else if a.plan.is_none() && a.studio.pin != "" { c.id == a.studio.pin } else { c.id == tip }
+                let active = if after { head } else if a.studio.editing && a.studio.cursor<a.studio.steps.len() { c.id == a.studio.steps[a.studio.cursor].id } else { c.id == tip }
                 let proposed = c.id.starts_with("future:")
                 let tag = if after && head && c.id == tip { "${a.repo.branch}  ·  ${a.repo.refs[a.studio.peer].name}" }
                     else if head { a.repo.branch.clone() } else { c.label.clone() }
-                let select = !head && !c.tag && tag != "" && a.plan.is_none() && !a.studio.editing
-                let style = if select { clickable(mut v,active,0.0) } else { surface(mut v,if active { SELECTED } else { BG }) }
-                v.row_ix(i,ui.Box { h: .Fixed(pitch),align: .Center,style }) { mut v =>
-                    if select && c.id != tip { v.on_click(.Join(.Tip(i))) }
-                    else if a.plan.is_none() && !a.studio.editing { v.on_click(.PinBranch(c.id.clone())) }
-                    paint_commit(mut v,a,s,i,cols,c.parents.len()>1,head,s.columns == 0,active,roles)
+                v.row_ix(i,ui.Box { h: .Fixed(pitch),align: .Center,style: surface(mut v,if active { SELECTED } else { BG }) }) { mut v =>
+                    paint_commit(mut v,a,s,i,cols,c.parents.len()>1,head,s.columns == 0,active)
                     v.col("info",ui.Box { w: .Fixed(room),gap: 3.0 }) { mut v =>
                         txt(mut v,"subject",fit(mut v,c.subject,room,13.0,ui.FACE_MEDIUM),13.0,INK)
                         v.row("by",ui.Box { align: .Center,gap: 8.0 }) { mut v =>
@@ -71,15 +55,6 @@ priv fn draw_history(a: App, s: lizard.core.Snapshot, mut v: ui.View<Msg>, w: f3
                         }
                     }
                 }
-            }
-        }
-        if choosing {
-            rule(mut v,"foot-line",false)
-            v.row("foot",ui.Box { h: .Fixed(41.0),pad: ui.Insets.xy(14.0,0.0),align: .Center }) { mut v =>
-                mono(mut v,"head","HEAD  ${lizard.core.short(a.repo.head)}",11.5,DIM)
-                v.space()
-                if a.repo.changes.is_empty() { txt(mut v,"clean","Clean working tree",12.0,SOFT) }
-                else { txt(mut v,"dirty","Uncommitted changes",12.0,GOLD) }
             }
         }
         wheel(mut v,.Live,a.studio.offset,n.to_f32()*pitch-height)

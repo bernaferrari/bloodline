@@ -116,8 +116,8 @@ test "branch comparison links real and proposed rows and ignores stale peers" {
     let scene = ui.Scene.open<Msg>(4096,1020.0,620.0)
     let sh = ui.FakeShell {}
     let _ = scene.step_with(a,mut sh,ui.OutlineText {},draw)
-    let cards = ui.key("root").child("app").child("body").child("studio").child("sheet").child("strategies")
-    let .Some(r) = scene.rect_of(cards.child("rebase").child("tree").index(0)) else { assert false; return }
+    let cards = dialog_key().child("outcomes").child("content").child("choices").child("cards")
+    let .Some(r) = scene.rect_of(cards.child("card1").child("stage").child("at2").child("row")) else { assert false; return }
     let x = r.x+88.0
     let y = r.y+18.0
     scene.input_with(mut a,.Down { x,y },draw,update)

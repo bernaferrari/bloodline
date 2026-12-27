@@ -19,7 +19,7 @@ pub fn App.picker_opener(a: App) -> ui.Id {
     if a.picker.cherry { return body.child("detail").child("cherry").child("target").child("branch") }
     let s = a.studio
     let destination = s.directed() && s.peer == (if s.choice==1 { s.source } else { s.target })
-    body.child("studio").child("sheet").child("peer").child(if destination { "dest" } else { "peer" })
+    dialog_key().child("outcomes").child("head").child("title").child(if destination { "dest" } else { "peer" })
 }
 
 pub fn App.keyboard_status(a: App) -> str {
