@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="assets/bloodline.png" width="112" alt="Bloodline app icon">
+<img src="app/assets/bloodline.png" width="112" alt="Bloodline app icon">
 
 # Bloodline
 
