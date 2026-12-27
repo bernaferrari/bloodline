@@ -22,11 +22,13 @@ pub fn page(root: str, request: lizard.core.PageQuery) -> lizard.core.Slice need
     lizard.core.Slice { commits, more, cursor: key, query: query.clone() }
 }
 
-priv const LOG_FORMAT: str = "--format=%H%x00%P%x00%an%x00%as%x00%s%x00%b%x00%ae"
+// The day and time where the reader is, like every other date on this computer.
+priv const LOCAL_DATE: str = "--date=format-local:%Y-%m-%d %H:%M"
+priv const LOG_FORMAT: str = "--format=%H%x00%P%x00%an%x00%ad%x00%s%x00%b%x00%ae"
 priv fn history_args(root: str, request: lizard.core.PageQuery, ids: bool) -> Vec<str> needs { std.sys.Env, std.sys.Process, Interest } fails { Problem } {
     let scope = request.scope
     let query = request.query
-    let args: Vec<str> = ["log","--no-ext-diff","--no-textconv","--topo-order"]
+    let args: Vec<str> = ["log",LOCAL_DATE,"--no-ext-diff","--no-textconv","--date-order"]
     if ids { args.push("--format=%H"); args.push("--max-count=100001") }
     else { args.push("-z"); args.push(LOG_FORMAT.clone()); args.push("--max-count=${request.limit+1}"); args.push("--skip=${request.skip}") }
     let path = ""

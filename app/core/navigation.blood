@@ -38,10 +38,11 @@ pub fn Snapshot.navigation_multi(s: Snapshot, expanded: Vec<Kind>, folded: Vec<s
     for k in [Kind.Local, .Remote, .Tag, .Worktree, .Stash, .Reflog] {
         let count: u64 = 0
         for r in s.refs { if r.kind == k { count += 1 } }
+        if count == 0 && k != .Local { continue }
         rows.push(.Section(k, count))
         if !expanded.contains(k) { continue }
-        if k == .Local { rows.push(.All) }
         if count == 0 { rows.push(.Empty); continue }
+        if k == .Local { rows.push(.All) }
         let list = groups(s.refs, k, s.branch)
         for group in list {
             let skip: u64 = 0
@@ -61,8 +62,8 @@ test "wide trees fold by namespace and the finder retains snapshot identities" {
     let s = Snapshot { branch: "dev/13" }
     for i in 0..2000u64 { s.refs.push(Ref { name: "dev/$i", id: "abc", kind: .Local }) }
     let rows = s.navigation(.Local, [], false, "")
-    assert rows.len() == 2008 && rows[2] is .Item(13, 0) && rows[3] is .Folder(_, _, 1999)
-    assert s.navigation(.Local, ["Branches/dev"], false, "").len() == 9
+    assert rows.len() == 2003 && rows[2] is .Item(13, 0) && rows[3] is .Folder(_, _, 1999)
+    assert s.navigation(.Local, ["Branches/dev"], false, "").len() == 4
     let hits = s.navigation(.Tag, ["Branches/dev"], true, "DEV/1987")
     assert hits.len() == 1 && hits[0] is .Item(1987, 0)
 }

@@ -64,7 +64,7 @@ priv fn operation(root: str, branch: str, head: str, r: lizard.core.Request) -> 
     let op = r.op
     if r.cleanup.is_some() && op!=.DeleteBranch { fail Problem { message:"Unexpected Gitflow cleanup." } }
     if op.hint() != "" && (name == "" || name.starts_with("-") || name.contains("\n") || name.contains("\x00")) {
-        fail Problem { message: "Enter a valid ${op.hint()}." }
+        fail Problem { message: if op == .CreateSwitch || op == .Rename || op == .StashBranch { "Git can’t use that as a branch name." } else { "Check this value: ${op.hint()}." } }
     }
     if op.selected() && op != .HardReset && (!valid_oid(id) || line(root, ["cat-file", "-t", id.clone()])? != "commit") {
         fail Problem { message: "Select a commit first." }

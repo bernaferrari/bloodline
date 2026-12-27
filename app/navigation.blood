@@ -30,10 +30,33 @@ pub fn App.overview(a: App) -> bool {
     a.page == .History && !a.inspecting && !a.wide && (a.form == .None || a.form == .Palette || a.modal()) && !a.browsing && !a.finding && !a.files &&
         a.detail == "" && a.editor.is_none() && (a.plan.is_none() || a.modal()) && (a.target.is_none() || a.target is .Some(.Commit(_)))
 }
+// History is one table. Opening a commit narrows it and changes nothing else.
+pub fn App.tabled(a: App) -> bool { a.page == .History && a.framed() }
 pub fn App.table_search(a: App) -> bool { a.filter_open || a.query != "" || a.repo.search != "" }
 pub fn App.working_row(a: App) -> bool {
     !a.repo.changes.is_empty() && a.query == "" && a.repo.search == "" && (a.scope_id == "" || a.scope_id == a.repo.head)
 }
+pub fn App.can_stash(a: App) -> bool {
+    !a.read_only && !a.stale && a.repo.session == "" && a.repo.head != "" && !a.repo.changes.is_empty()
+}
+pub fn App.unpublished(a: App, name: str) -> bool {
+    for r in a.repo.refs { if r.kind == .Remote && r.name.ends_with("/$name") { return false } }
+    true
+}
+// What Sync will be about, before it is opened.
+pub fn App.sync_label(a: App) -> (str,str) {
+    if a.repo.remotes.is_empty() { return ("link",a.translate("Connect")) }
+    let sent = a.repo.branch == ""
+    for r in a.repo.refs {
+        if r.kind == .Local && r.name == a.repo.branch {
+            if r.behind > 0 { return ("arrow.down",if r.ahead > 0 { "${a.translate("Pull")} ↓${r.behind} ↑${r.ahead}" } else { "${a.translate("Pull")} ↓${r.behind}" }) }
+            if r.ahead > 0 { return ("arrow.up","${a.translate("Push")} ↑${r.ahead}") }
+        }
+        if r.kind == .Remote && a.repo.branch != "" && r.name.ends_with("/${a.repo.branch}") { sent = true }
+    }
+    if sent { ("arrow.up.arrow.down",a.translate("Sync")) } else { ("arrow.up",a.translate("Publish")) }
+}
+
 // Where HEAD sits in the loaded rows.
 pub fn App.head_row(a: App) -> u64 {
     for i in 0..a.rows.len() { if a.repo.commits[a.rows[i]].id == a.repo.head { return i } }
@@ -65,7 +88,7 @@ pub fn App.recovery_height(a: App) -> f32 {
 }
 
 pub fn App.list_height(a: App, h: f32) -> f32 {
-    if a.overview() {
+    if a.tabled() {
         return a.body_height(h) - 32.0 - (if a.table_search() { 46.0f32 } else { 0.0f32 }) - (if a.working_row() { 44.0f32 } else { 0.0f32 })
     }
     a.body_height(h) - 83.0 - (if a.resuming() { a.recovery_height()+1.0 } else if a.quick_commit() { a.commit_height()+1.0 } else { 0.0f32 })

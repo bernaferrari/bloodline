@@ -6,7 +6,7 @@ namespace lizard
 @derive(Copy) priv struct Palette {
     accent: u32 = ACCENT, bg: u32 = BG, nav: u32 = NAV, panel: u32 = PANEL
     selected: u32 = SELECTED, dim: u32 = DIM, soft: u32 = SOFT
-    added: u32 = GREEN, removed: u32 = RED, light: bool = false
+    added: u32 = GREEN, removed: u32 = RED, gold: u32 = GOLD, light: bool = false
 }
 priv fn crimson() -> Palette {
     Palette { accent: 0xff6576, bg: 0x130f11, nav: 0x0b0809, panel: 0x1a1416,
@@ -15,7 +15,7 @@ priv fn crimson() -> Palette {
 priv fn daylight() -> Palette {
     Palette { accent: 0x5a4fd0, bg: 0xfbfbfd, nav: 0xf3f4f7, panel: 0xffffff,
         selected: 0xe7e5fb, dim: 0x656879, soft: 0x474a5a
-        added: 0x2c8a4b, removed: 0xc8413b, light: true }
+        added: 0x2c8a4b, removed: 0xc8413b, gold: 0x8f5a08, light: true }
 }
 
 priv fn colors(a: App) -> Palette {

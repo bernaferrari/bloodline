@@ -16,7 +16,7 @@ pub const TERMINALS: [str; 4] = ["Ghostty","iTerm","Warp","Terminal"]
     theme: Theme = .Violet
     keys: str = "norf123bk", shifted: str = "nuibgdpfj"
     reduce_motion: bool = false
-    graph_avatars: bool = true, gecko: bool = true
+    graph_avatars: bool = true, show_author: bool = true, show_id: bool = false, show_date: bool = true, show_notes: bool = true
     contrast: bool = false, portuguese: bool = false
     calendar: bool = false, crimson_calendar: bool = true, watch: bool = true, syntax: bool = true, split: bool = false
     wrap: bool = false, ignore_space: bool = false, context: u64 = 3

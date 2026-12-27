@@ -11,8 +11,8 @@ pub fn origins(root: str, query: lizard.core.OriginQuery) -> lizard.core.OriginP
     } else {
         // Git applies --skip before rename tracking, losing the older
         // path. Replay the pinned prefix and keep only the requested page.
-        let data = run(root,["log","--follow","--no-ext-diff","--no-textconv","--no-show-signature","-z",
-            "--max-count=${query.skip+101}","--format=%H%x00%P%x00%an%x00%as%x00%s%x00",query.id.clone(),"--",query.path.clone()])?
+        let data = run(root,["log",LOCAL_DATE,"--follow","--no-ext-diff","--no-textconv","--no-show-signature","-z",
+            "--max-count=${query.skip+101}","--format=%H%x00%P%x00%an%x00%ad%x00%s%x00",query.id.clone(),"--",query.path.clone()])?
         let skip = query.skip
         for c in move history(data)? {
             if skip>0 { skip -= 1; continue }

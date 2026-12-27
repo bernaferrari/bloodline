@@ -55,7 +55,7 @@ test "virtual history and diff scroll independently under pointer input" {
     let _ = scene.step_with(a, mut sh, ui.OutlineText {}, draw)
     scene.input_with(mut a, .Down { x: 380.0, y: 240.0 }, draw, update)
     scene.input_with(mut a, .Up { x: 380.0, y: 240.0 }, draw, update)
-    assert a.selected == 6
+    assert a.selected == 8
 }
 
 test "a confirmation cannot be redirected to a different selection" {

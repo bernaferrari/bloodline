@@ -3,11 +3,39 @@ namespace lizard
 // Blood 0.0.23 exposes the declarative menu and key chords but no host
 // installation API. Present its actions in the existing searchable palette.
 // The window's normal key bindings stay responsible for keyboard shortcuts.
-pub struct WorkspaceRow { id: u32, label: str, group: str, key: str, checked: bool }
+pub struct WorkspaceRow { id: u32, label: str, group: str, key: str, checked: bool, note: str = "" }
+
+// Before anything is typed, the list starts with what people do most, in words
+// that say what will happen. A search finds the same actions by their names.
+priv fn suggestions(a: App, mut menu: ui.Menu<Msg>) {
+    let prefs = a.workspace.preferences
+    menu.menu("Actions") { mut m =>
+        m.item("Review and commit",.Go(.Changes)); m.enabled(!a.repo.changes.is_empty()); m.key(chord(prefs,5))
+        m.item("Merge…",.Join(.Open)); m.enabled(a.repo.session == "" && a.repo.branch != ""); m.key(chord(prefs,11))
+        m.item("Undo last action",.Recover(false)); m.enabled(a.repo.timeline.boundary(false).is_some())
+        m.item("Get and send commits",.OpenSync); m.key(chord(prefs,10))
+        m.item("New branch…",.NewBranch); m.enabled(a.repo.session == "")
+        m.item("Set changes aside",.Choose(.Save)); m.enabled(a.can_stash())
+        m.item("Search all code",.Code(.Open)); m.key(chord(prefs,16))
+    }
+}
+priv fn command_note(label: str) -> str {
+    match label {
+        "Review and commit" => "See what changed, then save it"
+        "Merge…" => "Compare the ways to bring a branch in"
+        "Undo last action" => "Put things back as they were before it"
+        "Get and send commits" => "See both sides before anything moves"
+        "New branch…" => "Start a separate line of work here"
+        "Set changes aside" => "Stash your edits for later"
+        "Search all code" => "Find text in every file and in past versions"
+        _ => ""
+    }
+}
 
 priv fn portable_menu(a: App) -> ui.Menu<Msg> {
     let menu = ui.Menu.new<Msg>()
     let prefs = a.workspace.preferences
+    if a.draft.trim() == "" && !a.read_only && a.repo.head != "" { suggestions(a,mut menu) }
     menu.menu("View") { mut m =>
         m.item("History",.Go(.History)); m.key(chord(prefs,4)); m.checked(a.page == .History)
         m.item("Changes",.Go(.Changes)); m.key(chord(prefs,5)); m.checked(a.page == .Changes)
@@ -151,7 +179,7 @@ priv fn menu_rows(a: App,menu: ui.Menu<Msg>,query: str) -> Vec<WorkspaceRow> {
                 let shown = std.text.lower(title)
                 let exact = q == "" || english == q || shown == q || (key != "" && normalized_chord(key) == shortcut_query)
                 if !exact && !english.contains(q) && !shown.contains(q) { continue }
-                let row = WorkspaceRow { id,label: title,group: group.clone(),key,checked }
+                let row = WorkspaceRow { id,label: title,group: group.clone(),key,checked,note: a.translate(command_note(label)) }
                 if exact { rows.push(move row) } else { partial.push(move row) }
             }
             _ => {}

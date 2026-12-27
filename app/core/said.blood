@@ -1,0 +1,90 @@
+namespace lizard.core
+
+// A recorded Git command in the words of the person who asked for it. The
+// exact command stays one click away, so nothing here needs to be complete.
+@derive(Eq) pub struct Said { title: str, note: str = "", symbol: str = "terminal" }
+
+priv fn unquote(text: str) -> str {
+    let t = text.trim()
+    if t.len() < 2 || t.byte(0) != '"' { return t.clone() }
+    let end = t.len()
+    for i in 1..t.len() { if t.byte(i) == '"' && t.byte(i-1) != '\\' { end = i; break } }
+    let inside = t[1..end]
+    let first = inside[0..inside.find("\\n") ?? inside.len()].clone()
+    let plain = first.replace("\\\"","\"")
+    plain
+}
+priv fn after(text: str, mark: str) -> str {
+    let at = text.find(mark) ?? return ""
+    unquote(text[at+mark.len()..text.len()])
+}
+priv fn files_note(args: str) -> str {
+    let list = if (try args.find("-- ")) is .Ok(at) { args[at+3..args.len()].trim() } else { args.trim() }
+    if list == "" { return "" }
+    let n = if list.contains("\"") { 1u64 } else { list.split(" ").len() }
+    if n > 1 { "$n files" } else { unquote(list) }
+}
+
+pub fn said(command: str) -> Said {
+    let line = command[0..command.find("\n") ?? command.len()].trim()
+    for (mark,word) in [("Stopped   ","Stopped"),("Interrupted   ","Interrupted"),("Kept after interruption   ","Kept after an interruption")] {
+        if line.starts_with(mark) {
+            let inner = said(line[mark.len()..line.len()])
+            return Said { title: word.clone(),note: inner.title.clone(),symbol: "exclamationmark.triangle" }
+        }
+    }
+    if !line.starts_with("git ") {
+        let cut = line.find("·") ?? line.len()
+        return Said { title: line[0..cut].trim().clone(),note: if cut < line.len() { line[cut+2..line.len()].trim().clone() } else { "" },symbol: "gearshape" }
+    }
+    let rest = line[4..line.len()]
+    let space = rest.find(" ") ?? rest.len()
+    let verb = rest[0..space]
+    let args = rest[space..rest.len()].trim()
+    let paths = after(args,"-- ")
+    match verb {
+        "commit" => Said { title: if args.contains("--amend") { "Edited the last commit" } else { "Saved a commit" },note: after(args,"-m "),symbol: "checkmark.circle" }
+        "add" => Said { title: "Staged",note: files_note(args),symbol: "plus.circle" }
+        "rm" | "restore" => Said { title: if args.contains("--cached") || args.contains("--staged") { "Unstaged" } else { "Restored" },note: files_note(args),symbol: "minus.circle" }
+        "apply" => if args.contains("--cached") {
+            Said { title: if args.contains("--reverse") { "Unstaged lines" } else { "Staged lines" },symbol: if args.contains("--reverse") { "minus.circle" } else { "plus.circle" } }
+        } else { Said { title: if args.contains("--reverse") { "Discarded lines" } else { "Edited a file" },symbol: "doc" } }
+        "branch" => Said { title: if args.starts_with("-d") || args.starts_with("-D") || args.starts_with("--delete") { "Deleted a branch" } else if args.starts_with("-m") || args.starts_with("--move") { "Renamed a branch" } else { "Created a branch" },note: paths[0..paths.find(" ") ?? paths.len()].clone(),symbol: "arrow.triangle.branch" }
+        "tag" => Said { title: if args.starts_with("-d") || args.starts_with("--delete") { "Deleted a tag" } else { "Created a tag" },note: paths[0..paths.find(" ") ?? paths.len()].clone(),symbol: "tag" }
+        "switch" | "checkout" => Said { title: if args.contains(" -c ") || args.starts_with("-c ") { "Started a branch" } else { "Switched branch" },symbol: "arrow.triangle.branch" }
+        "merge" => Said { title: if args.contains("--abort") { "Cancelled a merge" } else { "Merged" },symbol: "arrow.triangle.merge" }
+        "rebase" => Said { title: if args.contains("--abort") { "Cancelled a rebase" } else { "Moved commits to a new base" },symbol: "arrow.triangle.merge" }
+        "cherry-pick" => Said { title: if args.contains("--abort") { "Cancelled a copy" } else { "Copied a commit here" },symbol: "doc.on.doc" }
+        "revert" => Said { title: "Reversed a commit",symbol: "arrow.uturn.backward" }
+        "reset" => Said { title: "Moved the branch",symbol: "arrow.uturn.backward" }
+        "stash" => Said { title: if args.starts_with("push") { "Set changes aside" } else if args.starts_with("drop") { "Deleted a stash" } else if args.starts_with("branch") { "Made a branch from a stash" } else { "Brought changes back" },symbol: "archivebox" }
+        "fetch" => Said { title: "Checked the server",symbol: "arrow.down" }
+        "pull" => Said { title: "Pulled",symbol: "arrow.down" }
+        "push" => Said { title: "Pushed",symbol: "arrow.up" }
+        "worktree" => Said { title: if args.starts_with("remove") { "Removed a worktree" } else { "Added a worktree" },symbol: "folder" }
+        _ => Said { title: "Ran git ${verb.clone()}" }
+    }
+}
+
+pub fn ago(now: u64, at: u64, pt: bool) -> str {
+    if at == 0 || now == 0 { return "" }
+    let s = now.saturating_sub(at)
+    if s < 60 { return if pt { "agora mesmo" } else { "just now" } }
+    let (n,one,unit) = if s < 3600 { (s/60,"min","min") } else if s < 86400 { (s/3600,if pt { "hora" } else { "hour" },if pt { "horas" } else { "hours" }) } else { (s/86400,if pt { "dia" } else { "day" },if pt { "dias" } else { "days" }) }
+    let word = if n == 1 { one } else { unit }
+    if pt { "há $n $word" } else { "$n $word ago" }
+}
+
+test "receipts read as what the person did" {
+    let c = said("git commit -m \"Skip \\\"wet\\\" days\\n\\nBody\"")
+    assert c.title == "Saved a commit" && c.note == "Skip \"wet\" days"
+    assert said("git commit --amend -m Fix").title == "Edited the last commit" && said("git add -- a.ts b.ts").note == "2 files"
+    assert said("git add -- src/a.ts").note == "src/a.ts" && said("git restore --staged -- a.ts") == Said { title: "Unstaged",note: "a.ts",symbol: "minus.circle" }
+    assert said("git branch -- topic abc").note == "topic" && said("Stopped   git rebase x").title == "Stopped" && said("Stopped   git rebase x").note == "Moved commits to a new base"
+    assert said("git apply --cached --reverse").title == "Unstaged lines" && said("git frob").title == "Ran git frob" && said("").title == ""
+}
+
+test "times are short and never guessed" {
+    assert ago(100,0,false) == "" && ago(100,90,false) == "just now" && ago(4000,400,false) == "1 hour ago" && ago(1000,400,true) == "há 10 min"
+    assert ago(400000,1000,false) == "4 days ago" && ago(10,90,false) == "just now"
+}

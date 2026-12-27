@@ -26,23 +26,36 @@ func inspect(_ view: String, x: Int, y: Int, step: Int, portraits: Bool, crimson
             exit(1)
         }
     }
-    // Ana's teal portrait belongs on the main rail even at a merge
-    // and on the final two consecutive commits by the same author. The
-    // gecko covers the current commit on row 0.
+    // A portrait marks each change of author, a small ring marks a merge
+    // and a plain dot marks another commit by the same author.
     if portraits {
         let rail = x - 14
-        for index in [8, 12, 13] {
-            let center = y + (index - 8) * step
-            let sample = bitmap.colorAt(x: (rail - 8)*scale, y: (center + 3)*scale)!.usingColorSpace(.sRGB)!
-            guard sample.greenComponent > sample.redComponent + 0.25 else {
+        func sample(_ index: Int, _ dx: Int, _ dy: Int) -> NSColor {
+            bitmap.colorAt(x: (rail + dx)*scale, y: (y + (index - 8) * step + dy)*scale)!.usingColorSpace(.sRGB)!
+        }
+        for index in [0, 9, 12] {
+            let ink = sample(index, -8, 3)
+            guard ink.greenComponent > ink.redComponent + 0.25 else {
                 print("Missing author on graph row \(index) in \(view)")
                 exit(1)
             }
         }
+        for index in [3, 8] {
+            let hole = sample(index, 0, 0), ring = sample(index, 4, 0)
+            guard ring.redComponent > hole.redComponent + 0.3 else {
+                print("Missing merge ring on graph row \(index) in \(view)")
+                exit(1)
+            }
+        }
+        let dot = sample(13, 0, 0), beside = sample(13, -9, 3)
+        guard dot.redComponent > 0.6, beside.greenComponent < 0.3 else {
+            print("Missing plain dot on graph row 13 in \(view)")
+            exit(1)
+        }
     }
     if portraits {
         // Compare the solid main stroke with both sides of an ordinary
-        // commit and a merge. Ignore the faint halo and the white initials.
+        // commit. Ignore the faint halo and the white initials.
         let rail = x - 14
         func thickness(_ offsets: Range<Int>, _ row: Int) -> Int {
             let y = (y + (row - 8) * step) * scale
@@ -53,7 +66,7 @@ func inspect(_ view: String, x: Int, y: Int, step: Int, portraits: Bool, crimson
             }.count
         }
         let width = thickness(-6..<6, 1)
-        for row in [2, 3] {
+        for row in [2, 4] {
             guard width > 0, thickness(-15 ..< -8, row) == width, thickness(8..<15, row) == width else {
                 print("Portrait ring and branch width differ in \(view) at row \(row)")
                 exit(1)
@@ -65,7 +78,7 @@ func inspect(_ view: String, x: Int, y: Int, step: Int, portraits: Bool, crimson
 }
 
 try inspect("history", x: 266, y: 506, step: 44, portraits: true)
-try inspect("detail", x: 266, y: 546, step: 48, portraits: true)
+try inspect("detail", x: 266, y: 506, step: 44, portraits: true)
 try inspect("dots", x: 260, y: 506, step: 44, portraits: false)
 try inspect("crimson", x: 266, y: 506, step: 44, portraits: true, crimson: true)
 

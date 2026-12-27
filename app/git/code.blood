@@ -16,7 +16,7 @@ pub fn search_code(root: str, query: lizard.core.CodeQuery) -> lizard.core.CodeR
     }
     let (branch,head) = identity(root)?
     let args: Vec<str> = ["log","--branches","--remotes","--tags","-G${query.escaped()}","-p","-U0","--find-renames","--no-textconv","--no-ext-diff","--no-color","--no-show-signature","--no-notes",
-        "--submodule=short","--src-prefix=a/","--dst-prefix=b/","--date=short","--encoding=UTF-8","--format=%x00%H%x00%an%x00%ad%x00%s"]
+        "--submodule=short","--src-prefix=a/","--dst-prefix=b/","--date=short-local","--encoding=UTF-8","--format=%x00%H%x00%an%x00%ad%x00%s"]
     if !query.exact_case { args.push("--regexp-ignore-case") }
     if branch == "" && head != "" { args.push(head.clone()) }
     args.push("--")

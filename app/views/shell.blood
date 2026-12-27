@@ -79,9 +79,10 @@ priv fn workspace_view(a: App, mut v: ui.View<Msg>) {
                     }
                 }
                 let room = width-nav-edge-(if a.sidebar_open { 4.0f32 } else { 0.0f32 })
-                if a.overview() { history_table(a,mut v,room); return }
+                if a.overview() { history_table(a,mut v,room,true); return }
+                if a.calm_changes() { calm_changes(a,mut v,room); return }
                 if !a.wide {
-                    listing(a, mut v, middle)
+                    if a.page == .History { history_table(a,mut v,middle,false) } else { listing(a, mut v, middle) }
                     v.rect("middle-drag", ui.Box { w: .Fixed(6.0), h: .Fill, style: divider(mut v) })
                     let at = nav + (if a.sidebar_open { 4.0f32 } else { 0.0f32 })
                     let span = std.num.max(1.0f32, width - nav)
@@ -116,6 +117,17 @@ priv fn status_bar(a: App, mut v: ui.View<Msg>, width: f32) {
         if a.repo.root == "" || a.home { return }
         if a.read_only { txt(mut v,"mode",a.translate("Read only"),11.5,DIM) }
         let changes = a.repo.changes.len()
+        if a.tabled() && !a.repo.commits.is_empty() {
+            let style = v.style(ui.Style { radius: 5.0,hover_bg: .Some(color(HOVER)),pressed_bg: .Some(color(SELECTED)) })
+            v.row("columns",ui.Box { w: .Hug,h: .Fixed(22.0),align: .Center,gap: 5.0,pad: ui.Insets.xy(7.0,0.0),style }) { mut v =>
+                icon(mut v,"icon","slider.horizontal.3",10.5,DIM)
+                txt(mut v,"label",a.translate("Columns"),11.5,SOFT)
+            }
+            v.on_input() { move e =>
+                if e.kind is .Down { .. } { .Send(.OpenContextMenu(ContextMenu { target: .HistoryColumns,x: e.rect.x+e.rect.w-262.0,y: e.rect.y-172.0 })) } else { .Pass }
+            }
+            v.describe(0,a.translate("Choose history columns"))
+        }
         if changes > 0 && a.page != .Changes {
             txt(mut v,"pending",if a.workspace.preferences.portuguese { if changes == 1 { "1 alteração local" } else { "$changes alterações locais" } } else if changes == 1 { "1 uncommitted change" } else { "$changes uncommitted changes" },11.5,SOFT)
             v.on_click(.Go(.Changes))
@@ -128,7 +140,8 @@ priv fn draft_key(a: App) -> ui.Id {
     if a.form == .Palette {
         ui.key("root").child("palette-overlay").child("palette-card").child("summary").child("box").child("draft")
     } else {
-        (if a.modal_form() { dialog_key() } else { ui.key("root").child("app").child("body").child("detail") }).child("summary").child("draft")
+        if a.modal_form() { dialog_key().child("summary").child("entry").child("draft") }
+        else { ui.key("root").child("app").child("body").child("detail").child("summary").child("draft") }
     }
 }
 

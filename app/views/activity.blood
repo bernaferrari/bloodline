@@ -1,19 +1,37 @@
 namespace lizard
 
-priv fn activity_label(a: App, i: u64) -> str {
+priv fn activity_row(a: App, mut v: ui.View<Msg>, i: u64, w: f32) {
+    let t = a.repo.timeline
     let n = a.activity.len()-i-1
-    let prefix = if n >= a.repo.timeline.cursor { "↶  " } else { "✓  " }
-    let line = a.activity[n]
-    "$prefix${line[0..line.find("\n") ?? line.len()]}"
+    let undone = n >= t.cursor
+    let said = lizard.core.said(a.activity[n])
+    let bad = said.symbol == "exclamationmark.triangle"
+    let ink = if undone { DIM } else if bad { GOLD } else { ACCENT }
+    v.row("line",ui.Box { gap: 11.0,align: .Center,pad: ui.Insets.xy(14.0,0.0) }) { mut v =>
+        if std.os.target_os() == 1 {
+            let tile = v.style(ui.Style { radius: 13.0,bg: .Some(ui.Color.from_rgb(ink,0.13)) })
+            v.row("tile",ui.Box { w: .Fixed(26.0),h: .Fixed(26.0),align: .Center,justify: .Center,style: tile }) { mut v => icon(mut v,"icon",said.symbol,12.0,ink) }
+        }
+        let when = if n < t.entries.len() { lizard.core.ago(a.wall,t.entries[n].at,a.workspace.preferences.portuguese) } else { "" }
+        let right = if undone { a.translate("Undone") } else { when }
+        let title = a.translate(said.title)
+        let used = v.measure_text(title,ui.Font.sized(13.0,ui.FACE_MEDIUM))+v.measure_text(right,ui.Font.sized(11.5,ui.FACE_MEDIUM))
+        v.text("title",fit(mut v,title,w-85.0,13.0,ui.FACE_MEDIUM),font(mut v,13.0,if undone { DIM } else { INK },ui.FACE_MEDIUM))
+        let room = w-110.0-used
+        if said.note != "" && room > 40.0 { txt(mut v,"note",fit(mut v,said.note,room,12.0,ui.FACE_REGULAR),12.0,DIM) }
+        v.space()
+        if right != "" { txt(mut v,"when",right,11.5,DIM) }
+    }
 }
 
 priv fn activity(a: App, mut v: ui.View<Msg>) {
     let t = a.repo.timeline
     v.scroll("receipt", ui.Box { h: .Fill, gap: 16.0, pad: ui.Insets.all(22.0) }) { mut v =>
-        v.row("head", ui.Box { align: .Center }) { mut v =>
-            headline(mut v,"Activity")
-            v.space()
-            if !a.read_only { quiet(mut v, "inbox", "Agent requests", .Inbox) }
+        if !a.read_only {
+            v.row("head", ui.Box { align: .Center }) { mut v =>
+                v.space()
+                quiet(mut v, "inbox", "Agent requests", .Inbox)
+            }
         }
         let started = false
         for i in 0..a.repo.refs.len() {
@@ -40,8 +58,14 @@ priv fn activity(a: App, mut v: ui.View<Msg>) {
             let i = t.entries.len()-a.selected-1
             let item = t.entries[i]
             let done = i < t.cursor
+            let said = lizard.core.said(item.command)
+            v.text_box("said",if said.note == "" { a.translate(said.title) } else { "${a.translate(said.title)}: ${said.note}" },.Fill,.Hug,font(mut v,16.0,INK,ui.FACE_SEMIBOLD))
+            v.row("state",ui.Box { gap: 9.0,align: .Center }) { mut v =>
             badge(mut v, "ok", if item.command.starts_with("Stopped") || item.command.starts_with("Interrupted") { "Stopped" } else if done { "Completed" } else { "Undone" }, if done { GREEN } else { GOLD })
-            v.text_box("cmd", item.command, .Fill, .Hug, font(mut v, 13.0, INK, ui.FACE_MONO))
+                let when = lizard.core.ago(a.wall,item.at,a.workspace.preferences.portuguese)
+                if when != "" { txt(mut v,"when",when,12.0,DIM) }
+            }
+            
             rule(mut v, "line", false)
             if item.reversible {
                 if item.landing is .Some(landing) {
@@ -49,14 +73,17 @@ priv fn activity(a: App, mut v: ui.View<Msg>) {
                     let source = landing.tracking
                     v.text_box("landed","$verb ${landing.count} incoming from $source",.Fill,.Hug,font(mut v,13.0,SOFT,ui.FACE_MEDIUM))
                 }
-                txt(mut v, "target", if item.reference == "" { "Staging area" } else { item.reference.clone() }, 14.0, SOFT)
-                let before = if item.before == "" { "absent" } else { lizard.core.short(item.before) }
-                let after = if item.after == "" { "absent" } else { lizard.core.short(item.after) }
-                mono(mut v, "range", "$before  →  $after", 13.0, ACCENT)
+                if item.reference != "" { txt(mut v, "target", item.reference.clone(), 14.0, SOFT) }
+                let before = if item.before == "" { "none" } else { lizard.core.short(item.before) }
+                let after = if item.after == "" { "none" } else { lizard.core.short(item.after) }
+                if item.before != "" || item.after != "" { mono(mut v, "range", "$before  →  $after", 13.0, ACCENT) }
                 if !a.read_only && !t.pending && (i == t.cursor || i+1 == t.cursor) {
-                    button(mut v, "recover", if done { "Review undo…" } else { "Review redo…" }, .Recover(!done), true)
+                    button(mut v, "recover", if done { "Undo…" } else { "Redo…" }, .Recover(!done), true)
                 }
-            } else { txt(mut v, "limit", "This operation has no local undo.", 13.0, DIM) }
-        } else if !t.pending { txt(mut v, "hint", "Completed commands will appear here.", 13.0, SOFT) }
+            } else { txt(mut v, "limit", a.translate("This can't be undone here."), 13.0, DIM) }
+            rule(mut v,"git-line",false)
+            txt(mut v,"git",a.translate("What Git ran"),12.0,DIM)
+            v.text_box("cmd", item.command, .Fill, .Hug, font(mut v, 12.0, SOFT, ui.FACE_MONO))
+        } else if !t.pending { txt(mut v, "hint", a.translate("What you do here is listed, with a way to undo it."), 13.0, SOFT) }
     }
 }

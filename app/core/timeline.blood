@@ -14,6 +14,8 @@ namespace lizard.core
     after_index: str = ""
     reversible: bool = true
     landing: Option<Landing> = .None
+    // Seconds since 1970. Receipts made before this was kept have 0.
+    at: u64 = 0
 }
 @derive(std.Json) pub struct Timeline {
     version: u64 = 1

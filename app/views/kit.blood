@@ -189,8 +189,9 @@ priv fn action(mut v: ui.View<Msg>, key: str, symbol: str, label: str, emphasis:
         txt(mut v,"label",label,12.5,if emphasis == .Tinted { INK } else { ink })
         if hint != "" { txt(mut v,"hint",hint,11.5,DIM) }
     }
+    // The visible label already names this. In Blood 0.0.23 a description
+    // would hide that name from VoiceOver.
     v.on_click(move msg)
-    v.describe(0,label)
 }
 // Every pane of the workspace sits in one rounded card. Panes that touch
 // share the edge between them.

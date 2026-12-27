@@ -189,7 +189,7 @@ test "the sidebar, the narrow history and changed files open their own menus" {
     let sh = ui.FakeShell {}
     let _ = scene.step_with(a,mut sh,ui.OutlineText {},draw)
     let body = ui.key("root").child("app").child("body")
-    let .Some(row) = scene.rect_of(body.child("listing").child("list").index(1)) else { assert false; return }
+    let .Some(row) = scene.rect_of(body.child("listing").child("timeline").child("list").index(1)) else { assert false; return }
     right_click(mut scene,mut a,row.x+160.0,row.y+10.0)
     assert a.menu is .Some(menu) && menu.target is .Commit(1,_)
     a.act(.CloseContextMenu)

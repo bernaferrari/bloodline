@@ -1,7 +1,7 @@
 namespace lizard.git
 
 priv fn segment(root: str, range: str, limit: u64) -> Vec<lizard.core.Commit> needs { std.sys.Process,std.sys.Env,Interest } fails { Problem } {
-    history(run(root,["log","--no-ext-diff","--no-textconv","--topo-order","-z","--format=%H%x00%P%x00%an%x00%as%x00%s%x00%x00%ae","--max-count=$limit",range.clone(),"--"])?,true)?
+    history(run(root,["log",LOCAL_DATE,"--no-ext-diff","--no-textconv","--topo-order","-z","--format=%H%x00%P%x00%an%x00%ad%x00%s%x00%x00%ae","--max-count=$limit",range.clone(),"--"])?,true)?
 }
 
 pub fn branch_comparison(root: str, left: lizard.core.Ref, right: lizard.core.Ref, directed: bool) -> lizard.core.Branches needs { std.sys.Process,std.sys.Env,Interest } fails { Problem } {

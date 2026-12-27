@@ -27,6 +27,10 @@ priv fn hash_comment_ext(ext: str) -> bool {
 priv fn dash_comment_ext(ext: str) -> bool {
     match ext { "sql" | "lua" | "hs" | "ada" => true, _ => false }
 }
+// Words such as "in" and "from" are not keywords in a sentence.
+priv fn prose(ext: str) -> bool {
+    match ext { "md" | "markdown" | "mdx" | "txt" | "text" | "rst" | "adoc" | "license" | "readme" | "log" => true, _ => false }
+}
 priv fn file_ext(name: str) -> str {
     let lower = std.text.lower(name)
     let i = lower.len()
@@ -42,6 +46,7 @@ priv fn syntax(text: str) -> Vec<Span> { syntax_for(text, "") }
 
 pub fn syntax_for(text: str, filename: str) -> Vec<Span> {
     let ext = file_ext(filename)
+    if prose(ext) { return [Span { start: 0, end: text.len(), accent: .Text }] }
     let hash_cmt = hash_comment_ext(ext)
     let dash_cmt = dash_comment_ext(ext)
     let spans: Vec<Span> = []
@@ -87,6 +92,11 @@ test "syntax_for handles Python hash comments and SQL dash comments" {
     assert py[py.len()-1].accent == .Comment
     let sql = syntax_for("select 1 -- end", "query.sql")
     assert sql[sql.len()-1].accent == .Comment
+}
+
+test "prose has no keywords" {
+    let line = "Rain from the last day in 10 mm"
+    assert syntax_for(line,"docs/guide.md").len() == 1 && syntax_for(line,"LICENSE").len() == 1 && syntax_for(line,"a.ts").len() > 1
 }
 
 test "syntax preserves original Unicode, escapes, comments and punctuation" {

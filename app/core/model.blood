@@ -3,8 +3,8 @@ namespace lizard.core
 @derive(Eq, Copy) pub enum Side { Index, Work, New, Conflict }
 pub struct Change { side: Side, code: str, path: str }
 pub struct Commit {
-    id: str, parents: Vec<str>, author: str, email: str = "", date: str, subject: str, body: str = "", label: str = "", tag: bool = false
-    tip_count: u64 = 0, remote_tip: u64 = std.u64.MAX
+    id: str, parents: Vec<str>, author: str, email: str = "", date: str, time: str = "", subject: str, body: str = "", label: str = "", tag: bool = false
+    tip_count: u64 = 0, remote_tip: u64 = std.u64.MAX, synced: bool = false
 }
 @derive(Eq, Copy) pub enum Kind { Local, Remote, Tag, Stash, Reflog, Worktree }
 pub struct Ref { kind: Kind, name: str, id: str, detail: str = "", ahead: u64 = 0, behind: u64 = 0, gone: bool = false }
@@ -52,6 +52,34 @@ test "dates drop the current year, keep older ones and leave unknown text alone"
     assert short_date("2026-12-04","2026",false) == "Dec 4" && short_date("2025-01-31","2026",false) == "Jan 31, 2025"
     assert short_date("2026-12-04","",false) == "2026-12-04" && short_date("yesterday","2026",false) == "yesterday"
     assert short_date("2026-12-04","2026",true) == "4 dez" && short_date("2025-02-28","2026",true) == "28 fev 2025"
+}
+
+// The commit just above is this one's only child in the list and has the same
+// author, so their portrait is already on screen.
+pub fn repeats_author(commits: Vec<Commit>, i: u64) -> bool {
+    if i == 0 || i >= commits.len() { return false }
+    let above = commits[i-1]
+    let c = commits[i]
+    above.parents.len() == 1 && above.parents[0] == c.id && above.author == c.author && above.email == c.email
+}
+
+// The first line of a description that a person wrote. Trailers such as
+// "Signed-off-by: …" are for tools.
+pub fn Commit.note(c: Commit) -> str {
+    for raw in c.body.lines() {
+        let line = raw.trim()
+        if line == "" { continue }
+        let head = line[0..line.find(":") ?? 0]
+        if head.contains("-") && !head.contains(" ") { return "" }
+        return line.clone()
+    }
+    ""
+}
+
+priv fn by(id: str, parent: str, who: str) -> Commit { Commit { id: id.clone(),parents: [parent.clone()],author: who.clone(),date: "",subject: "" } }
+test "a portrait repeats only after a merge, a branch or another author" {
+    let list: Vec<Commit> = [by("c","b","Ana"),by("b","a","Ana"),by("a","r","Jo"),by("x","r","Jo")]
+    assert !repeats_author(list,0) && repeats_author(list,1) && !repeats_author(list,2) && !repeats_author(list,3)
 }
 
 pub fn short(id: str) -> str { id[0..id.floor_char_boundary(std.num.min(8u64, id.len()))].clone() }
@@ -109,7 +137,7 @@ pub struct Plan { pick: Option<PickResult> = .None, working: str = "", landing: 
 
 // Keep graph rendering O(visible rows), even when thousands of branches
 // coincide. Resolve the full set of names only when a user requests it.
-@derive(Copy) priv struct Tip { primary: u64, count: u64 }
+@derive(Copy) priv struct Tip { primary: u64, count: u64, synced: bool = false }
 
 pub fn Ref.on_graph(r: Ref) -> bool {
     r.kind == .Local || r.kind == .Tag || (r.kind == .Remote && !r.name.ends_with("/HEAD"))
@@ -127,10 +155,19 @@ pub fn decorate(mut commits: Vec<Commit>, refs: Vec<Ref>) {
         }
         tips.insert(r.id.clone(),tip)
     }
+    // A branch and its own copy on a server are one label, not two.
+    for r in refs {
+        if r.kind != .Remote { continue }
+        let .Some(old) = tips.lookup(r.id) else { continue }
+        let mine = refs[old.primary]
+        let tip = old
+        if mine.kind == .Local && !tip.synced && r.name.ends_with("/${mine.name}") { tip.synced = true; tips.insert(r.id.clone(),tip) }
+    }
     for c in mut commits {
         let .Some(tip) = tips.lookup(c.id) else { continue }
         let r = refs[tip.primary]
         c.tip_count = tip.count
+        c.synced = tip.synced
         if r.kind == .Remote { c.remote_tip = tip.primary }
         else { c.label = r.name.clone(); c.tag = r.kind == .Tag }
     }

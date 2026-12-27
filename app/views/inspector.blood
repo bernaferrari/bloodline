@@ -1,9 +1,34 @@
 namespace lizard
 
 priv fn inspector(a: App, mut v: ui.View<Msg>, w: f32) {
-    let h = a.body_height(v.height())
+    let foot = a.commit_actions()
+    let h = a.body_height(v.height())-(if foot { 49.0f32 } else { 0.0f32 })
     let card = a.framed()
     v.col("detail", ui.Box { h: .Fill, style: if card { pane(mut v,BG,a.wide,true) } else { surface(mut v,BG) } }) { mut v =>
+        inspector_body(a,mut v,w,h)
+        if foot { rule(mut v,"foot-line",false); commit_footer(a,mut v,w) }
+    }
+}
+
+// The next things people do with a commit they are reading.
+pub fn App.commit_actions(a: App) -> bool {
+    a.page == .History && !a.read_only && a.repo.session == "" && a.repo.branch != "" && a.base == "" && a.form == .None && a.plan.is_none() && a.editor.is_none() &&
+        !a.browsing && a.selected < a.rows.len() && a.target is .Some(.Commit(id)) && id == a.oid()
+}
+priv fn commit_footer(a: App, mut v: ui.View<Msg>, w: f32) {
+    let c = a.repo.commits[a.rows[a.selected]]
+    v.row("next",ui.Box { h: .Fixed(48.0),gap: 4.0,align: .Center,pad: ui.Insets.xy(12.0,0.0),style: surface(mut v,BG) }) { mut v =>
+        if c.label != "" && !c.tag && c.label != a.repo.branch && c.id != a.repo.head {
+            action(mut v,"merge","arrow.triangle.merge",fit(mut v,"${a.translate("Merge into")} ${a.repo.branch}…",w-280.0,12.5,ui.FACE_MEDIUM),.Tinted,"",.ContextAction(.JoinBranch(c.label.clone())))
+        } else { action(mut v,"pick","doc.on.doc",a.translate("Copy this change to…"),.Tinted,"",.ContextAction(.PickAt(a.selected))) }
+        v.space()
+        action(mut v,"branch","arrow.triangle.branch",a.translate("New branch here"),.Quiet,"",.Compose(.Branch))
+        if w > 470.0 { action(mut v,"tag","tag",a.translate("New tag"),.Quiet,"",.Compose(.Tag)) }
+    }
+}
+
+priv fn inspector_body(a: App, mut v: ui.View<Msg>, w: f32, h: f32) {
+    {
         if a.modal() { quiet_detail(a,mut v,w); return }
         if a.form==.Submodule && a.plan.is_none() && a.module_input is .Some(input) { module_add_view(mut v,w,input) }
         else if a.form == .Submodule && a.plan.is_none() && a.module_info is .Some(m) { module_view(a,mut v,w,m) }
@@ -215,23 +240,40 @@ priv fn summary(a: App, mut v: ui.View<Msg>, w: f32) {
         .Commit(id) => {
             if a.selected >= a.rows.len() { return }
             let c = a.repo.commits[a.rows[a.selected]]
-            v.row("meta", ui.Box { gap: 8.0, align: .Center }) { mut v =>
-                mono(mut v, "short", lizard.core.short(id), 11.5, ACCENT)
-                v.on_click(.Copy)
-                txt(mut v, "author", fit(mut v, c.author, w-378.0, 12.0, ui.FACE_MEDIUM), 12.0, SOFT)
-                v.on_click(.Search("author:${c.author}"))
-                txt(mut v, "date", lizard.core.short_date(c.date,a.repo.year,a.workspace.preferences.portuguese), 12.0, DIM)
-                v.on_click(.Search("date:${c.date}"))
-                issue_chip(a,mut v,id,c)
+            v.row("head", ui.Box { gap: 4.0, align: .Center, h: .Fixed(36.0) }) { mut v =>
+                let room = w-(if a.base == "" { 200.0f32 } else { 250.0f32 })
+                let serif = std.os.target_os() == 1 && v.measure_text(c.subject, ui.Font.sized(21.0, ui.FACE_USER)) < room
+                let size = if serif { 21.0f32 } else { 16.0f32 }
+                let face = if serif { ui.FACE_USER } else { ui.FACE_SEMIBOLD }
+                v.text_box("title", fit(mut v,c.subject,room,size,face), .Fixed(room), .Hug, font(mut v, size, INK, face))
+                v.on_click(.Message)
                 v.space()
                 if a.base == "" { quiet(mut v, "compare", "Compare", .Compare) }
                 else { quiet(mut v, "stop", "End comparison", .Back) }
                 tool(mut v, "actions", "ellipsis", "More", .Actions)
                 if a.inspecting { tool(mut v,"close","xmark","Close details",.Cancel) }
             }
-            let serif = std.os.target_os() == 1 && v.measure_text(c.subject, ui.Font.sized(22.0, ui.FACE_USER)) < w-40.0
-            v.text_box("title", c.subject, .Fill, .Fixed(43.0), font(mut v, if serif { 22.0 } else { 16.5 }, INK, if serif { ui.FACE_USER } else { ui.FACE_SEMIBOLD }))
-            v.on_click(.Message)
+            v.row("meta", ui.Box { gap: 8.0, align: .Center, h: .Fixed(26.0) }) { mut v =>
+                author_avatar(a,mut v,c,20.0)
+                let when = lizard.core.short_date(c.date,a.repo.year,a.workspace.preferences.portuguese)
+                txt(mut v, "author", fit(mut v, c.author, std.num.max(60.0f32,w-400.0), 12.5, ui.FACE_MEDIUM), 12.5, INK)
+                v.on_click(.Search("author:${c.author}"))
+                txt(mut v, "date", if c.time == "" || w < 460.0 { when } else { "$when, ${c.time}" }, 12.0, DIM)
+                v.on_click(.Search("date:${c.date}"))
+                issue_chip(a,mut v,id,c)
+                v.space()
+                mono(mut v, "short", lizard.core.short(id), 11.5, ACCENT)
+                v.on_click(.Copy)
+                v.describe(0,"Copy commit ID")
+                if w > 440.0 && !c.parents.is_empty() {
+                    txt(mut v,"after",a.translate("after"),11.5,DIM)
+                    for n in 0..std.num.min(2u64,c.parents.len()) {
+                        mono(mut v,"parent$n",lizard.core.short(c.parents[n]),11.5,SOFT)
+                        v.on_click(.OpenBookmark(a.repo.root.clone(),c.parents[n].clone()))
+                        v.describe(0,"Open parent ${lizard.core.short(c.parents[n])}")
+                    }
+                }
+            }
         }
         .Pair { .. } => comparison_header(a,mut v,w)
         .Stash(id) => {
@@ -334,8 +376,8 @@ priv fn patch_header(a: App, mut v: ui.View<Msg>, w: f32) {
                 if p.files.len() > 1 || !(a.target is .Some(.File { .. })) { txt(mut v, "file", fit(mut v, label, w-256.0, 12.0, ui.FACE_MEDIUM), 12.0, INK) }
                 if p.files.len() > 1 { v.on_click(.Files) }
             } else if !pick { txt(mut v, "patch", "Diff", 12.0, SOFT) }
-            mono(mut v, "plus", "+${p.added}", 11.5, GREEN)
-            mono(mut v, "minus", "−${p.removed}", 11.5, RED)
+            if p.added > 0 || p.removed == 0 { mono(mut v, "plus", "+${p.added}", 11.5, GREEN) }
+            if p.removed > 0 { mono(mut v, "minus", "−${p.removed}", 11.5, RED) }
             if w >= (if pick { 578.0f32 } else { 482.0f32 }) && !p.limited { change_bar(mut v,p.added,p.removed) }
             if p.limited { badge(mut v, "limited", "Partial", GOLD) }
             v.space()

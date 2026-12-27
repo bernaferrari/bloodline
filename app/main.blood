@@ -252,7 +252,6 @@ pub fn main() -> u8 {
                             a.shell_news(.Text { run: a.terminal.run,data: move data })
                             if view == "terminal-ended" { a.shell_news(.Ended { run: a.terminal.run }) }
                         }
-                        "gecko" => a.act(.Select(1))
                         "files-open" => { a.act(.Files); a.act(.BrowsePatch(.All(true))) }
                         "stats" => a.act(.Stats(.Open))
                         "stats-time" => { a.act(.Stats(.Open)); a.act(.Stats(.Show(.Time))) }
@@ -360,6 +359,14 @@ pub fn main() -> u8 {
                         }
                         "commit" => { a.act(.Go(.Changes)); drain(mut a, epoch, jobs, replies); a.act(.Compose(.Commit)) }
                         "welcome" => a.act(.Start(.Open))
+                        "welcome-clone" => { a.act(.Start(.Clone)); a.act(.Source("https://github.com/bernaferrari/bloodline")) }
+                        "activity" => a.act(.Go(.Activity))
+                        "commit-menu" => a.act(.OpenContextMenu(ContextMenu { target: .Commit(3,a.repo.commits[3].id.clone()),x: 640.0,y: 280.0 }))
+                        "branch-menu" => for i in 0..a.repo.refs.len() {
+                            if a.repo.refs[i].kind == .Local && a.repo.refs[i].name != a.repo.branch { a.act(.OpenContextMenu(ContextMenu { target: .LocalBranch(i,a.repo.refs[i].name.clone()),x: 170.0,y: 260.0 })); break }
+                        }
+                        "columns" => a.act(.OpenContextMenu(ContextMenu { target: .HistoryColumns,x: 1140.0,y: 640.0 }))
+                        "welcome-new" => a.act(.Start(.Init))
                         _ => a.error = "Unknown capture view."
                     }
                     drain(mut a, epoch, jobs, replies)
@@ -395,7 +402,8 @@ priv fn Observatory.attach(mut o: Observatory, win: ui.Window) needs { Materials
     o.reduced = o.reduced || o.system_reduced
 }
 
-priv fn render(mut a: App, path: str, benchmark: bool) -> u8 needs { Materials, ui.WindowHost, std.sys.Stdio,std.sys.Process } {
+priv fn render(mut a: App, path: str, benchmark: bool) -> u8 needs { Materials, std.sys.Clock, ui.WindowHost, std.sys.Stdio,std.sys.Process } {
+    a.wall = (std.sys.Clock.wall().ns/1_000_000_000).to_u64()
     let width = if a.height == 620.0 { 1020.0f32 } else { 1440.0f32 }
     let win = ui.Window.open(width, a.height, "Bloodline", ui.tokens.Theme.Dark, .Headless)
     if !win.is_open() { return 2 }
@@ -428,7 +436,7 @@ priv fn render(mut a: App, path: str, benchmark: bool) -> u8 needs { Materials, 
     if win.screenshot(path) { 0 } else { 3 }
 }
 
-priv fn window(move a: App, epoch: std.sync.Atomic<u64>, jobs: std.sync.Channel<Job>, replies: std.sync.Channel<Reply>, changes: bool, saves: std.sync.Channel<lizard.core.Workspace>, blocked: std.sync.Atomic<bool>, asks: std.sync.Channel<lizard.core.ShellAsk>, news: std.sync.Channel<lizard.core.ShellNews>) -> u8 needs { Materials, ui.WindowHost, ui.desktop.Host,std.sys.Env,std.sys.Fs,std.sys.Process,std.sys.Random } {
+priv fn window(move a: App, epoch: std.sync.Atomic<u64>, jobs: std.sync.Channel<Job>, replies: std.sync.Channel<Reply>, changes: bool, saves: std.sync.Channel<lizard.core.Workspace>, blocked: std.sync.Atomic<bool>, asks: std.sync.Channel<lizard.core.ShellAsk>, news: std.sync.Channel<lizard.core.ShellNews>) -> u8 needs { Materials, std.sys.Clock, ui.WindowHost, ui.desktop.Host,std.sys.Env,std.sys.Fs,std.sys.Process,std.sys.Random } {
     let win = ui.Window.open(1440.0, 860.0, "Bloodline", ui.tokens.Theme.Dark,
         .Standard { unified_toolbar: true, min_w_pt: 1020.0, min_h_pt: 620.0 })
     if !win.is_open() { return 2 }
@@ -493,6 +501,14 @@ priv fn window(move a: App, epoch: std.sync.Atomic<u64>, jobs: std.sync.Channel<
             } catch { ui.desktop.Error.Failed { .. } | ui.desktop.Error.InvalidInput { .. } | ui.desktop.Error.InvalidUrl { .. } | ui.desktop.Error.Unsupported => a.error = "Folder picker unavailable. Pass the repository path at launch." }
             scene.invalidate()
         }
+        if std.mem.replace(mut a.picking_parent, false) {
+            try {
+                let options = ui.desktop.OpenFileOptions { can_choose_files: false, can_choose_directories: true, title: .Some("Choose where the new repository goes") }
+                if ui.desktop.open_files(options)? is .Some(paths) && !paths.is_empty() { a.destination = paths[0].clone() }
+            } catch { ui.desktop.Error.Failed { .. } | ui.desktop.Error.InvalidInput { .. } | ui.desktop.Error.InvalidUrl { .. } | ui.desktop.Error.Unsupported => a.error = "Folder picker unavailable. Type the folder path." }
+            scene.invalidate()
+        }
+        a.wall = (std.sys.Clock.wall().ns/1_000_000_000).to_u64()
         if a.browser != "" {
             if (try ui.desktop.open_url(a.browser)).is_err() { a.error = "Could not open the browser." }
             a.browser = ""

@@ -1,75 +1,156 @@
 namespace lizard
 
 priv fn recent_row(mut v: ui.View<Msg>, path: str, i: u64) {
-    v.row_ix(i,ui.Box { h: .Fixed(48.0), gap: 12.0, align: .Center, pad: ui.Insets.xy(10.0,0.0), style: clickable(mut v,false,7.0) }) { mut v =>
+    v.row_ix(i,ui.Box { h: .Fixed(38.0), gap: 10.0, align: .Center, pad: ui.Insets.xy(10.0,0.0), style: clickable(mut v,false,8.0) }) { mut v =>
         v.on_click(.Recent(i))
-        if std.os.target_os() == 1 {
-            v.icon_styled("folder","folder",ui.Size { w: 18.0,h: 18.0 },ui.IconSpec {},font(mut v,17.0,SOFT,ui.FACE_MEDIUM))
-        }
-        txt(mut v,"name",fit(mut v,leaf(path),182.0,14.0,ui.FACE_MEDIUM),14.0,INK)
+        icon(mut v,"folder","folder",13.5,DIM)
+        let name = fit(mut v,leaf(path),190.0,13.0,ui.FACE_MEDIUM)
+        txt(mut v,"name",name,13.0,INK)
         v.space()
         let parent = std.path.parent(path) ?? ""
-        let face = ui.Font.sized(12.0,ui.FACE_REGULAR)
+        let face = ui.Font.sized(11.5,ui.FACE_REGULAR)
+        let room = 420.0-v.measure_text(name,ui.Font.sized(13.0,ui.FACE_MEDIUM))-70.0
         let start = 0u64
-        while start < parent.len() && v.measure_text(parent[start..parent.len()],face) > 228.0 {
+        while start < parent.len() && v.measure_text(parent[start..parent.len()],face) > room {
             let suffix = parent[start..parent.len()].clone()
             let next = suffix.find("/") ?? suffix.find("\\") ?? suffix.len()-1
             start += next+1
         }
         let trail = if start == 0 { parent.clone() } else { "…/${parent[start..parent.len()]}" }
-        v.text("foldername",trail,font(mut v,12.0,DIM,ui.FACE_REGULAR))
-        chevron(mut v,"next",false)
+        v.text("foldername",trail,font(mut v,11.5,DIM,ui.FACE_REGULAR))
     }
+    v.describe(0,"Open ${leaf(path)}")
+}
+
+// The three ways in. The first is what most people came to do.
+priv fn way_in(mut v: ui.View<Msg>, key: str, symbol: str, title: str, note: str, first: bool, move msg: Msg) {
+    let ink = if first { ON_PRIMARY } else { INK }
+    let style = v.style(ui.Style { radius: 11.0,bg: .Some(if first { color(PRIMARY) } else { ui.Color.clear() }),
+        hover_bg: .Some(color(if first { PRIMARY_HOVER } else { HOVER })),pressed_bg: .Some(color(if first { PRIMARY_HOVER } else { SELECTED })) })
+    v.row(key,ui.Box { h: .Fixed(64.0),gap: 14.0,align: .Center,pad: ui.Insets.xy(14.0,0.0),style }) { mut v =>
+        if std.os.target_os() == 1 {
+            let tile = v.style(ui.Style { radius: 9.0,bg: .Some(ui.Color.from_rgb(if first { ON_PRIMARY } else { ACCENT },if first { 0.16 } else { 0.12 })) })
+            v.row("tile",ui.Box { w: .Fixed(36.0),h: .Fixed(36.0),align: .Center,justify: .Center,style: tile }) { mut v => icon(mut v,"icon",symbol,15.0,if first { ON_PRIMARY } else { ACCENT }) }
+        }
+        v.col("words",ui.Box { w: .Fill,gap: 4.0 }) { mut v =>
+            v.text("title",title,font(mut v,14.0,ink,ui.FACE_SEMIBOLD))
+            v.text("note",note,font(mut v,12.0,if first { ON_PRIMARY } else { SOFT },ui.FACE_REGULAR))
+        }
+        icon(mut v,"go","chevron.right",10.0,if first { ON_PRIMARY } else { DIM })
+    }
+    v.on_click(move msg)
+    v.describe(0,title)
+}
+
+// Two branches leaving a trunk and running off the edge of the card.
+priv fn branches_art(mut v: ui.View<Msg>, palette: Palette) {
+    v.canvas_static("art",ui.Size { w: 236.0,h: 76.0 }) { mut c =>
+        let trunk = lane_ink(0,palette)
+        let above = lane_ink(2,palette)
+        let below = lane_ink(3,palette)
+        c.cubic_bezier(pt(66.0,38.0),pt(88.0,38.0),pt(84.0,11.0),pt(110.0,11.0),stroke(above,2.5))
+        c.line(pt(110.0,11.0),pt(236.0,11.0),stroke(above,2.5))
+        c.cubic_bezier(pt(122.0,38.0),pt(144.0,38.0),pt(140.0,65.0),pt(166.0,65.0),stroke(below,2.5))
+        c.line(pt(166.0,65.0),pt(236.0,65.0),stroke(below,2.5))
+        c.line(pt(16.0,38.0),pt(236.0,38.0),stroke(trunk,2.5))
+        for (x,y,ink) in [(16.0f32,38.0f32,trunk),(66.0,38.0,trunk),(122.0,38.0,trunk),(188.0,38.0,trunk),(116.0,11.0,above),(166.0,11.0,above),(178.0,65.0,below)] {
+            dot(mut c,x,y,6.6,palette.panel)
+            dot(mut c,x,y,5.4,ink)
+            dot(mut c,x,y,2.8,palette.panel)
+        }
+    }
+    v.decorative()
+}
+
+priv fn start_note(a: App) -> str {
+    if a.busy { return if std.os.target_os() == 1 && a.requested_root != "" { a.translate("If macOS asks for folder access, respond to the prompt.") } else { "" } }
+    if a.requested_root != "" && a.error != "" { a.translate("Choose the repository folder again or retry after checking access.") } else { "" }
 }
 
 priv fn welcome(a: App, mut v: ui.View<Msg>) {
     if a.form == .Account { let width = v.width(); account_view(a,mut v,width); return }
-    let title = match a.start { .Open => a.translate("Open a repository"), .Clone => a.translate("Clone a repository"), .Init => a.translate("Create a repository") }
-    v.col("welcome",ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v =>
-        v.col("start",ui.Box { w: .Fixed(514.0), gap: 18.0 }) { mut v =>
-            v.row("heading",ui.Box { gap: 12.0, align: .Center }) { mut v =>
-                mark(mut v,colors(a))
-                headline(mut v,if a.busy { a.translate("Opening repository…") } else { title })
-                v.space()
-                if a.busy || a.repo.root != "" { quiet(mut v,"back",if a.busy { a.translate("Cancel") } else { a.translate("Back") },.Cancel) }
-            }
-            if a.busy {
-                if std.os.target_os() == 1 && a.requested_root != "" {
-                    txt(mut v,"access",a.translate("If macOS asks for folder access, respond to the prompt."),13.0,SOFT)
-                }
-                return
-            }
-            if a.requested_root != "" && a.error != "" && a.start == .Open {
-                txt(mut v,"access",a.translate("Choose the repository folder again or retry after checking access."),13.0,SOFT)
-            }
-            let src_style = input_style(mut v, a.source == "", NAV)
-            let dst_style = input_style(mut v, a.destination == "", NAV)
-            if a.start == .Clone {
-                v.field("source",a.translate("HTTPS, SSH or absolute path · no credentials"),a.source,ui.FieldSpec { w: .Fill, h: .Fixed(32.0), style: src_style }) { move text => .Source(move text) }
-            }
-            v.row("path",ui.Box { gap: 10.0, align: .Center }) { mut v =>
-                v.field("destination",if a.start == .Open { a.translate("Repository path") } else { a.translate("Absolute path to a new folder") },a.destination,ui.FieldSpec { w: .Fill, h: .Fixed(32.0), style: dst_style }) { move text => .Destination(move text) }
-                if a.start == .Open && a.destination == "" { button(mut v,"pick",a.translate("Choose folder…"),.Open,true) }
-                else if a.destination != "" { button(mut v,"continue",match a.start { .Open => a.translate("Open"), .Clone => a.translate("Clone"), .Init => a.translate("Create") },.Launch,true) }
-            }
-            if a.start != .Open { txt(mut v,"note",a.translate("Use a trusted folder. Git may run configured programs."),12.0,GOLD) }
-            v.row("modes",ui.Box { gap: 6.0, align: .Center }) { mut v =>
-                if a.start == .Open && (a.read_only || a.requested_root == "") { quiet(mut v,"paste",a.translate("Use copied folder…"),.Desktop(.PasteFolder)) }
-                if a.start != .Open { quiet(mut v,"open",a.translate("Open existing"),.Start(.Open)) }
-                if !a.read_only {
-                    if a.start != .Clone { quiet(mut v,"clone",a.translate("Clone repository…"),.Start(.Clone)) }
-                    if a.start != .Init { quiet(mut v,"init",a.translate("Initialize…"),.Start(.Init)) }
-                    if a.start == .Clone { v.space(); quiet(mut v,"login",a.translate("GitHub sign-in…"),.Account) }
-                }
-                if a.requested_root != "" { quiet(mut v,"retry",a.translate("Retry"),.Refresh) }
-            }
-            if a.start == .Open && !a.workspace.recent.is_empty() {
-                rule(mut v,"line",false)
-                txt(mut v,"recent",a.translate("Recent repositories"),12.0,DIM)
-                v.col("items",ui.Box {}) { mut v =>
-                    for i in 0..std.num.min(4u64,a.workspace.recent.len()) { recent_row(mut v,a.workspace.recent[i],i) }
-                }
+    v.col("welcome",ui.Box { h: .Fill, align: .Center, justify: .Center, style: surface(mut v,NAV) }) { mut v =>
+        let card = v.style(ui.Style { bg: .Some(color(PANEL)),border: .Some(color(LINE)),border_w: 1.0,radius: 18.0,clip_children: true,
+            shadow_blur: 60.0,shadow_dy: 22.0,shadow_alpha: 0.30 })
+        v.col("start",ui.Box { w: .Fixed(std.num.min(520.0f32,v.width()-32.0)), style: card }) { mut v =>
+            if a.start == .Open || a.busy { ways_in(a,mut v) } else { new_repository(a,mut v) }
+        }
+    }
+}
+
+priv fn ways_in(a: App, mut v: ui.View<Msg>) {
+    v.row("heading",ui.Box { h: .Fixed(112.0),align: .Center,pad: ui.Insets { left: 28.0 } }) { mut v =>
+        if a.busy { headline(mut v,a.translate("Opening repository…")); v.space(); quiet(mut v,"back",a.translate("Cancel"),.Cancel); v.spacer("edge",.Fixed(20.0),.Hug); return }
+        headline(mut v,"Bloodline")
+        v.space()
+        branches_art(mut v,colors(a))
+    }
+    let note = start_note(a)
+    if note != "" { v.row("status",ui.Box { pad: ui.Insets { left: 28.0,right: 28.0,bottom: 16.0 } }) { mut v => v.text_box("access",note,.Fill,.Hug,font(mut v,13.0,SOFT,ui.FACE_REGULAR)) } }
+    if a.busy { return }
+    v.col("choices",ui.Box { gap: 6.0,pad: ui.Insets.xy(20.0,0.0) }) { mut v =>
+        way_in(mut v,"pick","folder",a.translate("Open a repository"),a.translate("Choose an existing Git folder on this computer."),true,.Open)
+        if !a.read_only {
+            way_in(mut v,"clone","square.and.arrow.down",a.translate("Clone a repository"),a.translate("Copy a project from GitHub, GitLab or any Git link."),false,.Start(.Clone))
+            way_in(mut v,"init","plus",a.translate("Create a repository"),a.translate("Start a new project in its own folder."),false,.Start(.Init))
+        }
+    }
+    v.col("typed",ui.Box { pad: ui.Insets { left: 28.0,right: 28.0,top: 14.0,bottom: 16.0 } }) { mut v =>
+        v.row("path",ui.Box { gap: 8.0,align: .Center }) { mut v =>
+            input(mut v,"destination",a.translate("Or paste a folder path"),a.destination,NAV) { move text => .Destination(move text) }
+            if a.destination != "" { button(mut v,"continue",a.translate("Open"),.Launch,true) }
+            else if a.requested_root != "" { button(mut v,"retry",a.translate("Retry"),.Refresh,false) }
+            else { button(mut v,"paste",a.translate("Use copied folder"),.Desktop(.PasteFolder),false) }
+        }
+    }
+    rule(mut v,"line",false)
+    if !a.workspace.recent.is_empty() {
+        v.col("recents",ui.Box { gap: 4.0,pad: ui.Insets { left: 18.0,right: 18.0,top: 14.0,bottom: 10.0 } }) { mut v =>
+            v.row("title",ui.Box { pad: ui.Insets.xy(10.0,0.0) }) { mut v => txt(mut v,"recent",a.translate("Recent repositories"),11.5,DIM) }
+            v.col("items",ui.Box {}) { mut v =>
+                for i in 0..std.num.min(4u64,a.workspace.recent.len()) { recent_row(mut v,a.workspace.recent[i],i) }
             }
         }
+        rule(mut v,"end",false)
+    }
+    v.row("foot",ui.Box { h: .Fixed(46.0),gap: 7.0,align: .Center,pad: ui.Insets { left: 28.0,right: 20.0 } }) { mut v =>
+        icon(mut v,"safe","checkmark.shield",12.0,GREEN)
+        txt(mut v,"local",a.translate("Your repositories stay on this computer."),12.0,SOFT)
+        v.space()
+        if a.repo.root != "" { quiet(mut v,"back",a.translate("Back"),.Cancel) }
+    }
+}
+
+priv fn form_label(mut v: ui.View<Msg>, key: str, text: str) { v.text(key,text,font(mut v,12.5,INK,ui.FACE_SEMIBOLD)) }
+
+priv fn new_repository(a: App, mut v: ui.View<Msg>) {
+    let clone = a.start == .Clone
+    v.col("form",ui.Box { h: .Hug,gap: 18.0,pad: ui.Insets.all(24.0) }) { mut v =>
+        dialog_head(mut v,if clone { "square.and.arrow.down" } else { "plus" },ACCENT,a.translate(if clone { "Clone a repository" } else { "Create a repository" }),
+            a.translate(if clone { "Copy a repository from a server into a folder on this computer." } else { "Start a new Git repository in a folder on this computer." }),472.0)
+        v.col("from",ui.Box { gap: 7.0 }) { mut v =>
+            form_label(mut v,"label",a.translate(if clone { "Repository link" } else { "Name" }))
+            input(mut v,"source",if clone { "https://github.com/owner/project" } else { "my-project" },a.source,NAV) { move text => .Source(move text) }
+            v.text("hint",a.translate(if clone { "An HTTPS or SSH link, or a folder path. Leave passwords out of it." } else { "Letters, numbers, dots, dashes and underscores." }),font(mut v,12.0,DIM,ui.FACE_REGULAR))
+        }
+        v.col("into",ui.Box { gap: 7.0 }) { mut v =>
+            form_label(mut v,"label",a.translate("Save to"))
+            v.row("path",ui.Box { gap: 8.0,align: .Center }) { mut v =>
+                input(mut v,"destination",a.translate("The folder it should go in"),a.destination,NAV) { move text => .Destination(move text) }
+                button(mut v,"choose",a.translate("Choose folder…"),.PickParent,false)
+            }
+            let place = a.new_place()
+            v.text("hint",if place == "" { a.translate("Git may run programs set up on this computer, so use a folder you trust.") } else { fit(mut v,"${a.translate("Creates")} $place",468.0,12.0,ui.FACE_REGULAR) },font(mut v,12.0,if place == "" { DIM } else { SOFT },ui.FACE_REGULAR))
+        }
+    }
+    rule(mut v,"line",false)
+    v.row("actions",ui.Box { h: .Fixed(60.0),gap: 8.0,align: .Center,pad: ui.Insets.xy(20.0,0.0) }) { mut v =>
+        if clone { quiet(mut v,"login",a.translate("GitHub sign-in…"),.Account) }
+        else { quiet(mut v,"clone",a.translate("Clone an existing one instead"),.Start(.Clone)) }
+        v.space()
+        button(mut v,"cancel",a.translate("Cancel"),.Start(.Open),false)
+        let label = a.translate(if clone { "Clone repository" } else { "Create repository" })
+        if a.new_place() != "" { button(mut v,"continue",label,.Launch,true) }
+        else { v.row("waiting",ui.Box { w: .Hug,h: .Fixed(29.0),align: .Center,pad: ui.Insets.xy(11.0,0.0),style: v.style(ui.Style { radius: 7.0,bg: .Some(color(BUTTON)),opacity: 0.55 }) }) { mut v => txt(mut v,"label",label,12.5,SOFT) } }
     }
 }

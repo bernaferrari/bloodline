@@ -3,13 +3,7 @@ namespace lizard
 priv fn palette(a: App, mut v: ui.View<Msg>, w: f32) {
     let rows = a.palette_rows()
     v.col("summary",ui.Box { h: .Fill,gap: 12.0,pad: ui.Insets.all(18.0) }) { mut v =>
-        v.row("heading",ui.Box { align: .Center,gap: 8.0 }) { mut v =>
-            headline(mut v,a.translate("Commands"))
-            if a.repo.session != "" { badge(mut v,"session",a.translate("In progress"),GOLD) }
-            v.space()
-            quiet(mut v,"close",a.translate("Close"),.Cancel)
-        }
-        search_box(mut v,"draft",a.translate("Search actions or type a shortcut"),a.draft,false) { move text => .Edit(move text) }
+        search_box(mut v,"draft",a.translate("Search commands and branches…"),a.draft,false) { move text => .Edit(move text) }
         if rows.is_empty() { txt(mut v,"empty",a.translate("No commands match this selection."),13.0,SOFT) }
         v.scroll("commands",ui.Box { h: .Fill,gap: 2.0 }) { mut v =>
             let size = std.num.max(3i64,((a.body_height(v.height())-160.0)/37.0).to_i64()).to_u64()
@@ -22,6 +16,10 @@ priv fn palette(a: App, mut v: ui.View<Msg>, w: f32) {
                     let room = if w>=400.0 { w-235.0 } else { w-138.0 }
                     txt(mut v,"name",fit(mut v,item.label,room,13.0,ui.FACE_MEDIUM),13.0,if i==a.cursor { ACCENT } else { INK })
                     if item.checked { txt(mut v,"current","✓",12.0,ACCENT) }
+                    if item.note != "" && w >= 500.0 {
+                        let used = v.measure_text(item.label,ui.Font.sized(13.0,ui.FACE_MEDIUM))
+                        txt(mut v,"note",fit(mut v,item.note,w-215.0-used,12.0,ui.FACE_REGULAR),12.0,DIM)
+                    }
                     v.space()
                     if item.key != "" { txt(mut v,"key",item.key,12.0,SOFT) }
                     else if i == a.cursor { txt(mut v,"next","↵",14.0,ACCENT) }
@@ -29,6 +27,11 @@ priv fn palette(a: App, mut v: ui.View<Msg>, w: f32) {
                 v.describe(if i==a.cursor { ui.SELECTED } else { 0u8 },item.label)
             }
         }
-        txt(mut v,"hint",a.translate("↑ ↓   Choose      ↵   Open      Esc   Close"),12.0,DIM)
+        v.row("foot",ui.Box { align: .Center }) { mut v =>
+            txt(mut v,"hint",a.translate("↑ ↓   Choose      ↵   Open      Esc   Close"),12.0,DIM)
+            v.space()
+            if a.repo.session != "" { badge(mut v,"session",a.translate("In progress"),GOLD) }
+            else { txt(mut v,"count",if a.workspace.preferences.portuguese { "${rows.len()} resultados" } else if rows.len() == 1 { "1 result" } else { "${rows.len()} results" },12.0,DIM) }
+        }
     }
 }

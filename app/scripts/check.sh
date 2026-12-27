@@ -13,7 +13,7 @@ reject() {
 }
 reject 'lizard\.git\.|ui\.|std\.(os|sys|tasks)\.' core/*.blood
 reject 'ui\.' git/*.blood
-reject 'lizard\.git\.|std\.sys\.' state.blood replies.blood commands.blood tabs.blood bindings.blood navigation.blood branch_navigation.blood workspace_navigation.blood patch_files.blood inspector_reads.blood changes.blood draft.blood integration.blood bloodline.blood code.blood background.blood custom.blood sheet.blood browse.blood insights.blood issues.blood assist.blood climb.blood terminal.blood views/*.blood
+reject 'lizard\.git\.|std\.sys\.' state.blood replies.blood commands.blood tabs.blood bindings.blood navigation.blood branch_navigation.blood workspace_navigation.blood patch_files.blood inspector_reads.blood changes.blood draft.blood integration.blood bloodline.blood code.blood background.blood custom.blood sheet.blood browse.blood insights.blood issues.blood assist.blood start.blood terminal.blood views/*.blood
 for source in *.blood git/*.blood cli/*.blood; do
     case "$source" in git/process.blood) continue ;; esac
     reject 'std\.sys\.(command|spawn_io|Process\.run)' "$source"

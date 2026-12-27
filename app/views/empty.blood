@@ -1,0 +1,43 @@
+namespace lizard
+
+// A screen with nothing on it says why, and offers the next step.
+priv fn calm(mut v: ui.View<Msg>, symbol: str, ink: u32, title: str, note: str, actions: |mut ui.View<Msg>| -> ()) {
+    v.col("calm",ui.Box { h: .Fill,align: .Center,justify: .Center,gap: 8.0,pad: ui.Insets { left: 24.0,right: 24.0,bottom: 36.0 } }) { mut v =>
+        if std.os.target_os() == 1 {
+            let tile = v.style(ui.Style { radius: 14.0,bg: .Some(ui.Color.from_rgb(ink,0.13)) })
+            v.row("tile",ui.Box { w: .Fixed(48.0),h: .Fixed(48.0),align: .Center,justify: .Center,style: tile }) { mut v => icon(mut v,"icon",symbol,20.0,ink) }
+            v.spacer("air",.Hug,.Fixed(5.0))
+        }
+        v.text("title",title,font(mut v,16.0,INK,ui.FACE_SEMIBOLD))
+        v.describe_heading()
+        v.text_box("note",note,.Fixed(std.num.min(380.0f32,v.width()-60.0)),.Hug,v.style(ui.Style { color: .Some(color(SOFT)),font: ui.Font.aligned(13.0,ui.FACE_REGULAR,.Center) }))
+        v.spacer("before",.Hug,.Fixed(7.0))
+        v.row("actions",ui.Box { w: .Hug,align: .Center,gap: 9.0 }) { mut v => actions(mut v) }
+    }
+}
+
+pub fn App.calm_changes(a: App) -> bool {
+    a.page == .Changes && a.repo.changes.is_empty() && a.repo.session == "" && !a.message.amend && !a.wide && !a.browsing &&
+        a.editor.is_none() && (a.form == .None || a.form == .Palette || a.modal()) && (a.plan.is_none() || a.modal())
+}
+
+priv fn calm_changes(a: App, mut v: ui.View<Msg>, w: f32) {
+    v.col("listing",ui.Box { w: .Fixed(w),h: .Fill,style: pane(mut v,PANEL,true,true) }) { mut v =>
+        if a.repo.head == "" { first_commit(a,mut v); return }
+        calm(mut v,"checkmark.circle",GREEN,a.translate("Everything is committed"),a.translate("New changes will appear here for review.")) { mut v =>
+            button(mut v,"history",a.translate("See your history"),.Go(.History),false)
+            if !a.read_only { button(mut v,"amend",a.translate("Amend last commit"),.Amend,false) }
+        }
+    }
+}
+
+priv fn first_commit(a: App, mut v: ui.View<Msg>) {
+    let ready = !a.repo.changes.is_empty()
+    calm(mut v,if ready { "circle.dashed" } else { "doc.badge.plus" },ACCENT,
+        a.translate(if ready { "Ready for your first commit" } else { "No commits yet" }),
+        a.translate(if ready { "Choose the files to save. Your first commit is a snapshot of them." } else { "Add a file to the project folder. Your first commit saves a snapshot of the files you choose." })) { mut v =>
+        if ready { button(mut v,"review",a.translate("Review and commit"),.Go(.Changes),true); return }
+        if !a.read_only { button(mut v,"readme",a.translate("Add a README"),.Desktop(.Readme),true) }
+        button(mut v,"folder",a.translate("Show project folder"),.Desktop(.Repository),false)
+    }
+}

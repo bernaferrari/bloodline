@@ -12,9 +12,9 @@ Native, small and fast. Written entirely in [Blood](https://github.com/anomalyco
 
 </div>
 
-<img src="docs/images/history.webp" alt="The Bloodline window in Crimson. Branches and a small calendar of ruby tiles on the left, and a commit graph with coloured lines, author initials and branch labels. A small red gecko sits on the current commit.">
+<img src="docs/images/history.webp" alt="The Bloodline window in Crimson. Branches and a small calendar of ruby tiles on the left, and a commit graph with coloured lines, author portraits, and branch labels after each message. A dashed amber ring at the top stands for uncommitted changes.">
 
-The gecko marks where you are. When you commit or switch, it climbs to the new place.
+Your place is the filled branch label. A dashed ring above it means you have changes to commit.
 
 ## Your history, in Orbit
 

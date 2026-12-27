@@ -33,7 +33,9 @@ Every path and command on this page is relative to the `app/` folder.
 | `core/custom.blood`, `git/custom.blood`, `custom.blood` | User commands: placeholders become separate arguments, never a shell string |
 | `core/issues.blood`, `git/issues.blood`, `issues.blood` | Issue keys, tracker addresses, GitHub issue search |
 | `core/assist.blood`, `git/assist.blood`, `assist.blood` | Held-back files, redaction, the exact request, the key in the credential helper, strict answers |
-| `background.blood`, `climb.blood`, `views/gecko.blood` | Timed fetch and the gecko on HEAD |
+| `background.blood`, `views/gecko.blood` | Timed fetch and the calendar chameleon |
+| `start.blood`, `views/start.blood`, `views/empty.blood` | Opening, cloning and creating a repository, and what an empty one shows |
+| `core/said.blood` | Git commands in plain words for Activity |
 | `core/terminal.blood`, `git/terminal.blood`, `terminal.blood`, `views/terminal.blood` | Screen emulator without I/O, the shell thread, panel state, the drawn grid |
 | `main.blood`, `storage.blood` | Host lifetime, clipboard, picker, background Git worker and separate session writer |
 | `cli/` | Terminal interface, JSON schemas and MCP session protocol |

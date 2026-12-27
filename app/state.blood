@@ -38,14 +38,14 @@ namespace lizard
     Server, Contact, LocalTips, CompareParents, Containing, FindRef, FilterRef(str), OpenRef, OpenSync, Sync(u64), SyncAction(lizard.core.Operation), CompareExchange
     KeepBlock(lizard.core.Block,lizard.core.PickSide), NextBlock(bool), UndoBlock, ManualEdit
     DiscardMode, DiscardRow(u64), IgnoreFile, CopyPath, EditConflict, Newline, EditRow { i: u64, value: Option<str>, add: bool }, SaveEdit
-    Density, Folder(str), Layer(u64), Batch(bool), PickFile(u64,bool), StagePicked(bool), Paths(str), Wide, FindPatch, Needle(str), Hit(bool), Split, Start(Start), Launch, Source(str), Destination(str), Tab(u64), CloseTab(u64), Recent(u64), Template, AddLine, Body(u64, Option<str>), Author(str), Amend, Sign, Signoff
-    Tree, TreeParent, TreeMode(bool), Blob(u64), Global, Choose(lizard.core.Operation), Trust, Open, Refresh, Reconcile, Recover(bool), More, All, Ref(u64), OnlyRef(u64), Sidebar(lizard.core.Kind), Go(Page)
+    Density, Folder(str), Layer(u64), Batch(bool), PickFile(u64,bool), StagePicked(bool), Paths(str), Wide, FindPatch, Needle(str), Hit(bool), Split, Start(Start), PickParent, Launch, Source(str), Destination(str), Tab(u64), CloseTab(u64), Recent(u64), Template, AddLine, Body(u64, Option<str>), Author(str), Amend, Sign, Signoff
+    Tree, TreeParent, TreeMode(bool), Blob(u64), Global, NewBranch, Choose(lizard.core.Operation), Trust, Open, Refresh, Reconcile, Recover(bool), More, All, Ref(u64), OnlyRef(u64), Sidebar(lizard.core.Kind), Go(Page)
     StageRow(u64), Subject(str), Select(u64), Step(bool), Search(str), RevealMatch(str), BrowseTips(str), Day(str), Copy, Compare, Swap, Back, Inspect(bool), File(u64), StepFile(bool), Files, BrowsePatch(PatchBrowse), Expand(u64), Message, ShowCommand, CloseDetail
     QuickCommit, ToggleDescription, IdentityName(str), IdentityEmail(str), SaveIdentity, CancelIdentity
     SaveAndStage, QuickFetch, SyncPull(lizard.core.PullStrategy), PushLease, Maint(lizard.core.MaintKind), SetAsidePending, UndoDrop, RestoreSetAside, DiscardWholeFile
     OpenContextMenu(ContextMenu), CloseContextMenu, RunContextItem(Msg), ContextAction(MenuAction)
     ToggleSidebar, SidebarDrag(bool, f32), ResizeMiddle(f32), ToggleWrap, ToggleWhitespace, Context(u64), UseApp(bool,str), GoHead, PhotoMode(PhotoMode), PhotoShare(f32), JumpHunk(bool)
-    Edit(str), Compose(Form), Prepare, Stage, SelectLines, ExitLines, LineDrag(LineDrag), Line(u64), Hunk(u64), Apply, Cancel, Find, Clear
+    Edit(str), StartThere, Compose(Form), Prepare, Stage, SelectLines, ExitLines, LineDrag(LineDrag), Line(u64), Hunk(u64), Apply, Cancel, Find, Clear
     Scroll { list: List, dy: i64 }
 }
 
@@ -56,7 +56,6 @@ pub struct App {
     stats: StatsPanel = StatsPanel {}
     issues: IssuePanel = IssuePanel {}
     assist: AssistPanel = AssistPanel {}
-    climb: Climb = Climb {}
     terminal: TerminalPanel = TerminalPanel {}
     custom: CustomPanel = CustomPanel {}, trusted_commands: str = ""
     code: CodeSearch = CodeSearch {}, landing: Option<Landing> = .None, visiting: str = ""
@@ -136,7 +135,10 @@ pub struct App {
     requests: Vec<lizard.core.Ticket> = [], reviewing: Option<u64> = .None
     plan: Option<lizard.core.Plan> = .None, activity: Vec<str> = []
     transport: bool = false, stopping: bool = false, writing: bool = false, error: str = "", notice: str = "", ticket: u64 = 0, pending: Option<Job> = .None
-    stale: bool = false, busy: bool = false, locked: bool = false, picking: bool = false, template: bool = false, copy: str = ""
+    start_there: bool = false
+    // Seconds since 1970, for "5 min ago".
+    wall: u64 = 0
+    stale: bool = false, busy: bool = false, locked: bool = false, picking: bool = false, picking_parent: bool = false, template: bool = false, copy: str = ""
 }
 
 pub fn App.queue(mut a: App, move task: Task) {
@@ -824,16 +826,11 @@ pub fn App.act(mut a: App, move msg: Msg) {
             a.hit = if next { (a.hit+1)%a.hits.len() } else { (a.hit+a.hits.len()-1)%a.hits.len() }
             a.jump(a.hits[a.hit])
         }
-        .Start(mode) => if !a.read_only || mode == .Open { a.home = true; a.start = mode }
+        .Start(mode) => a.begin(mode)
+        .PickParent => a.picking_parent = !a.read_only
         .Source(text) => a.source = move text
         .Destination(text) => a.destination = move text
-        .Launch => {
-            if a.start == .Open { a.open(a.destination.clone()) }
-            else if a.start == .Clone && a.source.trim() == "" { a.error = "Enter a clone source." }
-            else if !a.read_only {
-                a.queue(.Start { dest: a.destination.clone(), source: if a.start == .Init { "" } else { a.source.trim() } })
-            }
-        }
+        .Launch => a.launch()
         .Tab(i) => if i < a.workspace.tabs.len() { a.open(a.workspace.tabs[i].root.clone()) }
         .Recent(i) => if i < a.workspace.recent.len() { a.open(a.workspace.recent[i].clone()) }
         .CloseTab(i) => a.close_tab(i)
@@ -861,6 +858,15 @@ pub fn App.act(mut a: App, move msg: Msg) {
             a.dirty = true
         }
         .Choose(op) => a.choose(op)
+        // At the commit you are reading, or else where you are now.
+        .NewBranch => {
+            if a.page != .History || a.selected >= a.rows.len() {
+                let here = for n in 0..a.rows.len() { if a.repo.commits[a.rows[n]].id == a.repo.head { break n } } else { a.choose(.CreateSwitch); return }
+                a.act(.Go(.History))
+                a.select(here)
+            }
+            a.act(.Compose(.Branch))
+        }
         .Reconcile => a.prepare(.Reconcile)
         .Recover(redo) => a.run_direct(.Recover(redo))
         .Open => a.picking = true
@@ -984,6 +990,9 @@ pub fn App.act(mut a: App, move msg: Msg) {
             a.browsing = false
             a.cursor = 0
             a.form = form
+            // Starting where you are touches no file, so that is the default.
+            // Elsewhere it would swap the files, so it is asked for.
+            if form == .Branch { a.start_there = a.oid() != "" && a.oid() == a.repo.head }
             if form == .Commit {
                 a.draft = a.message.subject.clone()
                 a.review(.Staged)
@@ -994,6 +1003,7 @@ pub fn App.act(mut a: App, move msg: Msg) {
             a.draft = move value
             if a.browsing { a.filter_tree() }
             if a.form == .Commit { a.message.subject = a.draft.clone(); a.dirty = true } }
+        .StartThere => a.start_there = !a.start_there
         .ToggleDescription => a.description_open = !a.description_open
         .IdentityName(name) => if a.identity_prompt is .Some(p) { let next = p.clone(); next.name = move name; a.identity_prompt = .Some(move next) }
         .IdentityEmail(email) => if a.identity_prompt is .Some(p) { let next = p.clone(); next.email = move email; a.identity_prompt = .Some(move next) }
@@ -1087,7 +1097,7 @@ pub fn App.act(mut a: App, move msg: Msg) {
                 .Palette => a.run_command(a.cursor)
                 .Operation => a.submit()
                 .Commit => a.run_direct(.Record(a.message.clone()))
-                .Branch => a.run_direct(.Branch { name, id })
+                .Branch => if a.start_there { a.run_direct(.Run(lizard.core.Request { op: .CreateSwitch,value: name,id })) } else { a.run_direct(.Branch { name, id }) }
                 .Tag => a.run_direct(.Tag { name, id })
                 .Flow => a.flow_action(.Start)
                 .Submodule | .Origins | .Integration | .Group | .Inbox | .Sync | .Account | .Reviews | .Actions | .Summary | .Settings | .Shortcuts | .None => {}
@@ -1209,8 +1219,8 @@ pub fn App.jump(mut a: App, index: u64) {
 }
 
 pub fn App.row_height(a: App) -> f32 {
-    if a.page == .History && a.workspace.compact { return if a.workspace.preferences.graph_avatars { 42.0 } else { 36.0 } }
-    if a.overview() { return 44.0 }
+    if a.page == .History && a.workspace.compact { return if a.workspace.preferences.graph_avatars { 34.0 } else { 30.0 } }
+    if a.tabled() { return 44.0 }
     if a.page == .Changes { return CHANGE_H }
     48.0
 }

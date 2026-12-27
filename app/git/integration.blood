@@ -61,7 +61,7 @@ priv fn integration(root: str, branch: str, head: str, r: lizard.core.Request) -
         let (summary,pick) = cherry_preview(root,head,branch,r)?
         // First-parent order is the history below the new tip, even when the
         // selection is outside the current page or a merge is near HEAD.
-        for c in history(run(root,["log","--first-parent","--max-count=4","--no-ext-diff","--no-textconv","-z","--format=%H%x00%P%x00%an%x00%as%x00%s%x00",head.clone(),"--"])?)? {
+        for c in history(run(root,["log",LOCAL_DATE,"--first-parent","--max-count=4","--no-ext-diff","--no-textconv","-z","--format=%H%x00%P%x00%an%x00%ad%x00%s%x00",head.clone(),"--"])?)? {
             pick.destination.push(lizard.core.PickSource { id: c.id.clone(),subject: c.subject.clone(),parent: if c.parents.is_empty() { "" } else { c.parents[0].clone() } })
         }
         return Invocation { args,evidence: move summary,pick: .Some(move pick) }

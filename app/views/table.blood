@@ -2,18 +2,20 @@ namespace lizard
 
 @derive(Copy) priv struct Columns { graph: f32, message: f32, author: f32, hash: f32, date: f32 }
 
-priv fn table_columns(width: f32, rail: f32) -> Columns {
-    let graph = std.num.max(rail,if width > 950.0 { 116.0f32 } else { 91.0f32 })
-    let author = std.num.clamp(width*0.16,120.0f32,205.0f32)
-    let hash = if width > 720.0 { 128.0f32 } else { 0.0f32 }
-    let date = 86.0f32
+// The message keeps its room. Author leaves first, then the ID, then the date.
+priv fn table_columns(a: App, width: f32, rail: f32) -> Columns {
+    let p = a.workspace.preferences
+    let graph = std.num.max(rail,if width > 950.0 { 116.0f32 } else { 78.0f32 })
+    let author = if p.show_author && width > 700.0 { std.num.clamp(width*0.16,120.0f32,205.0f32) } else { 0.0f32 }
+    let hash = if p.show_id && width > 640.0 { 92.0f32 } else { 0.0f32 }
+    let date = if p.show_date && width > 330.0 { if width > 640.0 { 86.0f32 } else { 74.0f32 } } else { 0.0f32 }
     Columns { graph, message: std.num.max(90.0f32,width-graph-author-hash-date-18.0), author, hash, date }
 }
 
 priv fn table_label(mut v: ui.View<Msg>, key: str, text: str, width: f32) {
     v.text_box(key,text,.Fixed(width),.Hug,v.style(ui.Style { color: .Some(color(DIM)), font: ui.Font.aligned(11.5,ui.FACE_MEDIUM,if key == "date" { .Right } else { .Left }) }))
 }
-priv fn history_table(a: App, mut v: ui.View<Msg>, w: f32) {
+priv fn history_table(a: App, mut v: ui.View<Msg>, w: f32, whole: bool) {
     if !a.find_ref && a.selected < a.rows.len() && a.repo.commits[a.rows[a.selected]].tip_count > 0 {
         v.key(.Char { ch: 'b' },ui.Mods { cmd: true,opt: true },.BrowseTips(a.oid()))
     }
@@ -21,7 +23,7 @@ priv fn history_table(a: App, mut v: ui.View<Msg>, w: f32) {
         let id = a.oid()
         bind_action(a,mut v,15,.Bookmark(a.repo.root.clone(),id.clone(),!a.workspace.pinned(a.repo.root,id)))
     }
-    if !a.find_ref && a.selected < a.rows.len() && !a.table_search() {
+    if whole && !a.find_ref && a.selected < a.rows.len() && !a.table_search() {
         v.key(.Space,ui.Mods {},.Mark(a.selected,a.oid(),false))
         if !a.marks.is_empty() { v.key(.Char { ch: 'c' },ui.Mods { cmd: true },.Selection(.Copy)) }
     }
@@ -32,8 +34,8 @@ priv fn history_table(a: App, mut v: ui.View<Msg>, w: f32) {
     let flat = a.query != "" || a.repo.search != "" || a.repo.columns == 0
     let lanes = if flat { 1u64 } else { lizard.core.visible_columns(a.repo.lanes,at.first,at.end) }
     let rail = metrics.x(lanes-1) + metrics.gutter
-    let col = table_columns(w-2.0,rail)
-    v.col("listing",ui.Box { w: .Fixed(w), h: .Fill, style: pane(mut v,PANEL,true,true) }) { mut v =>
+    let col = table_columns(a,w-2.0,rail)
+    v.col("listing",ui.Box { w: .Fixed(w), h: .Fill, style: pane(mut v,PANEL,true,whole) }) { mut v =>
         if a.table_search() {
             v.col("head",ui.Box { h: .Fixed(46.0),pad: ui.Insets.xy(10.0,7.0),style: surface(mut v,NAV) }) { mut v =>
                 v.row("search",ui.Box { align: .Center, gap: 8.0 }) { mut v =>
@@ -67,18 +69,18 @@ priv fn history_table(a: App, mut v: ui.View<Msg>, w: f32) {
                     arrivals_button(a,mut v,col.message)
                     if !a.table_search() { tool(mut v,"filter","line.3.horizontal.decrease",a.translate("Filter history"),.Find) }
                 }
-                table_label(mut v,"author",a.translate("Author"),col.author)
+                if col.author > 0.0 { table_label(mut v,"author",a.translate("Author"),col.author) }
                 if col.hash > 0.0 { table_label(mut v,"id","ID",col.hash) }
-                table_label(mut v,"date",a.translate("Date"),col.date)
+                if col.date > 0.0 { table_label(mut v,"date",a.translate("Date"),col.date) }
             }
             rule(mut v,"header",false)
             if a.working_row() {
                 v.row("working",ui.Box { h: .Fixed(44.0), align: .Center, style: clickable(mut v,false,0.0) }) { mut v =>
                     v.on_click(.Go(.Changes))
                     v.canvas_static("pending",ui.Size { w: col.graph,h: 44.0 }) { mut c =>
-                        // Not a commit yet: a dashed ring, tied to the commit
-                        // it will follow when nothing else uses that rail.
-                        let ink = palette.accent
+                        // The only dashed ring in the graph: not a commit yet. It is
+                        // tied to the commit it will follow when that rail is free.
+                        let ink = palette.gold
                         let x = metrics.x(link ?? 0u64)
                         for n in 0..10u64 {
                             let from = n.to_f32()*0.62831853
@@ -90,9 +92,9 @@ priv fn history_table(a: App, mut v: ui.View<Msg>, w: f32) {
                     v.text("name",a.translate("Uncommitted changes"),font(mut v,13.5,INK,ui.FACE_SEMIBOLD))
                     v.spacer("gap",.Fixed(12.0),.Hug)
                     let count = a.repo.changes.len()
-                    txt(mut v,"count",if a.workspace.preferences.portuguese { if count == 1 { "1 alteração" } else { "$count alterações" } } else if count == 1 { "1 change" } else { "$count changes" },12.0,DIM)
+                    txt(mut v,"count",if a.workspace.preferences.portuguese { if count == 1 { "1 arquivo alterado" } else { "$count arquivos alterados" } } else if count == 1 { "1 changed file" } else { "$count changed files" },12.0,GOLD)
                     v.space()
-                    txt(mut v,"link",a.translate(if a.read_only { "Review changes" } else { "Review and commit" }),12.5,ACCENT)
+                    if w > 620.0 { txt(mut v,"link",a.translate(if a.read_only { "Review changes" } else { "Review and commit" }),12.5,ACCENT) }
                     v.spacer("tight",.Fixed(6.0),.Hug)
                     icon(mut v,"go","arrow.right",10.5,ACCENT)
                     v.spacer("end",.Fixed(16.0),.Hug)
@@ -100,12 +102,11 @@ priv fn history_table(a: App, mut v: ui.View<Msg>, w: f32) {
                 rule(mut v,"working-end",false)
             }
             if a.rows.is_empty() {
-                v.col("empty",ui.Box { h: .Fill, justify: .Center, align: .Center }) { mut v =>
-                    txt(mut v,"hint",if a.table_search() { "No matching commits" } else { "No commits yet" },14.0,SOFT)
-                }
+                if a.table_search() {
+                    calm(mut v,"magnifyingglass",DIM,a.translate("No matching commits"),a.translate("Try fewer words, an author's name or a commit ID.")) { mut v => button(mut v,"clear",a.translate("Clear filter"),.Cancel,false) }
+                } else { first_commit(a,mut v) }
                 return
             }
-            let guest = perch(a,mut v,lanes,flat)
             v.list("list",ui.Box { h: .Fill },at) { mut v =>
                 for pos in at.first..at.end {
                     let i = a.rows[pos]
@@ -114,68 +115,23 @@ priv fn history_table(a: App, mut v: ui.View<Msg>, w: f32) {
                     let selected = if a.marks.is_empty() { a.selected == pos } else { a.marked(pos) }
                     v.row_ix(pos,ui.Box { h: .Fixed(a.row_height()), align: .Center, style: clickable(mut v,selected,0.0) }) { mut v =>
                         v.on_click(.Select(pos))
-                        graph_row(mut v,a,i,lanes,c.parents.len()>1,head,flat,selected,if pos <= a.head_row() { link } else { .None },guest)
+                        graph_row(mut v,a,i,lanes,c.parents.len()>1,head,flat,selected,if pos <= a.head_row() { link } else { .None })
                         if col.graph > rail { v.spacer("gap",.Fixed(col.graph-rail),.Hug) }
-                        hairline(mut v,a.row_height(),w-col.graph-16.0)
                         v.row("message",ui.Box { w: .Fixed(col.message), gap: 9.0, align: .Center }) { mut v =>
-                            let remote = c.remote_tip < a.repo.refs.len() && !(head && a.repo.branch != "")
-                            let tag = if remote { a.repo.refs[c.remote_tip].name.clone() }
-                                else if head && a.repo.branch != "" { a.repo.branch.clone() } else { c.label.clone() }
-                            let room = col.message-18.0
-                            if tag != "" && room >= 180.0 {
-                                let label = fit(mut v,tag,std.num.min(170.0f32,room*0.4),11.5,ui.FACE_MEDIUM)
-                                let ink = if head { ACCENT } else { lane_ink(a.repo.lanes[i].color,palette) }
-                                let style = v.style(ui.Style { radius: 10.0, bg: .Some(if head { color(ACCENT) } else { ui.Color.from_rgb(ink,0.12) }), border: .Some(ui.Color.from_rgb(ink,0.4)), border_w: 1.0 })
-                                let fg = if head { ON_ACCENT } else { ink }
-                                let size = v.measure_text(label,ui.Font.sized(11.5,ui.FACE_MEDIUM))+35.0
-                                v.row("ref",ui.Box { w: .Fixed(size), h: .Fixed(21.0), align: .Center, justify: .Center, gap: 5.0, style }) { mut v =>
-                                    if std.os.target_os() == 1 { v.icon_styled("branch",if remote { "cloud" } else if c.tag && !head { "tag" } else { "arrow.triangle.branch" },ui.Size { w: 12.0,h: 12.0 },ui.IconSpec {},font(mut v,12.0,fg,ui.FACE_MEDIUM)) }
-                                    txt(mut v,"name",label,11.5,fg)
-                                }
-                                if remote {
-                                    v.on_click(.BrowseTips(c.id.clone()))
-                                    v.describe(0,"Remote branch $tag")
-                                } else if (!c.tag || head) && a.repo.session == "" {
-                                    let pitch = a.row_height()
-                                    v.on_click(.Join(.Graph(pos)))
-                                    v.describe(0,"Integrate $tag")
-                                    v.on_drag() { e =>
-                                        if e.kind != .End { return .None }
-                                        let delta = std.f32.round((e.y-e.start_y)/pitch).to_i64()
-                                        if delta == 0 { return .Some(.Join(.Graph(pos))) }
-                                        let target = pos.to_i64()+delta
-                                        if target < 0 { return .None }
-                                        .Some(.Join(.Drop(pos,target.to_u64())))
-                                    }
-                                }
-                                room -= size+9.0
-                                if c.tip_count > 1 {
-                                    let more = "+${c.tip_count-1}"
-                                    let st = ui.Style { radius: 6.0,bg: .Some(color(BUTTON)),hover_bg: .Some(color(BUTTON_HOVER)),
-                                        color: .Some(color(SOFT)),font: ui.Font.sized(11.5,ui.FACE_MEDIUM) }
-                                    label_button(mut v,"tips",more,st,6.0,21.0,.BrowseTips(c.id.clone()))
-                                    v.describe(0,"Browse all ${c.tip_count} branches and tags at ${lizard.core.short(c.id)}")
-                                    room -= v.measure_text(more,st.font)+21.0
-                                }
-                            }
-                            let face = if head { ui.FACE_SEMIBOLD } else { ui.FACE_MEDIUM }
-                            v.text("subject",fit(mut v,c.subject,room,13.0,face),font(mut v,13.0,INK,face))
+                            message_cell(a,mut v,pos,col.message)
                         }
-                        v.row("author",ui.Box { w: .Fixed(col.author),align: .Center,gap: 8.0 }) { mut v =>
-                            // The graph already shows a face when it can.
-                            let face = !a.workspace.preferences.graph_avatars
-                            if face { author_avatar(a,mut v,c,19.0) }
-                            txt(mut v,"name",fit(mut v,c.author,col.author-(if face { 43.0f32 } else { 16.0f32 }),12.5,ui.FACE_MEDIUM),12.5,SOFT)
+                        if col.author > 0.0 {
+                            v.row("author",ui.Box { w: .Fixed(col.author),align: .Center,gap: 8.0 }) { mut v =>
+                                // The graph already shows a face when it can.
+                                let face = !a.workspace.preferences.graph_avatars
+                                if face { author_avatar(a,mut v,c,19.0) }
+                                txt(mut v,"name",fit(mut v,c.author,col.author-(if face { 43.0f32 } else { 16.0f32 }),12.5,ui.FACE_MEDIUM),12.5,SOFT)
+                            }
                         }
                         if col.hash > 0.0 {
-                            v.row("hash",ui.Box { w: .Fixed(col.hash), align: .Center }) { mut v =>
-                                mono(mut v,"short",lizard.core.short(c.id),11.5,DIM)
-                                if a.marks.is_empty() { row_menu(mut v,.Commit(pos,c.id.clone()),"Actions for ${c.subject}",main_travel(a,v.height())) }
-                                if !a.read_only && a.marks.is_empty() { bookmark_control(a,mut v,c.id,selected) }
-                                else if !a.marks.is_empty() && a.selected == pos { txt(mut v,"cursor","  ‹",14.0,ACCENT) }
-                            }
+                            v.row("hash",ui.Box { w: .Fixed(col.hash), align: .Center }) { mut v => mono(mut v,"short",lizard.core.short(c.id),11.5,DIM) }
                         }
-                        v.text_box("date",lizard.core.short_date(c.date,a.repo.year,a.workspace.preferences.portuguese),.Fixed(col.date),.Hug,v.style(ui.Style { color: .Some(color(DIM)),font: ui.Font.aligned(12.0,ui.FACE_MEDIUM,.Right) }))
+                        if col.date > 0.0 { v.text_box("date",lizard.core.short_date(c.date,a.repo.year,a.workspace.preferences.portuguese),.Fixed(col.date),.Hug,v.style(ui.Style { color: .Some(color(DIM)),font: ui.Font.aligned(12.0,ui.FACE_MEDIUM,.Right) })) }
                     }
                     selection_input(mut v,pos,c.id,main_travel(a,v.height()))
                 }
@@ -183,6 +139,78 @@ priv fn history_table(a: App, mut v: ui.View<Msg>, w: f32) {
             wheel(mut v,.Main,a.offset,a.count().to_f32()*a.row_height()-height)
         }
     }
+}
+
+// The message comes first so every line starts at the same edge. Its branch
+// and tag names follow it, then the actions for the row.
+priv fn message_cell(a: App, mut v: ui.View<Msg>, pos: u64, width: f32) {
+    let i = a.rows[pos]
+    let c = a.repo.commits[i]
+    let head = c.id == a.repo.head
+    let selected = if a.marks.is_empty() { a.selected == pos } else { a.marked(pos) }
+    let palette = colors(a)
+    let remote = c.remote_tip < a.repo.refs.len() && !(head && a.repo.branch != "")
+    let tag = if remote { a.repo.refs[c.remote_tip].name.clone() }
+        else if head && a.repo.branch != "" { a.repo.branch.clone() } else { c.label.clone() }
+    let pinned = a.workspace.pinned(a.repo.root,c.id)
+    // Beside open details the pin steps aside; the same action is in the menu.
+    let pins = !a.read_only && a.marks.is_empty() && (pinned || width > 400.0)
+    let tools = (if a.marks.is_empty() { 31.0f32 } else { 20.0f32 })+(if pins && (selected || pinned) { 41.0f32 } else { 0.0f32 })
+    // Gaps between the parts of this cell, one more when it has a pin.
+    let room = width-tools-(if pins { 40.0f32 } else { 24.0f32 })
+    let label = if tag == "" || room < 150.0 { "" } else { fit(mut v,tag,std.num.min(190.0f32,room*0.42),11.5,ui.FACE_MEDIUM) }
+    let cloud = c.synced && !remote && tag == c.label && std.os.target_os() == 1
+    let extra = c.tip_count.saturating_sub(if c.synced && tag == c.label { 2u64 } else { 1u64 })
+    let more = if label != "" && extra > 0 { "+$extra" } else { "" }
+    let size = if label == "" { 0.0f32 } else { v.measure_text(label,ui.Font.sized(11.5,ui.FACE_MEDIUM))+(if std.os.target_os() == 1 { 35.0f32 } else { 18.0f32 })+(if cloud { 18.0f32 } else { 0.0f32 }) }
+    let more_w = if more == "" { 0.0f32 } else { v.measure_text(more,ui.Font.sized(11.5,ui.FACE_MEDIUM))+21.0 }
+    let left = room-(if size > 0.0 { size+9.0 } else { 0.0f32 })-more_w
+    let face = if head { ui.FACE_SEMIBOLD } else { ui.FACE_MEDIUM }
+    // A merge brings nothing of its own, so it steps back.
+    v.text("subject",fit(mut v,c.subject,left,13.0,face),font(mut v,13.0,if c.parents.len() > 1 && !head { SOFT } else { INK },face))
+    if label != "" {
+        let ink = if head { ACCENT } else if c.tag || remote { SOFT } else { lane_ink(a.repo.lanes[i].color,palette) }
+        let style = v.style(ui.Style { radius: 10.0, bg: .Some(if head { color(ACCENT) } else if remote { ui.Color.clear() } else { ui.Color.from_rgb(ink,0.12) }), border: .Some(ui.Color.from_rgb(ink,0.4)), border_w: 1.0 })
+        let fg = if head { ON_ACCENT } else { ink }
+        v.row("ref",ui.Box { w: .Fixed(size), h: .Fixed(21.0), align: .Center, justify: .Center, gap: 5.0, style }) { mut v =>
+            if std.os.target_os() == 1 { v.icon_styled("branch",if remote { "cloud" } else if c.tag && !head { "tag" } else { "arrow.triangle.branch" },ui.Size { w: 12.0,h: 12.0 },ui.IconSpec {},font(mut v,12.0,fg,ui.FACE_MEDIUM)) }
+            txt(mut v,"name",label,11.5,fg)
+            if cloud { v.icon_styled("cloud","cloud",ui.Size { w: 13.0,h: 13.0 },ui.IconSpec {},font(mut v,11.0,fg,ui.FACE_MEDIUM)) }
+        }
+        if remote {
+            v.on_click(.BrowseTips(c.id.clone()))
+            v.describe(0,"Remote branch $tag")
+        } else if (!c.tag || head) && a.repo.session == "" {
+            let pitch = a.row_height()
+            v.on_click(.Join(.Graph(pos)))
+            v.describe(0,if cloud { "Integrate $tag, also on the server" } else { "Integrate $tag" })
+            v.on_drag() { e =>
+                if e.kind != .End { return .None }
+                let delta = std.f32.round((e.y-e.start_y)/pitch).to_i64()
+                if delta == 0 { return .Some(.Join(.Graph(pos))) }
+                let target = pos.to_i64()+delta
+                if target < 0 { return .None }
+                .Some(.Join(.Drop(pos,target.to_u64())))
+            }
+        }
+        if more != "" {
+            let st = ui.Style { radius: 6.0,bg: .Some(color(BUTTON)),hover_bg: .Some(color(BUTTON_HOVER)),
+                color: .Some(color(SOFT)),font: ui.Font.sized(11.5,ui.FACE_MEDIUM) }
+            label_button(mut v,"tips",more,st,6.0,21.0,.BrowseTips(c.id.clone()))
+            v.describe(0,"Browse all ${c.tip_count} branches and tags at ${lizard.core.short(c.id)}")
+        }
+    }
+    if a.workspace.preferences.show_notes && c.body != "" {
+        let spare = left-v.measure_text(c.subject,ui.Font.sized(13.0,face))-12.0
+        let note = if spare > 90.0 { c.note() } else { "" }
+        if note != "" { txt(mut v,"note",fit(mut v,note,spare,12.0,ui.FACE_REGULAR),12.0,DIM) }
+    }
+    v.space()
+    if a.marks.is_empty() {
+        row_menu(mut v,.Commit(pos,c.id.clone()),"Actions for ${c.subject}",main_travel(a,v.height()))
+        if pins { bookmark_control(a,mut v,c.id,selected) }
+    } else if a.selected == pos { txt(mut v,"cursor","‹",14.0,ACCENT) }
+    v.spacer("edge",.Fixed(3.0),.Hug)
 }
 
 // A review affordance only. Choosing it never fetches or applies anything.

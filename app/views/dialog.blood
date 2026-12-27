@@ -101,7 +101,20 @@ priv fn ask_view(a: App, mut v: ui.View<Msg>, w: f32) {
     } else { "" }
     v.col("summary",ui.Box { h: .Hug,gap: 16.0,pad: ui.Insets.all(22.0) }) { mut v =>
         dialog_head(mut v,symbol,ACCENT,title,note,w)
-        field(mut v,"draft",if a.form == .Operation { a.op.hint() } else { a.translate("Name") },a.draft,false)
+        v.col("entry",ui.Box { gap: 7.0 }) { mut v =>
+            if a.form != .Operation { form_label(mut v,"label",a.translate(if a.form == .Branch { "Branch name" } else { "Tag name" })) }
+            field(mut v,"draft",if a.form == .Operation { a.op.hint() } else if a.form == .Branch { "feature/my-change" } else { "v1.0" },a.draft,false)
+        }
+        if a.form == .Branch && a.repo.session == "" {
+            v.row("there",ui.Box { gap: 9.0,align: .Center,h: .Fixed(22.0) }) { mut v =>
+                let on = a.start_there
+                let box = v.style(ui.Style { radius: 4.0,bg: .Some(if on { color(PRIMARY) } else { ui.Color.clear() }),border: .Some(color(if on { PRIMARY } else { DIM })),border_w: 1.2 })
+                v.row("box",ui.Box { w: .Fixed(16.0),h: .Fixed(16.0),align: .Center,justify: .Center,style: box }) { mut v => if on { txt(mut v,"tick","✓",11.0,ON_PRIMARY) } }
+                txt(mut v,"label",a.translate("Switch to it now"),13.0,INK)
+            }
+            v.on_click(.StartThere)
+            v.describe_switch(a.start_there)
+        }
         v.row("controls",ui.Box { gap: 8.0,align: .Center }) { mut v =>
             v.space()
             button(mut v,"cancel",a.translate("Cancel"),.Cancel,false)

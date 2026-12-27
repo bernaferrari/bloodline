@@ -66,20 +66,20 @@ priv fn draw_edge(mut c: ui.canvas.Ctx, e: lizard.core.Edge, m: lizard.core.Rail
     }
 }
 
-priv fn graph_row(mut v: ui.View<Msg>, a: App, i: u64, columns: u64, merge: bool, current: bool, filtered: bool, selected: bool, link: Option<u64> = .None, guest: Option<Perch> = .None) {
-    paint_commit(mut v,a,a.repo,i,columns,merge,current,filtered,selected,RailRoles {},link,guest)
+priv fn graph_row(mut v: ui.View<Msg>, a: App, i: u64, columns: u64, merge: bool, current: bool, filtered: bool, selected: bool, link: Option<u64> = .None) {
+    paint_commit(mut v,a,a.repo,i,columns,merge,current,filtered,selected,RailRoles {},link)
 }
 
-priv fn paint_commit(mut v: ui.View<Msg>, a: App, s: lizard.core.Snapshot, i: u64, columns: u64, merge: bool, current: bool, filtered: bool, selected: bool,roles: RailRoles = RailRoles {}, link: Option<u64> = .None, guest: Option<Perch> = .None) {
+priv fn paint_commit(mut v: ui.View<Msg>, a: App, s: lizard.core.Snapshot, i: u64, columns: u64, merge: bool, current: bool, filtered: bool, selected: bool,roles: RailRoles = RailRoles {}, link: Option<u64> = .None) {
     let m = graph_metrics(a)
     let row = s.lanes[i]
     let height = a.row_height()
     let palette = colors(a)
-    let paper = if selected { palette.selected } else if a.overview() { palette.panel } else { palette.bg }
+    let paper = if selected { palette.selected } else if a.tabled() { palette.panel } else { palette.bg }
     // A projected merge has no author yet. Use the merge ring.
-    // The resting gecko takes the place of the portrait on its commit.
-    let taken = guest is .Some(g) && !g.moving && g.row == i.to_f32()
-    let avatars = !taken && a.workspace.preferences.graph_avatars && s.commits[i].author != "" && (filtered || row.lane < columns)
+    // A merge is a ring. A run of commits by one person shows one portrait,
+    // then plain dots, so the shape of the tree stays easy to follow.
+    let avatars = !merge && (selected || filtered || s.commits[i].tip_count > 0 || !lizard.core.repeats_author(s.commits,i)) && a.workspace.preferences.graph_avatars && s.commits[i].author != "" && (filtered || row.lane < columns)
     let width = m.x(columns-1)+m.gutter
     let clip = v.style(ui.Style { clip_children: true })
     v.stack("graph",ui.Box { w: .Fixed(width), h: .Fixed(height), style: clip }) { mut v =>
@@ -98,9 +98,9 @@ priv fn paint_commit(mut v: ui.View<Msg>, a: App, s: lizard.core.Snapshot, i: u6
                     if edge.from < columns && edge.to < columns { draw_edge(mut c, edge, m, height, false, palette, roles) }
                 }
             }
-            if avatars || taken { return }
+            if avatars { return }
             let y = height*0.5
-            let radius = if merge { 5.9f32 } else { 4.9f32 }
+            let radius = 5.6f32
             if folded {
                 // Keep hidden commits distinct from the last visible rail.
                 let at = x + m.pitch*0.55
@@ -108,14 +108,10 @@ priv fn paint_commit(mut v: ui.View<Msg>, a: App, s: lizard.core.Snapshot, i: u6
                 c.line(pt(at+1.0,y),pt(at-3.0,y+4.0),stroke(ink,1.8))
                 return
             }
-            dot(mut c, x, y, if current || selected { 10.0 } else { radius + 2.5 }, paper)
-            if current || selected { c.arc(pt(x, y), 8.3, 0.0, 6.2831853, stroke(ink, 1.45)) }
+            dot(mut c, x, y, if selected { 10.0 } else { radius + 2.5 }, paper)
+            if selected { c.arc(pt(x, y), 8.3, 0.0, 6.2831853, stroke(ink, 1.45)) }
             dot(mut c, x, y, radius, ink)
             if merge { dot(mut c, x, y, 3.0, paper) }
-            else {
-                c.arc(pt(x, y), radius-0.7, 0.12, 3.04, ui.canvas.StrokeStyle { ink: ui.Color.from_rgb(0x000000, 0.24), width: 1.2 })
-                c.arc(pt(x, y), radius-1.0, 3.72, 5.1, ui.canvas.StrokeStyle { ink: ui.Color.from_rgb(0xffffff, 0.70), width: 1.1 })
-            }
         }
         if avatars {
             let x = m.x(if filtered { 0 } else { row.lane })
@@ -128,9 +124,6 @@ priv fn paint_commit(mut v: ui.View<Msg>, a: App, s: lizard.core.Snapshot, i: u6
                     author_avatar(a,mut v,s.commits[i],diameter-2.0*RAIL_STROKE)
                 }
             }
-        }
-        if guest is .Some(g) && std.f32.abs(g.row-i.to_f32()) < (if g.moving { 1.1f32 } else { 0.5f32 }) {
-            climber(mut v,width,height,g.x,height*0.5+(g.row-i.to_f32())*height,g.swing,paper,palette,a.theme() == .Crimson)
         }
     }
 }

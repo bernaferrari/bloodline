@@ -1,0 +1,109 @@
+namespace lizard
+
+priv fn new_repo() -> App {
+    let a = App {}
+    a.repo.root = "/work/pears"
+    a.repo.branch = "main"
+    a.rebuild_nav()
+    a
+}
+
+test "a new repository offers the first step on both pages and hides what cannot work" {
+    let a = new_repo()
+    let sh = ui.FakeShell {}
+    let app = ui.key("root").child("app")
+    for page in [Page.History,Page.Changes] {
+        a.act(.Go(page))
+        let scene = ui.Scene.open<Msg>(4096,1440.0,860.0)
+        let _ = scene.step_with(a,mut sh,ui.OutlineText {},draw)
+        let list = app.child("body").child("listing")
+        let calm = if page == .History { list.child("timeline").child("calm") } else { list.child("calm") }
+        assert scene.rect_of(calm.child("actions").child("readme")).is_some()
+        assert scene.rect_of(app.child("bar").child("sync")).is_none() && scene.rect_of(app.child("bar").child("merge")).is_none()
+        assert scene.rect_of(app.child("body").child("detail")).is_none()
+    }
+    a.act(.Desktop(.Readme))
+    assert a.desktop_request is .Some(ask) && ask.action == .Readme && ask.root == "/work/pears"
+}
+
+test "a README is only offered to a repository with nothing in it" {
+    let a = new_repo()
+    a.read_only = true
+    a.act(.Desktop(.Readme))
+    assert a.desktop_request.is_none()
+    let b = new_repo()
+    b.repo.head = "abc"
+    b.act(.Desktop(.Readme))
+    assert b.desktop_request.is_none()
+}
+
+test "a clean working copy keeps the page calm until amending or a new change" {
+    let a = new_repo()
+    a.repo.head = "abc"
+    a.act(.Go(.Changes))
+    assert a.calm_changes()
+    a.act(.Amend)
+    assert !a.calm_changes()
+    a.act(.Amend)
+    a.repo.changes = [lizard.core.Change { path: "a",side: .New,code: "?" }]
+    assert !a.calm_changes()
+}
+
+test "Sync says what it will do before it opens" {
+    let a = new_repo()
+    assert a.sync_label().1 == "Connect"
+    a.repo.remotes = ["origin"]
+    assert a.sync_label().1 == "Publish"
+    a.repo.refs = [lizard.core.Ref { kind: .Local,id: "a",name: "main",ahead: 2 },lizard.core.Ref { kind: .Remote,id: "b",name: "origin/main" }]
+    assert a.sync_label().1 == "Push ↑2"
+    a.repo.refs[0].behind = 3
+    assert a.sync_label().1 == "Pull ↓3 ↑2"
+    a.repo.refs[0].ahead = 0
+    a.repo.refs[0].behind = 0
+    assert a.sync_label().1 == "Sync"
+}
+
+test "columns come and go from the status bar menu" {
+    let a = new_repo()
+    assert !a.workspace.preferences.show_id && a.workspace.preferences.show_date
+    a.act(.Option(11))
+    a.act(.Option(12))
+    assert a.workspace.preferences.show_id && !a.workspace.preferences.show_date && a.dirty
+}
+
+test "older settings still load without the lizard switch" {
+    assert (try std.json.decode<lizard.core.Preferences>("{\"gecko\":true,\"wrap\":true}")) is .Ok(p) && p.wrap && !p.show_id
+}
+
+test "a new branch at the current commit is switched to unless told otherwise" {
+    let a = sample()
+    let i = for n in 0..a.rows.len() { if a.repo.commits[a.rows[n]].id == a.repo.head { break n } } else { assert false; return }
+    a.select(i)
+    a.pending = .None
+    a.act(.Compose(.Branch))
+    assert a.start_there
+    a.act(.Edit("topic-2"))
+    a.act(.Prepare)
+    assert a.pending is .Some(job) && job.task is .QuickApply { action: .Run(r),.. } && r.op == .CreateSwitch && r.value == "topic-2" && r.id == a.repo.head
+    a.pending = .None
+    a.writing = false
+    a.locked = false
+    a.busy = false
+    a.act(.StartThere)
+    a.act(.Prepare)
+    assert a.pending is .Some(job) && job.task is .QuickApply { action: .Branch { name,.. },.. } && name == "topic-2"
+}
+
+test "only branches missing from every server are marked" {
+    let a = new_repo()
+    a.repo.refs = [lizard.core.Ref { kind: .Remote,id: "b",name: "origin/feature/x" }]
+    assert !a.unpublished("feature/x") && a.unpublished("feature/y")
+}
+
+test "New branch in Search opens the same dialog from any page" {
+    let a = sample()
+    a.act(.Go(.Changes))
+    a.act(.Compose(.Palette))
+    a.act(.NewBranch)
+    assert a.form == .Branch && a.page == .History && a.oid() == a.repo.head && a.start_there
+}

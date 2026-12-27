@@ -1,0 +1,66 @@
+namespace lizard
+
+// The last part of a clone link names its folder, as Git does.
+pub fn clone_name(source: str) -> str {
+    let text = source.trim()
+    while text.ends_with("/") { text = text[0..text.len()-1].clone() }
+    if text.ends_with(".git") { text = text[0..text.len()-4].clone() }
+    let cut = 0u64
+    for i in 0..text.len() { if text.byte(i) == '/' || text.byte(i) == ':' || text.byte(i) == '\\' { cut = i+1 } }
+    text[cut..text.len()].clone()
+}
+
+pub fn folder_name(name: str) -> bool {
+    if name == "" || name == "." || name == ".." || name.len() > 100 || name.starts_with("-") { return false }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if !((b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '.' || b == '-' || b == '_') { return false }
+    }
+    true
+}
+
+// Where the new repository will be, or "" until both answers are in.
+pub fn App.new_place(a: App) -> str {
+    let name = if a.start == .Clone { clone_name(a.source) } else { a.source.trim() }
+    let parent = a.destination.trim()
+    if a.start == .Open || parent == "" || !folder_name(name) { return "" }
+    std.path.join(parent,name)
+}
+
+pub fn App.begin(mut a: App, mode: Start) {
+    if a.read_only && mode != .Open { return }
+    a.home = true
+    if a.start == mode { return }
+    a.start = mode
+    a.source = ""
+    // New work usually goes beside the last project.
+    a.destination = if mode == .Open || a.workspace.recent.is_empty() { "" } else { std.path.parent(a.workspace.recent[0]) ?? "" }
+}
+
+pub fn App.launch(mut a: App) {
+    if a.start == .Open { a.open(a.destination.clone()); return }
+    if a.read_only { return }
+    let place = a.new_place()
+    if place == "" { a.error = if a.start == .Clone { "Enter a repository link and the folder it should go in." } else { "Enter a name and the folder it should go in." }; return }
+    a.queue(.Start { dest: place,source: if a.start == .Init { "" } else { a.source.trim() } })
+}
+
+test "clone links name their folder the way Git does" {
+    assert clone_name("https://example.com/ana/orchard.git") == "orchard" && clone_name("git@example.com:ana/orchard") == "orchard"
+    assert clone_name("ssh://example.com/orchard/") == "orchard" && clone_name("") == "" && !folder_name("..") && !folder_name("a/b") && folder_name("my-project")
+}
+
+test "a new repository needs a name and a folder, and never lands on the folder itself" {
+    let a = App {}
+    a.workspace.recent = ["/work/orchard"]
+    a.begin(.Init)
+    assert a.home && a.destination == "/work" && a.new_place() == ""
+    a.launch()
+    assert a.pending.is_none() && a.error != ""
+    a.source = "pears"
+    a.launch()
+    assert a.pending is .Some(job) && job.task is .Start { dest,source } && dest == "/work/pears" && source == ""
+    let b = App { read_only: true }
+    b.begin(.Clone)
+    assert !b.home && b.start == .Open
+}

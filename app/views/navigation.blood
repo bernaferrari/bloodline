@@ -94,9 +94,11 @@ priv fn bar(a: App, mut v: ui.View<Msg>) {
             if forward { tool(mut v, "redo", "arrow.uturn.forward", a.translate("Redo"), .Recover(true)) } else if !tight { faint_tool(mut v,"redo","arrow.uturn.forward",a.translate("Redo")) }
         }
         if ready {
-            if width >= 1300.0 && a.repo.session == "" && a.repo.branch != "" { action(mut v,"merge","arrow.triangle.merge",a.translate("Merge…"),.Quiet,"",.Join(.Open)) }
-            action(mut v,"sync","arrow.up.arrow.down",a.translate("Sync"),.Quiet,"",.OpenSync)
-            action(mut v,"commands","command",a.translate("Commands"),.Quiet,if tight || a.binding.is_some() { "" } else { key_hint(.Some(chord(a.workspace.preferences,8))) },.Compose(.Palette))
+            if width >= 1300.0 && a.repo.head != "" && a.repo.session == "" && a.repo.branch != "" { action(mut v,"merge","arrow.triangle.merge",a.translate("Merge…"),.Quiet,"",.Join(.Open)) }
+            if width >= 1400.0 && a.can_stash() { action(mut v,"stash","archivebox",a.translate("Stash"),.Quiet,"",.Choose(.Save)) }
+            let (symbol,label) = a.sync_label()
+            if a.repo.head != "" { action(mut v,"sync",symbol,label,.Quiet,"",.OpenSync) }
+            action(mut v,"commands","magnifyingglass",a.translate("Search"),.Quiet,if tight || a.binding.is_some() { "" } else { key_hint(.Some(chord(a.workspace.preferences,8))) },.Compose(.Palette))
         }
         let n = a.repo.changes.len()
         if !a.read_only && !a.stale && n > 0 && a.page != .Changes && (a.form == .None || a.form == .Palette || a.modal()) && ready && !tight {
@@ -168,8 +170,8 @@ priv fn nav_row(a: App, mut v: ui.View<Msg>, w: f32, item: lizard.core.NavRow) {
             txt(mut v, "all", if a.workspace.preferences.portuguese { "Todos os ramos" } else { "All branches" }, 12.5, SOFT)
         }
         .Empty => {
-            v.spacer("indent",.Fixed(33.0),.Hug)
-            txt(mut v, "empty", "None yet", 12.0, DIM)
+            v.spacer("indent",.Fixed(12.0),.Hug)
+            txt(mut v, "empty", a.translate("No branches yet"), 12.0, DIM)
         }
         .Folder(key, name, n) => {
             v.on_click(.Folder(key.clone()))
@@ -190,8 +192,10 @@ priv fn nav_row(a: App, mut v: ui.View<Msg>, w: f32, item: lizard.core.NavRow) {
             else { txt(mut v, "icon", if current { "●" } else { "·" }, 10.0, if current { ACCENT } else { DIM }) }
             let only = !a.find_ref && a.navigation.request.is_none() && a.scope_id=="" && a.focused(r)
             let drift = if r.kind != .Local || only { "" } else if r.gone { a.translate("gone") } else if r.ahead > 0 && r.behind > 0 { "↑${r.ahead} ↓${r.behind}" } else if r.ahead > 0 { "↑${r.ahead}" } else if r.behind > 0 { "↓${r.behind}" } else { "" }
-            let drift_w = if drift == "" { 0.0f32 } else { v.measure_text(drift,ui.Font.sized(11.0,ui.FACE_MEDIUM))+7.0 }
-            let width = w - 68.0 - indent - (if only { 46.0f32 } else { 0.0f32 }) - 36.0 - drift_w
+            // This branch exists only on this computer.
+            let alone = r.kind == .Local && !only && drift == "" && std.os.target_os() == 1 && !a.repo.remotes.is_empty() && a.unpublished(r.name)
+            let drift_w = if alone { 20.0f32 } else if drift == "" { 0.0f32 } else { v.measure_text(drift,ui.Font.sized(11.0,ui.FACE_MEDIUM))+7.0 }
+            let width = w - 68.0 - indent - (if only { 46.0f32 } else { 0.0f32 }) - 28.0 - drift_w
             let face = if current { ui.FACE_SEMIBOLD } else { ui.FACE_MEDIUM }
             v.text("name",fit(mut v,name,width,12.5,face),font(mut v,12.5,if current || a.focused(r) { INK } else { SOFT },face))
             if only {
@@ -205,6 +209,7 @@ priv fn nav_row(a: App, mut v: ui.View<Msg>, w: f32, item: lizard.core.NavRow) {
                     txt(mut v,"drift",drift,11.0,if r.gone { GOLD } else { DIM })
                     v.describe(0,if r.gone { "The remote branch was deleted" } else { "${r.ahead} to push, ${r.behind} to pull" })
                 }
+                if alone { icon(mut v,"alone","icloud.and.arrow.up",11.5,DIM); v.describe(0,a.translate("Not on the server yet")) }
                 row_menu(mut v,target,"Actions for ${r.name}",nav_travel(a,v.height(),w))
             }
         }

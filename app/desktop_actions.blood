@@ -1,6 +1,6 @@
 namespace lizard
 
-@derive(Copy,Eq) pub enum DesktopAction { Repository, File, PasteFolder, Terminal }
+@derive(Copy,Eq) pub enum DesktopAction { Repository, File, PasteFolder, Terminal, Readme }
 pub struct DesktopRequest { action: DesktopAction,root: str,path: str = "" }
 
 // File manager actions never start an editor or launch the selected file.
@@ -12,6 +12,7 @@ pub fn App.request_desktop(mut a: App,action: DesktopAction) {
     }
     if a.repo.root == "" || a.home { return }
     let request = DesktopRequest { action,root: a.repo.root.clone() }
+    if action == .Readme && (a.read_only || a.repo.head != "" || !a.repo.changes.is_empty()) { return }
     if action == .File {
         let .Some(.File { path,side }) = a.target else { return }
         if path == "" || path.starts_with("//bytes:") || side == .Conflict || a.patch.gitlink { return }
@@ -25,6 +26,15 @@ pub fn App.dispatch_desktop(mut a: App) needs { ui.desktop.Host,std.sys.Fs,std.s
     if request.root != a.repo.root || a.locked || a.plan.is_some() { return }
     if request.action == .Terminal {
         if !lizard.git.open_terminal(request.root,a.workspace.preferences.terminal) { a.error = "No system terminal found." }
+        return
+    }
+    if request.action == .Readme {
+        // Only ever a new file. An existing one is shown, never replaced.
+        let path = std.path.join(request.root,"README.md")
+        let taken = (try std.sys.Fs.lstat(path)).is_ok()
+        if !taken && (try std.sys.Fs.write_durable(path,"# ${leaf(request.root)}\n",.Stable)).is_err() { a.error = a.translate("Could not write to the project folder."); return }
+        a.act(.Go(.Changes))
+        a.act(.Refresh)
         return
     }
     if request.action == .PasteFolder {

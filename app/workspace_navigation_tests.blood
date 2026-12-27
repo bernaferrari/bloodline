@@ -90,7 +90,8 @@ test "workspace navigation anchors a deep row on opening and closing the inspect
     }
     a.offset = 60*44-156
     a.act(.Select(60))
-    assert a.inspecting && a.offset==60*48+51-156
+    // Opening a commit narrows the table and leaves every row where it was.
+    assert a.inspecting && a.tabled() && a.offset==60*44-156
     let ticket = a.ticket
     a.act(.Cancel)
     assert a.overview() && a.offset==60*44-156 && a.ticket==ticket

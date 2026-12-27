@@ -33,8 +33,10 @@ pub fn history(raw: str, with_email: bool = false) -> Vec<lizard.core.Commit> fa
     while i < fields.len() && fields[i] != "" {
         if i + width > fields.len() { fail Problem { message: "Incomplete history record." } }
         let parents: Vec<str> = if fields[i+1] == "" { [] } else { fields[i+1].split(" ") }
+        let when = fields[i+3]
+        let day = when[0..when.find(" ") ?? when.len()]
         commits.push(lizard.core.Commit {
-            id: fields[i].clone(), parents, author: fields[i+2].clone(), date: fields[i+3].clone(),
+            id: fields[i].clone(), parents, author: fields[i+2].clone(), date: day.clone(), time: when[day.len()..when.len()].trim(),
             subject: fields[i+4].clone(), email: if with_email { fields[i+6].clone() } else { "" }, body: fields[i+5].trim()
         })
         i += width

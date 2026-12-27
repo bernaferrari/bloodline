@@ -6,7 +6,7 @@ priv fn pending_steps(root: str, raw: str) -> Vec<lizard.core.ReplayStep> needs 
     let unsupported = Problem { message: "This list contains unsupported instructions. Review it in Git with git rebase --edit-todo." }
     if raw.contains("\x00") || raw.contains("\r") { fail unsupported }
     let steps: Vec<lizard.core.ReplayStep> = []
-    let args: Vec<str> = ["log","--no-walk=unsorted","--no-ext-diff","--no-textconv","-z","--format=%H%x00%P%x00%an%x00%as%x00%s%x00"]
+    let args: Vec<str> = ["log",LOCAL_DATE,"--no-walk=unsorted","--no-ext-diff","--no-textconv","-z","--format=%H%x00%P%x00%an%x00%ad%x00%s%x00"]
     let seen: Set<str> = Set.new()
     for line in raw.lines() {
         if line == "" { continue }

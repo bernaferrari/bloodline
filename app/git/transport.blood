@@ -152,7 +152,7 @@ pub fn exchange(root: str, name: str, selected: Option<lizard.core.Ref> = .None)
         else { line(root,["merge-base",local.clone(),tip.clone()]) ?? "" }
     for incoming in [true, false] {
         let range = if incoming { "$local..$tip" } else { "$tip..$local" }
-        let list = history(run(root, ["log", "-z", "-60", "--topo-order", "--format=%H%x00%P%x00%an%x00%as%x00%s%x00%b", range, "--"])?)?
+        let list = history(run(root, ["log",LOCAL_DATE,"-z", "-60", "--topo-order", "--format=%H%x00%P%x00%an%x00%ad%x00%s%x00%b", range, "--"])?)?
         if incoming { result.incoming = move list } else { result.outgoing = move list }
     }
     result

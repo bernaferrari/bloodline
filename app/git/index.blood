@@ -34,7 +34,7 @@ pub fn indexed_page(root: str, request: lizard.core.PageQuery, read_only: bool) 
     let end = std.num.min(start+request.limit,ids.len())
     let commits: Vec<lizard.core.Commit> = []
     if start < end {
-        let args: Vec<str> = ["log","--no-walk=unsorted","-z",LOG_FORMAT,"--end-of-options"]
+        let args: Vec<str> = ["log",LOCAL_DATE,"--no-walk=unsorted","-z",LOG_FORMAT,"--end-of-options"]
         for i in start..end {
             if !valid_oid(ids[i]) { return page(root,request)? }
             args.push(ids[i].clone())

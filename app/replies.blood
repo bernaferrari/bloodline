@@ -336,7 +336,6 @@ pub fn App.accept(mut a: App, move reply: Reply) {
             a.stale = false
             a.marks = []
             a.repo = move snapshot
-            a.follow_head()
             a.set_aside_stash_id = ""
             if a.repo.branch != "" {
                 for r in a.repo.refs {

@@ -1,39 +1,5 @@
 namespace lizard
 
-priv fn history_row(a: App, mut v: ui.View<Msg>, index: u64, w: f32, active_columns: u64, guest: Option<Perch>) {
-    let i = a.rows[index]
-    let c = a.repo.commits[i]
-    let head = c.id == a.repo.head
-    let flat = a.repo.search != "" || a.query != "" || a.repo.columns == 0
-    let cols = if flat { 1u64 } else { active_columns }
-    let metrics = graph_metrics(a)
-    let rail_width = metrics.x(cols-1) + metrics.gutter
-    let width = w - rail_width - 20.0
-    graph_row(mut v, a, i, cols, c.parents.len() > 1, head, flat, index == a.selected, .None, guest)
-    if a.workspace.compact {
-        txt(mut v, "subject", fit(mut v, c.subject, width-92.0, 12.5, ui.FACE_MEDIUM), 12.5, if head { ACCENT } else { INK })
-        v.space()
-        mono(mut v, "id", "  ${lizard.core.short(c.id)}    ", 10.5, DIM)
-        return
-    }
-    v.col("text", ui.Box { w: .Fixed(width), gap: 4.0 }) { mut v =>
-        let title = fit(mut v, c.subject, width, 13.0, ui.FACE_MEDIUM)
-        txt(mut v, "subject", title, 13.0, INK)
-        v.row("by", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
-            let tag = if head { a.repo.branch.clone() } else { c.label.clone() }
-            let show_tag = tag != "" && width > 268.0
-            if show_tag {
-                txt(mut v, "branch", fit(mut v, tag, 120.0, 11.0, ui.FACE_MEDIUM), 11.0, lane_ink(a.repo.lanes[i].color,colors(a)))
-            } else if head { txt(mut v, "head", "HEAD", 10.5, ACCENT) }
-            let tag_width = if show_tag { std.num.min(120.0f32, v.measure_text(tag, ui.Font.sized(11.0,ui.FACE_MEDIUM))) + 8.0 } else if head { 42.0f32 } else { 0.0f32 }
-            let name_width = width - tag_width - 90.0
-            txt(mut v, "name", fit(mut v, c.author, name_width, 11.5, ui.FACE_MEDIUM), 11.5, SOFT)
-            v.space()
-            txt(mut v, "date", lizard.core.short_date(c.date,a.repo.year,a.workspace.preferences.portuguese), 11.5, DIM)
-        }
-    }
-}
-
 priv fn change_row(a: App, mut v: ui.View<Msg>, i: u64, w: f32) {
     let c = a.repo.changes[a.visible_changes[i]]
     let ink = match c.side { .Index => GREEN, .New => diff_action(a), .Conflict => RED, .Work => GOLD }
@@ -118,60 +84,35 @@ priv fn change_heading(a: App, mut v: ui.View<Msg>, first: u64, group: ChangeGro
 }
 
 priv fn listing(a: App, mut v: ui.View<Msg>, w: f32) {
-    let title = match a.page { .History => if a.repo.search != "" { a.repo.search.clone() } else if a.scope_id == "" { a.translate(a.label) } else { a.label.clone() }, .Changes => a.translate("Changes"), .Activity => a.translate("Activity") }
-    let more = a.page == .History && a.repo.more
+    let files = a.page == .Changes
     let height = a.list_height(v.height())
     v.col("listing", ui.Box { w: .Fixed(w), h: .Fill, style: pane(mut v, BG, true, false) }) { mut v =>
         v.col("head", ui.Box { h: .Fixed(82.0), gap: 5.0, pad: ui.Insets.xy(14.0, 8.0) }) { mut v =>
             v.row("title", ui.Box { align: .Center, gap: 8.0, h: .Fixed(29.0) }) { mut v =>
-                v.text("label", fit(mut v, title, if more { w - 197.0 } else { w - 151.0 }, 15.0, ui.FACE_SEMIBOLD), font(mut v, 15.0, INK, ui.FACE_SEMIBOLD))
+                v.text("label", fit(mut v, a.translate(if files { "Changes" } else { "Activity" }), w - 151.0, 15.0, ui.FACE_SEMIBOLD), font(mut v, 15.0, INK, ui.FACE_SEMIBOLD))
                 v.describe_heading()
-                let suffix = if more && a.query == "" { "+" } else { "" }
-                txt(mut v, "count", "${a.count()}$suffix", 13.0, DIM)
+                txt(mut v, "count", "${a.count()}", 13.0, DIM)
                 v.space()
-                if a.page == .History {
-                    if a.repo.columns > 6 && w > 510.0 { badge(mut v, "overflow", "+${a.repo.columns-6} lanes", GOLD) }
-                    if a.repo.columns == 0 { badge(mut v, "overflow", "Flat", GOLD) }
-                }
-                if more { quiet(mut v, "more", a.translate("Load older"), .More) }
                 if a.quick_commit() && a.picked.len() > 1 { txt(mut v,"picked","${a.picked.len()} selected",12.0,ACCENT) }
             }
-            match a.page {
-                .History => v.row("search", ui.Box { align: .Center, gap: 6.0 }) { mut v =>
-                    search_box(mut v, "query", a.translate("Filter history"), a.query, false) { move text => .Search(move text) }
-                    if a.query != "" { button(mut v, "go", a.translate("Search all"), .Global, false) }
-                    else if a.repo.search != "" { button(mut v, "reset", "Clear", .Global, false) }
-                }
-                .Changes => change_filters(a, mut v, w)
-                .Activity => txt(mut v, "info", a.translate("Safety timeline for this worktree"), 12.0, SOFT)
-            }
+            if files { change_filters(a, mut v, w) } else { txt(mut v, "info", a.translate("What you did here, newest first"), 12.0, SOFT) }
         }
         rule(mut v, "hairline", false)
         if a.resuming() { recovery_bar(a,mut v,w) }
         if a.count() == 0 {
-            let empty = match a.page { .History => if a.repo.search != "" { a.translate("No matching commits") } else if a.query == "" { a.translate("No commits yet") } else { a.translate("No matches in loaded history") }, .Changes => if a.paths != "" { a.translate("No matching paths") } else { a.translate("Your working tree is clean") }, .Activity => a.translate("No actions yet") }
+            let empty = if !files { a.translate("No actions yet") } else if a.paths != "" { a.translate("No matching paths") } else { a.translate("Your working tree is clean") }
             v.col("empty", ui.Box { h: .Fill, justify: .Center, align: .Center, gap: 10.0, pad: ui.Insets.all(20.0) }) { mut v =>
-                icon(mut v,"art",match a.page { .Changes => "checkmark.circle", .History => "magnifyingglass", .Activity => "clock.arrow.circlepath" },24.0,DIM)
+                icon(mut v,"art",if files { "checkmark.circle" } else { "clock.arrow.circlepath" },24.0,DIM)
                 txt(mut v, "msg", empty, 13.0, SOFT)
             }
         } else {
-            let at = if a.page == .Changes { visible_changes(a,height) } else { visible(a.count(), a.offset, height, a.row_height()) }
-            let columns = if a.page == .History && a.query == "" && a.repo.search == "" {
-                lizard.core.visible_columns(a.repo.lanes, at.first, at.end)
-            } else { 1u64 }
-            let guest: Option<Perch> = if a.page == .History { perch(a,mut v,columns,a.repo.search != "" || a.query != "" || a.repo.columns == 0) } else { .None }
-            v.list("list", ui.Box { h: .Fill, pad: if a.page == .Changes { ui.Insets { left: 7.0, right: 7.0 } } else { ui.Insets {} }, style: surface(mut v, BG) }, at) { mut v =>
+            let at = if files { visible_changes(a,height) } else { visible(a.count(), a.offset, height, a.row_height()) }
+            v.list("list", ui.Box { h: .Fill, pad: if files { ui.Insets { left: 7.0, right: 7.0 } } else { ui.Insets {} }, style: surface(mut v, BG) }, at) { mut v =>
                 for i in at.first..at.end {
-                    if a.page == .Changes { change_item(a,mut v,i,w); continue }
+                    if files { change_item(a,mut v,i,w); continue }
                     v.row_ix(i, ui.Box { h: .Fixed(a.row_height()), align: .Center, style: clickable(mut v, a.selected == i, 0.0) }) { mut v =>
                         v.on_click(.Select(i))
-                        if a.page == .History { history_row(a, mut v, i, w, columns, guest) }
-                        else { mono(mut v, "action", fit(mut v, "  ${activity_label(a, i)}", w-12.0, 12.0, ui.FACE_MONO), 12.0, ACCENT) }
-                    }
-                    if a.page == .History && i < a.rows.len() {
-                        let id = a.repo.commits[a.rows[i]].id.clone()
-                        let travel = main_travel(a,v.height())
-                        v.on_input() { move e => if asks_menu(e) { .Send(menu_at(e,.Commit(i,id.clone()))) } else { scrolled(travel,e) } }
+                        activity_row(a,mut v,i,w)
                     }
                 }
             }

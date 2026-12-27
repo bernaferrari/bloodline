@@ -73,7 +73,7 @@ test "a branch name Git refuses stays in the dialog to be corrected" {
     a.act(.Compose(.Branch))
     a.act(.Edit("main"))
     a.act(.Prepare)
-    assert a.pending is .Some(job) && job.task is .QuickApply { action: .Branch { name,.. },.. } && name == "main"
+    assert a.pending is .Some(job) && job.task is .QuickApply { action: .Run(r),.. } && r.op == .CreateSwitch && r.value == "main"
     a.accept(Reply { ticket: a.ticket,outcome: .Failed("a branch named 'main' already exists") })
     assert a.form == .Branch && a.draft == "main" && a.modal() && a.has_toast() && !a.writing
 }

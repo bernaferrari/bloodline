@@ -12,7 +12,7 @@ test "bookmark clicks stay in History, reveal filtered commits and unpin without
         if keyboard {
             scene.input_with(mut a,.Key { key: .Char { ch: 'p' },mods: ui.Mods { cmd: true,shift: true } },draw,update)
         } else {
-            let row = body.child("listing").child("timeline").child("list").index(0).child("hash")
+            let row = body.child("listing").child("timeline").child("list").index(0).child("message")
             let .Some(button) = scene.rect_of(row.child("bookmark")) else { assert false; return }
             scene.input_with(mut a,.Down { x: button.x+12.0,y: button.y+12.0 },draw,update)
             scene.input_with(mut a,.Up { x: button.x+12.0,y: button.y+12.0 },draw,update)

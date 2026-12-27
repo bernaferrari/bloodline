@@ -160,7 +160,10 @@ pub fn App.preference(mut a: App, i: u64) {
         5 => a.workspace.preferences.contrast = !a.workspace.preferences.contrast
         7 => a.workspace.preferences.graph_avatars = !a.workspace.preferences.graph_avatars
         8 => a.workspace.preferences.reduce_motion = !a.workspace.preferences.reduce_motion
-        10 => a.workspace.preferences.gecko = !a.workspace.preferences.gecko
+        10 => a.workspace.preferences.show_author = !a.workspace.preferences.show_author
+        11 => a.workspace.preferences.show_id = !a.workspace.preferences.show_id
+        12 => a.workspace.preferences.show_date = !a.workspace.preferences.show_date
+        13 => a.workspace.preferences.show_notes = !a.workspace.preferences.show_notes
         9 => a.workspace.preferences.system = !a.workspace.preferences.system
         6 => a.workspace.preferences.portuguese = !a.workspace.preferences.portuguese
         _ => return

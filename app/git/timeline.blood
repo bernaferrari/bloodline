@@ -8,6 +8,10 @@ pub fn valid_oid(value: str) -> bool {
     true
 }
 
+// The ledger is written as each action begins, so its own time is the action's.
+priv fn begun(dir: str) -> u64 needs { std.sys.Fs } {
+    if (try std.sys.Fs.lstat(ledger_path(dir))) is .Ok(st) { (st.modified.ns/1_000_000_000).to_u64() } else { 0u64 }
+}
 priv fn ledger_path(dir: str) -> str { std.path.join(dir, "lizard-blood-v1.json") }
 
 pub fn timeline(dir: str) -> lizard.core.Timeline needs { std.sys.Fs } fails { Problem } {
@@ -90,6 +94,7 @@ priv fn complete(p: lizard.core.Plan, mut t: lizard.core.Timeline, success: bool
     entry.after_index = fingerprint(p.root, run(p.root, ["ls-files", "--stage", "-z"])?)?
     if success || entry.before != entry.after || entry.before_index != entry.after_index {
         pin(p.root, entry.after)?
+        entry.at = begun(p.dir)
         if !success { entry.command = "Interrupted   ${entry.command}" }
         if entry.reference != "" && entry.before_index != entry.after_index { entry.reversible = false }
         t.record(move entry)
@@ -256,6 +261,7 @@ priv fn run_boundary(p: lizard.core.Plan, mut t: lizard.core.Timeline, args: Vec
         entry.reference = "refs/heads/${p.branch}"
         entry.reversible = true
     }
+    entry.at = begun(p.dir)
     if result.is_err() { entry.command = "Stopped   ${p.command}" }
     t.record(move entry)
     persist(p.dir, t)?

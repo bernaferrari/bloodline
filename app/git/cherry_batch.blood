@@ -8,7 +8,7 @@ priv fn validate_picks(root: str, request: lizard.core.Request) needs { std.sys.
         fail Problem { message: "Select 2 to 20 non-merge commits." }
     }
     let seen: Set<str> = Set.new()
-    let args: Vec<str> = ["log","--no-walk=unsorted","--no-ext-diff","--no-textconv","-z","--format=%H%x00%P%x00%an%x00%as%x00%s%x00"]
+    let args: Vec<str> = ["log",LOCAL_DATE,"--no-walk=unsorted","--no-ext-diff","--no-textconv","-z","--format=%H%x00%P%x00%an%x00%ad%x00%s%x00"]
     for step in steps {
         if !valid_oid(step.id) || seen.contains(step.id) { fail Problem { message: "Select each commit exactly once." } }
         seen.insert(step.id.clone())

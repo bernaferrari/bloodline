@@ -8,6 +8,7 @@ namespace lizard
     Stash(u64, str)
     ChangedFile(u64, str, lizard.core.Side)
     DiffOptions
+    HistoryColumns
     Apps(bool)
 }
 
@@ -51,7 +52,7 @@ priv fn diff_options(a: App, mut v: ui.View<Msg>) {
         if std.os.target_os() == 1 { icon(mut v,"glyph","slider.horizontal.3",12.5,if on { ACCENT } else { SOFT }) } else { txt(mut v,"glyph","≡",14.0,if on { ACCENT } else { SOFT }) }
     }
     v.on_input() { move e =>
-        if e.kind is .Down { .. } { .Send(.OpenContextMenu(ContextMenu { target: .DiffOptions,x: e.rect.x+e.rect.w-248.0,y: e.rect.y+e.rect.h+4.0 })) } else { .Pass }
+        if e.kind is .Down { .. } { .Send(.OpenContextMenu(ContextMenu { target: .DiffOptions,x: e.rect.x+e.rect.w-262.0,y: e.rect.y+e.rect.h+4.0 })) } else { .Pass }
     }
     v.describe(0,a.translate("Diff options"))
 }
@@ -62,76 +63,79 @@ pub struct MenuItem {
     danger: bool = false
     divider: bool = false
     checked: bool = false
+    symbol: str = ""
+    // What Git calls it, for people who know the command.
+    term: str = ""
 }
 
 pub fn context_menu_items(a: App, target: MenuTarget) -> Vec<MenuItem> {
     let items: Vec<MenuItem> = []
     match target {
         .Commit(pos, id) => {
-            let short_id = lizard.core.short(id)
-            items.push(MenuItem { label: "Inspect changes", msg: .Select(pos) })
-            items.push(MenuItem { label: "Browse files at $short_id", msg: .ContextAction(.BrowseFiles(pos)) })
-            if a.oid() != "" && a.oid() != id { items.push(MenuItem { label: "Compare with selected", msg: .ContextAction(.CompareAt(pos)) }) }
+            let here = a.repo.branch
+            items.push(MenuItem { label: "Open this commit", msg: .Select(pos), symbol: "doc.text" })
+            items.push(MenuItem { label: "Look at the project here", msg: .ContextAction(.BrowseFiles(pos)), symbol: "folder" })
+            if a.oid() != "" && a.oid() != id { items.push(MenuItem { label: "Compare with the open commit", msg: .ContextAction(.CompareAt(pos)), symbol: "arrow.left.arrow.right" }) }
             if !a.read_only {
-                items.push(MenuItem { label: "Create branch here…", msg: .ContextAction(.BranchAt(pos)), divider: true })
-                items.push(MenuItem { label: "Create tag here…", msg: .ContextAction(.TagAt(pos)) })
-                items.push(MenuItem { label: "Cherry-pick…", msg: .ContextAction(.PickAt(pos)) })
-                items.push(MenuItem { label: "Revert commit…", msg: .ContextAction(.RevertAt(pos)) })
-                if a.repo.branch != "" && a.repo.session == "" { items.push(MenuItem { label: "Drop commit…", msg: .ContextAction(.DropAt(pos)), danger: true }) }
-                if id == a.repo.head && a.repo.branch != "" {
-                    items.push(MenuItem { label: "Uncommit HEAD", msg: .ContextAction(.UncommitHead), divider: true })
-                }
-                if a.repo.branch != "" {
-                    items.push(MenuItem { label: "Reset (soft) here…", msg: .ContextAction(.ResetAt(pos, .SoftReset)), divider: id != a.repo.head })
-                    items.push(MenuItem { label: "Reset (mixed) here…", msg: .ContextAction(.ResetAt(pos, .MixedReset)) })
-                    items.push(MenuItem { label: "Reset (hard) here…", msg: .ContextAction(.ResetAt(pos, .HardReset)), danger: true })
+                items.push(MenuItem { label: "Copy this change to…", msg: .ContextAction(.PickAt(pos)), divider: true, symbol: "doc.on.doc", term: "cherry-pick" })
+                items.push(MenuItem { label: "Reverse this commit…", msg: .ContextAction(.RevertAt(pos)), symbol: "arrow.uturn.backward", term: "revert" })
+                items.push(MenuItem { label: "New branch here…", msg: .ContextAction(.BranchAt(pos)), divider: true, symbol: "arrow.triangle.branch" })
+                items.push(MenuItem { label: "New tag here…", msg: .ContextAction(.TagAt(pos)), symbol: "tag" })
+                if here != "" {
+                    if id == a.repo.head { items.push(MenuItem { label: "Take back this commit", msg: .ContextAction(.UncommitHead), divider: true, symbol: "arrow.counterclockwise", term: "keeps edits" }) }
+                    else {
+                        items.push(MenuItem { label: "Move $here here…", msg: .ContextAction(.ResetAt(pos, .SoftReset)), divider: true, symbol: "arrow.counterclockwise", term: "keeps staged" })
+                        items.push(MenuItem { label: "Move $here here…", msg: .ContextAction(.ResetAt(pos, .MixedReset)), symbol: "arrow.counterclockwise", term: "keeps edits" })
+                    }
+                    items.push(MenuItem { label: if id == a.repo.head { "Throw away all edits…" } else { "Move $here here…" }, msg: .ContextAction(.ResetAt(pos, .HardReset)), danger: true, symbol: "exclamationmark.triangle", term: "loses edits" })
+                    if a.repo.session == "" { items.push(MenuItem { label: "Remove this commit…", msg: .ContextAction(.DropAt(pos)), danger: true, symbol: "trash", term: "drop" }) }
                 }
             }
-            items.push(MenuItem { label: "Issues…", msg: .Issue(.Open(id.clone())), divider: true })
-            if a.assist_ready() { items.push(MenuItem { label: "Review with AI…", msg: .Assist(.ReviewCommit(id.clone())) }) }
+            items.push(MenuItem { label: "Issues…", msg: .Issue(.Open(id.clone())), divider: true, symbol: "smallcircle.filled.circle" })
+            if a.assist_ready() { items.push(MenuItem { label: "Review with AI…", msg: .Assist(.ReviewCommit(id.clone())), symbol: "sparkles" }) }
             let pinned = a.workspace.pinned(a.repo.root, id)
-            items.push(MenuItem { label: if pinned { "Unpin commit" } else { "Pin commit" }, msg: .Bookmark(a.repo.root.clone(), id.clone(), !pinned), divider: true })
-            items.push(MenuItem { label: "Copy ID ($short_id)", msg: .ContextAction(.CopyText(id.clone())) })
+            items.push(MenuItem { label: if pinned { "Unpin" } else { "Pin to the sidebar" }, msg: .Bookmark(a.repo.root.clone(), id.clone(), !pinned), symbol: "pin" })
+            items.push(MenuItem { label: "Copy commit ID", msg: .ContextAction(.CopyText(id.clone())), symbol: "doc.on.doc" })
         }
         .LocalBranch(_, name) => {
             let current = name == a.repo.branch
             if !a.read_only && !current {
-                items.push(MenuItem { label: "Switch to $name", msg: .ContextAction(.SwitchLocal(name.clone())) })
+                items.push(MenuItem { label: "Switch to this branch", msg: .ContextAction(.SwitchLocal(name.clone())), symbol: "arrow.left.arrow.right" })
             }
             if !a.read_only && !current && a.repo.branch != "" {
-                items.push(MenuItem { label: "Merge or rebase into ${a.repo.branch}…", msg: .ContextAction(.JoinBranch(name.clone())) })
+                items.push(MenuItem { label: "Merge into ${a.repo.branch}…", msg: .ContextAction(.JoinBranch(name.clone())), symbol: "arrow.triangle.merge" })
             }
             if !a.read_only && current {
-                items.push(MenuItem { label: "Rename branch…", msg: .ContextAction(.OpOnBranch(.Rename, name.clone())) })
+                items.push(MenuItem { label: "Rename…", msg: .ContextAction(.OpOnBranch(.Rename, name.clone())), symbol: "pencil" })
             }
             if !a.read_only && !current {
-                items.push(MenuItem { label: "Delete merged branch…", msg: .ContextAction(.OpOnBranch(.DeleteBranch, name.clone())), divider: true })
-                items.push(MenuItem { label: "Force delete (-D)…", msg: .ContextAction(.OpOnBranch(.ForceDeleteBranch, name.clone())), danger: true })
+                items.push(MenuItem { label: "Delete branch…", msg: .ContextAction(.OpOnBranch(.DeleteBranch, name.clone())), divider: true, danger: true, symbol: "trash" })
+                items.push(MenuItem { label: "Delete even if unmerged…", msg: .ContextAction(.OpOnBranch(.ForceDeleteBranch, name.clone())), danger: true, symbol: "trash", term: "force" })
             }
-            items.push(MenuItem { label: "Copy branch name", msg: .ContextAction(.CopyText(name.clone())), divider: true })
+            items.push(MenuItem { label: "Copy name", msg: .ContextAction(.CopyText(name.clone())), divider: true, symbol: "doc.on.doc" })
         }
         .RemoteBranch(_, name) => {
             if !a.read_only {
-                items.push(MenuItem { label: "Checkout tracking branch", msg: .ContextAction(.CheckoutRemote(name.clone())) })
-                items.push(MenuItem { label: "Delete remote branch…", msg: .ContextAction(.OpOnBranch(.DeleteRemote, name.clone())), danger: true, divider: true })
+                items.push(MenuItem { label: "Work on this branch here", msg: .ContextAction(.CheckoutRemote(name.clone())), symbol: "arrow.down", term: "checkout" })
+                items.push(MenuItem { label: "Delete from the server…", msg: .ContextAction(.OpOnBranch(.DeleteRemote, name.clone())), danger: true, divider: true, symbol: "trash" })
             }
-            items.push(MenuItem { label: "Copy remote ref", msg: .ContextAction(.CopyText(name.clone())) })
+            items.push(MenuItem { label: "Copy name", msg: .ContextAction(.CopyText(name.clone())), divider: true, symbol: "doc.on.doc" })
         }
         .Tag(_, name) => {
             if !a.read_only {
-                for remote in a.repo.remotes { items.push(MenuItem { label: "Publish to $remote…", msg: .ContextAction(.OpOnBranch(.PublishTag, "$remote/$name")) }) }
-                items.push(MenuItem { label: "Delete local tag…", msg: .ContextAction(.OpOnBranch(.DeleteTag, name.clone())), danger: true, divider: true })
+                for remote in a.repo.remotes { items.push(MenuItem { label: "Publish to $remote…", msg: .ContextAction(.OpOnBranch(.PublishTag, "$remote/$name")), symbol: "arrow.up" }) }
+                items.push(MenuItem { label: "Delete tag here…", msg: .ContextAction(.OpOnBranch(.DeleteTag, name.clone())), danger: true, divider: true, symbol: "trash" })
             }
-            items.push(MenuItem { label: "Copy tag name", msg: .ContextAction(.CopyText(name.clone())) })
+            items.push(MenuItem { label: "Copy name", msg: .ContextAction(.CopyText(name.clone())), divider: true, symbol: "doc.on.doc" })
         }
         .Stash(_, id) => {
             if !a.read_only {
-                items.push(MenuItem { label: "Apply stash…", msg: .ContextAction(.OpOnStash(.ApplyStash, id.clone())) })
-                items.push(MenuItem { label: "Pop stash…", msg: .ContextAction(.OpOnStash(.Pop, id.clone())) })
-                items.push(MenuItem { label: "Create branch from stash…", msg: .ContextAction(.OpOnStash(.StashBranch, id.clone())) })
-                items.push(MenuItem { label: "Drop stash…", msg: .ContextAction(.OpOnStash(.Drop, id.clone())), danger: true, divider: true })
+                items.push(MenuItem { label: "Bring back, keep the stash…", msg: .ContextAction(.OpOnStash(.ApplyStash, id.clone())), symbol: "tray.and.arrow.up", term: "apply" })
+                items.push(MenuItem { label: "Bring back and delete it…", msg: .ContextAction(.OpOnStash(.Pop, id.clone())), symbol: "tray.and.arrow.up", term: "pop" })
+                items.push(MenuItem { label: "New branch from it…", msg: .ContextAction(.OpOnStash(.StashBranch, id.clone())), symbol: "arrow.triangle.branch" })
+                items.push(MenuItem { label: "Delete stash…", msg: .ContextAction(.OpOnStash(.Drop, id.clone())), danger: true, divider: true, symbol: "trash", term: "drop" })
             }
-            items.push(MenuItem { label: "Copy stash ID", msg: .ContextAction(.CopyText(lizard.core.short(id))) })
+            items.push(MenuItem { label: "Copy ID", msg: .ContextAction(.CopyText(lizard.core.short(id))), divider: true, symbol: "doc.on.doc" })
         }
         .Apps(terminal) => {
             let chosen = if terminal { a.workspace.preferences.terminal.clone() } else { a.workspace.preferences.editor.clone() }
@@ -150,19 +154,27 @@ pub fn context_menu_items(a: App, target: MenuTarget) -> Vec<MenuItem> {
             items.push(MenuItem { label: a.translate("10 lines around changes"),msg: .Context(10),checked: context == 10 })
             items.push(MenuItem { label: a.translate("Whole file"),msg: .Context(lizard.core.WHOLE_FILE),checked: context == lizard.core.WHOLE_FILE })
         }
+        .HistoryColumns => {
+            let p = a.workspace.preferences
+            items.push(MenuItem { label: a.translate("Avatars on graph"),msg: .Option(7),checked: p.graph_avatars })
+            items.push(MenuItem { label: a.translate("Commit descriptions"),msg: .Option(13),checked: p.show_notes })
+            items.push(MenuItem { label: a.translate("Author"),msg: .Option(10),checked: p.show_author,divider: true })
+            items.push(MenuItem { label: a.translate("Commit ID"),msg: .Option(11),checked: p.show_id })
+            items.push(MenuItem { label: a.translate("Date"),msg: .Option(12),checked: p.show_date })
+        }
         .ChangedFile(i, path, side) => {
             if !a.read_only && side != .Conflict {
                 let n = a.reach(i,side == .Index).len()
                 let verb = if side == .Index { "Unstage" } else { "Stage" }
-                items.push(MenuItem { label: if n > 1 { "$verb $n files" } else { "$verb file" }, msg: .StageRow(i) })
+                items.push(MenuItem { label: if n > 1 { "$verb $n files" } else { "$verb file" }, msg: .StageRow(i), symbol: if side == .Index { "minus.circle" } else { "plus.circle" } })
             }
             if !a.read_only && side != .Index && side != .Conflict {
-                items.push(MenuItem { label: if side == .New { "Delete untracked file…" } else { "Discard file changes…" }, msg: .ContextAction(.DiscardPath(path.clone())), danger: true })
+                items.push(MenuItem { label: if side == .New { "Delete untracked file…" } else { "Discard file changes…" }, msg: .ContextAction(.DiscardPath(path.clone())), symbol: "trash", danger: true })
             }
             if !a.read_only && side == .New {
-                items.push(MenuItem { label: "Ignore in .gitignore…", msg: .ContextAction(.IgnorePath(path.clone())) })
+                items.push(MenuItem { label: "Ignore in .gitignore…", msg: .ContextAction(.IgnorePath(path.clone())), symbol: "eye.slash" })
             }
-            items.push(MenuItem { label: "Copy path", msg: .ContextAction(.CopyText(lizard.core.display(path))), divider: true })
+            items.push(MenuItem { label: "Copy path", msg: .ContextAction(.CopyText(lizard.core.display(path))), divider: true, symbol: "doc.on.doc" })
         }
     }
     if !a.read_only { custom_items(a,target,mut items) }
@@ -183,7 +195,7 @@ priv fn custom_items(a: App, target: MenuTarget, mut items: Vec<MenuItem>) {
     let list = a.custom_list()
     for i in 0..list.len() {
         if !list[i].needs_place(kind) || (try list[i].arguments(place)).is_err() { continue }
-        items.push(MenuItem { label: list[i].name.clone(),msg: .Custom(.With(i,place.clone())),divider: first })
+        items.push(MenuItem { label: list[i].name.clone(),msg: .Custom(.With(i,place.clone())),divider: first,symbol: "terminal" })
         first = false
     }
 }
@@ -191,9 +203,17 @@ priv fn custom_items(a: App, target: MenuTarget, mut items: Vec<MenuItem>) {
 priv fn context_menu_overlay(a: App, menu: ContextMenu, mut v: ui.View<Msg>) {
     let items = context_menu_items(a, menu.target)
     if items.is_empty() { return }
-    let menu_w = 248.0f32
+    let menu_w = 262.0f32
+    // Name what the menu is about when the pointer covers it.
+    let (title,note) = match menu.target {
+        .Commit(pos,id) => if pos < a.rows.len() { (a.repo.commits[a.rows[pos]].subject.clone(),lizard.core.short(id)) } else { ("","") }
+        .LocalBranch(_,name) | .RemoteBranch(_,name) | .Tag(_,name) => (name.clone(),"")
+        _ => ("","")
+    }
+    let head_h = if title == "" { 0.0f32 } else { 35.0f32 }
+    let icons = std.os.target_os() == 1 && (for item in items { if item.symbol != "" { break true } } else { false })
     let item_h = 30.0f32
-    let est_h = items.len().to_f32() * item_h + 16.0
+    let est_h = items.len().to_f32() * item_h + 24.0 + head_h
     let vw = std.num.max(menu_w + 16.0, v.width())
     let vh = std.num.max(est_h + 16.0, v.height())
     let left = std.num.clamp(menu.x, 8.0, vw - menu_w - 8.0)
@@ -209,6 +229,14 @@ priv fn context_menu_overlay(a: App, menu: ContextMenu, mut v: ui.View<Msg>) {
         let card = v.style(ui.Style { bg: .Some(color(PANEL)), border: .Some(color(LINE)), border_w: 1.0, radius: 10.0, clip_children: true, shadow_blur: 28.0, shadow_dy: 9.0, shadow_alpha: 0.34, enter_dy: -5.0, fade_enter: true, fade_exit: true, transition: .Curve(ui.motion.Spring { duration: 0.14, bounce: 0.0 }) })
         v.col("ctx-pad", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left, top, specified: true } }) { mut v =>
             v.col("menu", ui.Box { w: .Fixed(menu_w), h: .Hug, pad: ui.Insets.all(5.0), gap: 1.0, style: card }) { mut v =>
+                if title != "" {
+                    v.row("about",ui.Box { h: .Fixed(30.0),align: .Center,gap: 8.0,pad: ui.Insets.xy(10.0,0.0) }) { mut v =>
+                        txt(mut v,"title",fit(mut v,title,menu_w-(if note == "" { 34.0f32 } else { 98.0f32 }),12.0,ui.FACE_SEMIBOLD),12.0,INK)
+                        v.space()
+                        if note != "" { mono(mut v,"id",note,10.5,DIM) }
+                    }
+                    rule(mut v,"about-line",false)
+                }
                 for i in 0..items.len() {
                     let item = items[i]
                     if item.divider && i > 0 { rule(mut v, "sep$i", false) }
@@ -216,7 +244,12 @@ priv fn context_menu_overlay(a: App, menu: ContextMenu, mut v: ui.View<Msg>) {
                     let st = v.style(ui.Style { radius: 6.0, bg: .Some(if menu.cursor == i { color(HOVER) } else { ui.Color.clear() }), hover_bg: .Some(color(if item.danger { DIFF_DEL } else { HOVER })), pressed_bg: .Some(color(SELECTED)) })
                     v.row_ix(i, ui.Box { h: .Fixed(item_h), align: .Center, pad: ui.Insets.xy(10.0, 0.0), style: st }) { mut v =>
                         v.on_click(.RunContextItem(item.msg.clone()))
-                        txt(mut v, "lbl", fit(mut v, item.label, menu_w - (if item.checked { 48.0 } else { 28.0 }), 12.0, ui.FACE_MEDIUM), 12.0, ink)
+                        if icons {
+                            v.row("icon",ui.Box { w: .Fixed(23.0),align: .Center }) { mut v => if item.symbol != "" { icon(mut v,"symbol",item.symbol,11.5,if item.danger { RED } else { SOFT }) } }
+                        }
+                        let term_w = if item.term == "" { 0.0f32 } else { v.measure_text(item.term,ui.Font.sized(10.5,ui.FACE_MONO))+8.0 }
+                        txt(mut v, "lbl", fit(mut v, a.translate(item.label), menu_w - (if item.checked { 48.0 } else { 32.0 }) - (if icons { 23.0 } else { 0.0 }) - term_w, 12.0, ui.FACE_MEDIUM), 12.0, ink)
+                        if item.term != "" { v.space(); mono(mut v,"term",item.term,10.5,DIM) }
                         if item.checked { v.space(); txt(mut v,"on","✓",12.0,ACCENT) }
                     }
                     v.describe(if menu.cursor == i { ui.SELECTED } else { 0u8 },item.label)

@@ -25,7 +25,7 @@ test "inspector reads open the highlighted commit without restarting or flashing
     let key = ui.key("root").child("app").child("body").child("detail")
     let stats = key.child("stats")
     let _ = scene.step_with(a,mut sh,ui.OutlineText {},draw)
-    assert scene.rect_of(key.child("summary").child("title")).is_some()
+    assert scene.rect_of(key.child("summary").child("head").child("title")).is_some()
     assert scene.rect_of(key.child("empty")).is_none() && scene.rect_of(stats.child("plus")).is_none()
     assert scene.rect_of(stats.child("slow")).is_none() && scene.rect_of(ui.key("root").child("toast-place").child("toast").child("line").child("status")).is_none()
     assert a.advance_diff_read(450_000_001) && !a.advance_diff_read(600_000_000)

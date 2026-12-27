@@ -1,7 +1,7 @@
 namespace lizard.git
 
 pub fn insights(root: str, span: lizard.core.Period) -> lizard.core.Insights needs { std.sys.Env,std.sys.Process,Interest } fails { Problem } {
-    let args: Vec<str> = ["log","--all","--date=short","--no-renames","--no-ext-diff","--no-textconv","--numstat","--format=%x1e%aN%x00%aE%x00%ad%x00%s%x00%P"]
+    let args: Vec<str> = ["log","--all","--date=short-local","--no-renames","--no-ext-diff","--no-textconv","--numstat","--format=%x1e%aN%x00%aE%x00%ad%x00%s%x00%P"]
     if span != .All { args.push("--since=${span.since()}") }
     // Stashes are commits too, and nobody counts them as work.
     args.insert(1,"--exclude=refs/stash") ?? fail Problem { message: "Cannot read the history." }
