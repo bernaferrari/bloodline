@@ -1,0 +1,53 @@
+namespace lizard.git
+
+// Anchor at the repository root and quote Git wildmatch syntax. Refuse names
+// that cannot be represented by a single portable .gitignore line.
+priv fn ignore_rule(path: str) -> str fails { Problem } {
+    let invalid = Problem { message: "Choose a single untracked file other than .gitignore." }
+    if path == "" || path.starts_with("/") || std.text.lower(path) == ".gitignore" { fail invalid }
+    for part in path.split("/") { if part == "" || part == "." || part == ".." { fail invalid } }
+    for i in 0..path.len() { if path.byte(i) < 32 || path.byte(i) == 127 { fail invalid } }
+    let escaped = path.replace("\\","\\\\").replace("*","\\*").replace("?","\\?").replace("[","\\[").replace("]","\\]").replace(" ","\\ ")
+    "/$escaped"
+}
+
+priv fn ignore_patch(root: str, path: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, Interest } fails { Problem } {
+    let rule = ignore_rule(path)?
+    if run(root,["ls-files","--others","--exclude-standard","-z","--",path.clone()])? != "$path\x00" {
+        fail Problem { message: "This file is no longer untracked. Refresh and review again." }
+    }
+    let file = std.path.join(root,".gitignore")
+    regular_or_missing(file)?
+    let text = ""
+    let creating = false
+    try {
+        let st = std.sys.Fs.lstat(file)?
+        if st.len > 65536 { fail Problem { message: "Edit .gitignore in an editor for files larger than 64 KiB." } }
+        text = std.sys.Fs.read_text(file)?
+    } catch {
+        std.sys.IoError { kind: .NotFound, .. } => creating = true
+        std.sys.IoError { .. } | std.Malformed { .. } => fail Problem { message: "Cannot read .gitignore as UTF-8." }
+        _ => ?
+    }
+    if text.contains("\x00") || text.replace("\r\n","\n").contains("\r") {
+        fail Problem { message: "Unsupported .gitignore file format." }
+    }
+    let eol = if text.contains("\r\n") { "\r\n" } else { "\n" }
+    let header = if creating { "new file mode 100644\n--- /dev/null" } else { "--- a/.gitignore" }
+    let patch = "diff --git a/.gitignore b/.gitignore\n$header\n+++ b/.gitignore\n"
+    let (body,n) = revision_lines(text," ")
+    if n == 0 { patch.push("@@ -0,0 +1 @@\n") }
+    else {
+        patch.push("@@ -1,$n +1,${n+1} @@\n")
+        if text.ends_with("\n") { patch.push(body) }
+        else {
+            let lines = text.split("\n")
+            for i in 0..n-1 { patch.push(" ${lines[i]}\n") }
+            let last = lines[n-1]
+            patch.push("-$last\n\\ No newline at end of file\n+$last$eol")
+        }
+    }
+    patch.push("+$rule$eol")
+    let _ = invoke(root,["apply","--check","--whitespace=nowarn"],false,patch)?
+    patch
+}

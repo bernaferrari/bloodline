@@ -1,0 +1,16 @@
+namespace lizard.core
+
+// A page is anchored to an immutable commit and the exact Git path. The
+// per-line ID comes from porcelain, never the abbreviated display label.
+@derive(Eq) pub struct OriginQuery { id: str, path: str, blame: bool, skip: u64 = 0 }
+pub struct Origin {
+    id: str, author: str, subject: str, date: str = ""
+    line: u64 = 0, original: u64 = 0, code: str = ""
+}
+pub struct OriginPage { query: OriginQuery, rows: Vec<Origin> = [], more: bool = false }
+
+pub fn Origin.matches(row: Origin, filter: str) -> bool {
+    filter == "" || row.id.starts_with(filter) || row.date.contains(filter) ||
+        std.text.lower(row.author).contains(filter) || std.text.lower(row.subject).contains(filter) ||
+        std.text.lower(row.code).contains(filter) || (row.line>0 && "${row.line}" == filter)
+}

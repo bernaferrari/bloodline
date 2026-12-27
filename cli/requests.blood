@@ -1,0 +1,60 @@
+namespace lizard.cli
+
+priv fn queue_request(s: lizard.git.Submission) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Random, std.sys.Clock, lizard.git.Interest } fails { lizard.git.Problem } {
+    let t = lizard.git.submit(s)?
+    lizard.git.request_status(t.id)?
+}
+
+priv fn request_cli(args: Vec<str>) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Random, std.sys.Clock, lizard.git.Interest } fails { lizard.git.Problem } {
+    let invalid = lizard.git.Problem { message: "Invalid request. See gg --help." }
+    if args.len() < 2 { fail invalid }
+    let permission = args[0] == "permission"
+    if permission && args[1] == "status" && (args.len() == 3 || (args.len() == 4 && args[3] == "--json")) {
+        return lizard.git.request_status(args[2])?
+    }
+    if permission && args[1] != "request" || args[1] == "" { fail invalid }
+    let path = ""
+    let raw = ""
+    let i = 2u64
+    while i < args.len() {
+        if args[i] == "--input" && i+1 < args.len() && raw == "" { i += 1; raw = args[i].clone() }
+        else if args[i] == "--json" {}
+        else if args[i].starts_with("-") || path != "" { fail invalid }
+        else { path = args[i].clone() }
+        i += 1
+    }
+    if path == "" { path = "." }
+    let requester = if permission { std.json.Cursor.new(raw).str_or("requester","CLI") ?? fail invalid } else { "CLI" }
+    queue_request(lizard.git.Submission { path, command: if permission { "" } else { args[1].clone() }, input: raw, requester })?
+}
+
+priv fn request_tools() -> str {
+    let out = ""
+    for name in ["request_git_operation","request_agent_permission","agent_permission_status"] {
+        let status = name == "agent_permission_status"
+        let key = if status { "requestId" } else if name == "request_git_operation" { "command" } else { "request" }
+        let properties = if status { "\"requestId\":{\"type\":\"string\",\"format\":\"uuid\"}" }
+            else if key == "command" { "\"command\":{\"type\":\"object\",\"required\":[\"commandId\"],\"properties\":{\"commandId\":{\"type\":\"string\"}}},\"repo\":{\"type\":\"string\"},\"requester\":{\"type\":\"string\"}" }
+            else { "\"request\":{\"type\":\"object\",\"required\":[\"kind\",\"executable\",\"argv\",\"cwd\",\"scope\",\"network\",\"git\",\"risk\"]},\"repo\":{\"type\":\"string\"}" }
+        let label = if status { "Check a request by ID" } else { "Queue for human review in Activity. Never executes a command or grants approval." }
+        out.push(",{\"name\":\"$name\",\"description\":\"$label\",\"annotations\":{\"readOnlyHint\":$status,\"destructiveHint\":false},\"inputSchema\":{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{$properties},\"required\":[\"$key\"]}}")
+    }
+    out
+}
+
+priv fn call_request(name: str, args: std.json.Cursor) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Random, std.sys.Clock, lizard.git.Interest } fails { lizard.git.Problem, std.json.Bad } {
+    let invalid = lizard.git.Problem { message: "Invalid request parameters." }
+    if name == "agent_permission_status" {
+        if !lizard.core.fields(args,["requestId"])? { fail invalid }
+        return lizard.git.request_status(args.field("requestId")?.as_str()?)?
+    }
+    let git = name == "request_git_operation"
+    let keys: Vec<str> = if git { ["command","repo","requester"] } else { ["request","repo"] }
+    if !lizard.core.fields(args,keys)? { fail invalid }
+    let node = args.field(if git { "command" } else { "request" })?
+    let cmd = if git { node.field("commandId")?.as_str()? } else { "" }
+    if git && cmd == "" { fail invalid }
+    let requester = if git { args.str_or("requester","MCP")? } else { node.str_or("requester","MCP")? }
+    let raw = std.text.from_utf8_slice(node.raw()?) ?? fail invalid
+    queue_request(lizard.git.Submission { path: args.str_or("repo",".")?, command: cmd, input: raw, requester })?
+}

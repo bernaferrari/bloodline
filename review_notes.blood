@@ -1,0 +1,77 @@
+namespace lizard
+
+// In-memory only. Anchor notes to the two trees actually displayed, so
+// reversing a comparison or changing its merge base cannot retarget a draft.
+@derive(Eq) pub struct ReviewAnchor { root: str, from_id: str, to_id: str, path: str, old: u64, new: u64 }
+pub struct ReviewNote { anchor: ReviewAnchor, body: str, row: u64 }
+pub struct ReviewNotes { entries: Vec<ReviewNote> = [], row: Option<u64> = .None }
+
+pub fn App.matches_review(a: App, anchor: ReviewAnchor) -> bool {
+    let .Some(.Pair { base,tip }) = a.target else { return false }
+    let .Some(f) = a.comparison.facts else { return false }
+    let from_id = if a.comparison.pair.since { f.ancestor } else { base }
+    anchor.root == a.repo.root && anchor.from_id == from_id && anchor.to_id == tip && from_id != ""
+}
+
+pub fn App.note_anchor(a: App, i: u64) -> Option<ReviewAnchor> {
+    if a.form != .None || a.plan.is_some() || i >= a.patch.lines.len() { return .None }
+    let .Some(.Pair { base,tip }) = a.target else { return .None }
+    let .Some(f) = a.comparison.facts else { return .None }
+    let line = a.patch.lines[i]
+    let start = if a.comparison.pair.since { f.ancestor.clone() } else { base.clone() }
+    if start == "" || (line.old == 0 && line.new == 0) { return .None }
+    let path = ""
+    for file in a.patch.files {
+        if file.start > i { break }
+        path = file.name.clone()
+    }
+    if path == "" { return .None }
+    .Some(ReviewAnchor { root: a.repo.root.clone(),from_id: start,to_id: tip.clone(),path,old: line.old,new: line.new })
+}
+
+pub fn ReviewAnchor.label(anchor: ReviewAnchor) -> str {
+    if anchor.new == 0 { "${anchor.path}  −${anchor.old}" } else { "${anchor.path}  +${anchor.new}" }
+}
+
+pub fn App.note_index(a: App, anchor: ReviewAnchor) -> Option<u64> {
+    for i in 0..a.notes.entries.len() { if a.notes.entries[i].anchor == anchor { return .Some(i) } }
+    .None
+}
+
+pub fn App.set_note(mut a: App, move value: str) {
+    let .Some(row) = a.notes.row else { return }
+    let .Some(anchor) = a.note_anchor(row) else { return }
+    if a.detail == "" || a.detail != a.patch.lines[row].text { return }
+    if value.len() > 8192 { a.error = "Use at most 8 KiB per note."; return }
+    if a.note_index(anchor) is .Some(i) {
+        if value == "" { let _ = a.notes.entries.remove(i) ?? return }
+        else { a.notes.entries[i].body = move value }
+    } else if value != "" {
+        if a.notes.entries.len() >= 100 { a.error = "This window already has 100 notes."; return }
+        a.notes.entries.push(ReviewNote { anchor,body: move value,row })
+    }
+}
+
+pub fn App.has_note(a: App, row: u64) -> bool {
+    if !(a.target is .Some(.Pair { .. })) { return false }
+    for note in a.notes.entries {
+        if note.row == row && a.matches_review(note.anchor) && a.note_anchor(row) == .Some(note.anchor.clone()) { return true }
+    }
+    false
+}
+
+pub fn App.note_count(a: App) -> u64 {
+    let n = 0u64
+    for note in a.notes.entries { if a.matches_review(note.anchor) && note.body.trim() != "" { n += 1 } }
+    n
+}
+
+pub fn App.export_notes(a: App) -> str {
+    let text = ""
+    for note in a.notes.entries {
+        if !a.matches_review(note.anchor) || note.body.trim() == "" { continue }
+        if text == "" { text.push("Review  ${lizard.core.short(note.anchor.from_id)} → ${lizard.core.short(note.anchor.to_id)}\n") }
+        text.push("\n${note.anchor.label()}\n${note.body.trim()}\n")
+    }
+    move text
+}

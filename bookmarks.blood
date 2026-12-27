@@ -1,0 +1,54 @@
+namespace lizard
+
+pub fn App.add_bookmark_rows(mut a: App) {
+    let count: u64 = 0
+    for item in a.workspace.bookmarks { if item.root == a.repo.root { count += 1 } }
+    if count == 0 { return }
+    let title = if a.workspace.preferences.portuguese { "Fixados" } else { "Pinned" }
+    let rows: Vec<lizard.core.NavRow> = [.Folder("@pins",title,count)]
+    if !a.folded.contains("@pins") {
+        for i in 0..a.workspace.bookmarks.len() {
+            if a.workspace.bookmarks[i].root == a.repo.root { rows.push(.Bookmark(i)) }
+        }
+    }
+    for row in a.nav { rows.push(row.clone()) }
+    a.nav = move rows
+}
+
+pub fn App.bookmark(mut a: App, root: str, id: str, pin: bool) {
+    if a.read_only || root != a.repo.root || root == "" || id == "" { return }
+    if a.form != .None && a.form != .Actions { return }
+    if pin {
+        if a.oid() != id || a.workspace.pinned(root,id) { return }
+        let commit = a.repo.commits[a.rows[a.selected]]
+        a.workspace.pin(root,id,commit.subject)
+        a.nav_offset = 0
+    } else {
+        if !a.workspace.pinned(root,id) { return }
+        a.workspace.unpin(root,id)
+    }
+    a.dirty = true
+    a.form = .None
+    a.rebuild_nav()
+}
+
+pub fn App.open_bookmark(mut a: App, root: str, id: str) {
+    if root != a.repo.root || a.form != .None || id == "" || !a.workspace.pinned(root,id) { return }
+    if a.repo.search == "" {
+        for i in 0..a.repo.commits.len() {
+            if a.repo.commits[i].id != id { continue }
+            a.page = .History
+            a.inspecting = false
+            a.filter_open = false
+            a.wide = false
+            a.query = ""
+            a.rows = lizard.core.filter(a.repo.commits,"")
+            a.select(i)
+            a.center_selection()
+            return
+        }
+    }
+    // The normal history reader validates the full object ID before
+    // passing it to Git. A pruned pin remains removable in the sidebar.
+    a.queue(.Load { root: root.clone(),id: id.clone(),label: lizard.core.short(id),limit: 200 })
+}

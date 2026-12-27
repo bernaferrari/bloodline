@@ -1,0 +1,161 @@
+namespace lizard
+
+// One material for the stage, glass beads and vessels. The host supplies
+// premultiplied linear ink and local coordinates in points. Keep the shader
+// stateless so dragging, pausing and offscreen capture use the same scene.
+priv const GLASS_SHADER: str = """
+float bl_hash(float2 p) {
+    float3 v = fract(p.xyx * float3(.1031,.11369,.13787));
+    v += dot(v,v.yzx+19.19);
+    return fract((v.x+v.y)*v.z);
+}
+float bl_glint(float2 p,float2 center,float2 size) {
+    float2 d = (p-center)/size;
+    return exp(-dot(d,d));
+}
+float3 bl_tint(int i) {
+    switch(i) {
+        case 1: return float3(1,.19,.027);
+        case 2: return float3(1,.025,.24);
+        case 3: return float3(.62,.046,1);
+        case 4: return float3(.012,.62,.88);
+        default: return float3(1,.008,.046);
+    }
+}
+float3 bl_stage(float2 q,float2 size,float angle,float tilt) {
+    float2 v = (q-.5*size)/size.y;
+    float f = exp(-dot(v*float2(1.28,3.),v*float2(1.28,3.)));
+    float3 c = float3(.0026,.0018,.0038)+f*float3(.023,.001,.004);
+    c += float3(.037,.002,.005)*bl_glint(v,float2(-.32,.16),float2(.56,.27));
+    c += float3(.006,.002,.019)*bl_glint(v,float2(.56,-.12),float2(.32,.33));
+    // A perspective field of pin lights fades into the horizon.
+    float horizon = v.y+.17+tilt*.09;
+    if(horizon>.035) {
+        float2 p = float2(v.x,1.)/horizon;
+        float2 grid = float2(p.x*cos(angle)-p.y*sin(angle),p.x*sin(angle)+p.y*cos(angle))*6.;
+        float2 d = (fract(grid+.5)-.5)/max(fwidth(grid),float2(.001));
+        float lights = exp(-dot(d,d)*1.28);
+        float line = exp(-min(abs(d.x),abs(d.y))*3.8);
+        c += float3(.19,.074,.07)*(lights+.065*line)*smoothstep(.05,.62,horizon)*(1.-smoothstep(.35,.64,v.y));
+    }
+    for(int i=0;i<3;i++) {
+        float2 p = q/(39.+32.*float(i)) + float2(angle,tilt)*(i+1)*.6;
+        float2 cell=floor(p);
+        float seed=bl_hash(cell+float(i));
+        float2 off=fract(p)-.1-.8*float2(seed,bl_hash(cell+54.));
+        float r=length(off)*(64.+25.*i);
+        float dust=exp(-r*r*1.35)+.083*exp(-r*.61);
+        c += float3(.95,.38,.31)*dust*seed*seed*.44;
+    }
+    return c;
+}
+fragment QuadFOut bloodline_fs(
+    QuadVOut in [[stage_in]], device const QuadInst *quads [[buffer(0)]],
+    constant FrameUniforms &u [[buffer(1)]], device const ClipRect *clips [[buffer(2)]],
+    constant float2 &target_px [[buffer(4)]]) {
+    device const QuadInst &q = quads[in.iid];
+    float2 frag = frag_pt(in.pos,u.viewport_pt,target_px,u.scale);
+    float aa=.65/max(1.f,u.scale);
+    float clip=1.;
+    if ((q.flags & 32u)!=0u) {
+        uint slot = q.flags>>16u;
+        if (slot>=16384u) discard_fragment();
+        clip=clip_coverage(clips[slot],frag,aa);
+    } else if(clip_reject(q.clip,frag)) discard_fragment();
+    float2 p=frag-q.rect.xy, size=q.rect.zw;
+    // Custom marks carry the projected axis in the two alpha lanes.
+    float2 weights=float2(q.fill.w,q.second_ink.w);
+    float3 a=float3(q.fill.xyz)/weights.x, b=float3(q.second_ink.xyz)/weights.y;
+    float time=float(q.border.x)-1.;
+    float radius=float(q.radii.x);
+    if(a.z < -1.5) return quad_over(float4(bl_stage(p,size,a.x,a.y)*clip,clip));
+    int flags=int(b.z+.5);
+    float3 tint=bl_tint(flags%8);
+    bool dim=(flags&8)!=0, chosen=(flags&16)!=0, merge=(flags&32)!=0;
+    float3 warm=float3(1,.78,.58);
+    float3 col=0.;
+    float cover=1.;
+    if(a.z<-.5) {
+        // Blood supplies the eased reveal and the visible merge glint.
+        float reveal=saturate(a.x);
+        if(reveal<=0.) discard_fragment();
+        float2 uv=(p-.5*size)/radius;
+        float d=length(uv);
+        float r=radius;
+        float sd=(d-1.)*r;
+        float z=sqrt(saturate(1.-d*d));
+        float3 normal=float3(uv,z);
+        // An absorption core, refracted lower caustic and two softboxes.
+        float fres=pow(saturate(1.-z),1.6);
+        float lit=dot(normal,normalize(float3(-.42,-.82,.34)));
+        float shine=bl_glint(uv,float2(-.34,-.51),float2(.25,.14));
+        float2 stripe=float2(uv.x+.22,uv.y+.64-.48*uv.x*uv.x);
+        float rim=exp(-abs(d-.935)*38.);
+        float band=exp(-abs(d-.818)*21.)*smoothstep(.05,.87,uv.y+.39*uv.x);
+        float caustic=bl_glint(uv,float2(.12,.57),float2(.7,.26));
+        float veins=sin(7.*uv.x+4.*uv.y+2.*sin(uv.y*7.+time*.785398)+time*1.570796);
+        col=tint*(.11+.34*saturate(lit)+.23*fres+.11*veins*caustic+caustic*.89);
+        col+=tint*(.43*rim+.42*band);
+        col+=warm*(.49*band+.34*rim*saturate(-uv.y));
+        col+=float3(1,.84,.86)*(.79*shine+.28*exp(-dot(stripe*float2(2.,12.),stripe*float2(2.,12.))));
+        col+=float3(1,.91,.85)*bl_glint(uv,float2(-.42,-.5),float2(.115,.067))*2.2;
+        col+=float3(1,.77,.59)*bl_glint(uv,float2(.59,.37),float2(.075,.12))*.84;
+        col+=float3(.78,.52,.68)*fres*.52;
+        float inner=1.-smoothstep(-aa,aa,sd);
+        float halo=exp(-max(sd,0.)/(r*.47))*(chosen?.42:.21);
+        float ring=0.;
+        if(chosen || merge) {
+            float dist=abs(sd-(chosen?8.:4.));
+            ring=(1.-smoothstep(.4,.4+aa*1.6,dist))*(chosen?1.:.58);
+        }
+        float3 glow=tint*halo+ring*mix(tint,warm,chosen?.73:.24);
+        cover=inner+(1.-inner)*ring*.79;
+        col=col*inner+(1.-inner)*glow;
+        col+=a.y*inner*exp(-abs(d-.84)*12.)*(warm*.16+tint*.12);
+        cover*=reveal;
+        col*=reveal;
+    } else {
+        // Solve the closest point on the projected cubic. A coarse sweep
+        // seeds Newton's method even when a branch is nearly vertical.
+        float2 diff=b.xy-a.xy;
+        float2 axis=(weights-.625)/.375;
+        float2 tangent=axis*(dot(diff,axis)*.44);
+        float2 A=6.*tangent-2.*diff, B=3.*diff-9.*tangent, C=3.*tangent;
+        float2 rel=p-a.xy;
+        float best=1.e10, t=0.;
+        for(int i=0;i<=10;i++) {
+            float s=float(i)*.1;
+            float2 e=((A*s+B)*s+C)*s-rel;
+            float d=dot(e,e);
+            if(d<best){ best=d; t=s; }
+        }
+        for(int i=0;i<3;i++){
+            float2 e=((A*t+B)*t+C)*t-rel, v=(3.*A*t+2.*B)*t+C;
+            t=saturate(t-dot(e,v)/max(.005,dot(v,v)+dot(e,6.*A*t+2.*B)));
+        }
+        if(a.z>=2.) t=min(t,a.z-2.);
+        float2 e=rel-((A*t+B)*t+C)*t;
+        float2 v=(3.*A*t+2.*B)*t+C;
+        float dist=length(e);
+        float side=sign(v.x*e.y-v.y*e.x);
+        float u0=side*dist/radius;
+        float flow=fract(t-time*.25+(a.z>=2.?0.:a.z));
+        // While replay is drawing history, completed paths stay quiet.
+        float pulse=a.z>=2. ? 0. : exp(-121.*(flow-.5)*(flow-.5));
+        float nerve=.5+.5*sin(17.*t-6.283185*time*.375+u0*2.);
+        float sd=dist-radius;
+        float inner=1.-smoothstep(-aa,aa,sd);
+        float edge=exp(-abs(abs(u0)-.91)*14.);
+        float core=exp(-u0*u0*4.);
+        col=tint*(.21+.34*core+.17*nerve+.36*edge+.49*pulse);
+        col+=warm*(.53*exp(-abs(u0+.62)*9.)+.18*edge+.66*pulse*core);
+        col+=float3(.8,.44,.31)*.16*exp(-abs(u0-.72)*11.);
+        float halo=exp(-max(sd,0.)/(radius*1.25))*(.2+.19*pulse);
+        cover=inner;
+        col=inner*col+(1.-inner)*tint*halo;
+    }
+    float alpha=clip*(dim?.17:1.);
+    return quad_over(float4(col*alpha,cover*alpha));
+}
+"""
+

@@ -1,0 +1,129 @@
+namespace lizard.core
+
+@derive(std.Json, Eq) pub struct Draft {
+    subject: str = "", body: str = "", author: str = ""
+    amend: bool = false, sign: bool = false, signoff: bool = false
+}
+
+pub fn Draft.message(d: Draft) -> str {
+    if d.body.trim() == "" { d.subject.trim() } else { "${d.subject.trim()}\n\n${d.body.trim()}" }
+}
+
+@derive(std.Json, Eq) pub struct Tab {
+    root: str, draft: Draft = Draft {}, id: str = "", query: str = "", changes: bool = false
+}
+@derive(std.Json, Eq) pub struct Workspace {
+    preferences: Preferences = Preferences {}
+    bookmarks: Vec<Bookmark> = []
+    custom: Vec<CustomCommand> = [], custom_saved: bool = false
+    provider: Provider = Provider {}
+    trackers: Vec<Tracker> = [], issues: Vec<IssueLink> = []
+    tabs: Vec<Tab> = [], recent: Vec<str> = [], compact: bool = false
+}
+
+pub fn Workspace.visit(mut ws: Workspace, root: str) -> Tab {
+    let recent: Vec<str> = [root.clone()]
+    for path in ws.recent { if path != root && recent.len() < 12 { recent.push(path.clone()) } }
+    ws.recent = recent
+    for tab in ws.tabs { if tab.root == root { return tab.clone() } }
+    let tab = Tab { root: root.clone() }
+    ws.tabs.push(tab.clone())
+    tab
+}
+
+pub fn Workspace.save(mut ws: Workspace, move tab: Tab) {
+    for i in 0..ws.tabs.len() { if ws.tabs[i].root == tab.root { ws.tabs[i] = move tab; return } }
+    ws.tabs.push(move tab)
+}
+
+test "drafts and navigation stay scoped to a checkout" {
+    let ws = Workspace {}
+    let first = ws.visit("/a")
+    first.draft.subject = "pending"
+    ws.save(move first)
+    assert ws.visit("/b").draft.subject == ""
+    let restored = std.json.decode<Workspace>(std.json.encode(ws))?
+    assert restored.visit("/a").draft.subject == "pending" && restored.tabs.len() == 2
+}
+
+// Only replay this window's edits over the disk state. In particular an
+// untouched tab must never resurrect a draft that another window removed.
+priv fn Workspace.lookup(ws: Workspace, root: str) -> Option<Tab> {
+    for tab in ws.tabs { if tab.root == root { return .Some(tab.clone()) } }
+    .None
+}
+
+pub fn Workspace.merge(local: Workspace, base: Workspace, disk: Workspace) -> Option<Workspace> {
+    if disk == base { return .Some(local.clone()) }
+    let merged = disk.clone()
+    if local.bookmarks != base.bookmarks { merged.bookmarks = local.merge_bookmarks(base,disk) }
+    for old in base.tabs {
+        if local.lookup(old.root).is_some() { continue }
+        let .Some(other) = disk.lookup(old.root) else { continue }
+        if old != other { return .None }
+        let tabs: Vec<Tab> = []
+        for tab in merged.tabs { if tab.root != old.root { tabs.push(tab.clone()) } }
+        merged.tabs = move tabs
+    }
+    for tab in local.tabs {
+        let before = base.lookup(tab.root)
+        if before == .Some(tab.clone()) { continue }
+        let current = disk.lookup(tab.root)
+        if before != current && current != .Some(tab.clone()) {
+            // Selecting different commits in two windows must not block
+            // pin saves. Keep the last cursor and merge drafts separately.
+            let .Some(previous) = before else { return .None }
+            let .Some(other) = current else { return .None }
+            let next = tab.clone()
+            if tab.draft == previous.draft { next.draft = other.draft.clone() }
+            else if other.draft != previous.draft && other.draft != tab.draft { return .None }
+            merged.save(move next)
+        } else { merged.save(tab.clone()) }
+    }
+    if local.recent != base.recent {
+        let recent: Vec<str> = []
+        for list in [local.recent.clone(), disk.recent.clone()] {
+            for path in list {
+                if recent.len() < 12 && !recent.contains(path) { recent.push(path.clone()) }
+            }
+        }
+        merged.recent = move recent
+    }
+    if local.preferences != base.preferences {
+        if disk.preferences != base.preferences && disk.preferences != local.preferences { return .None }
+        merged.preferences = local.preferences.clone()
+    }
+    if local.custom != base.custom || local.custom_saved != base.custom_saved {
+        if (disk.custom != base.custom || disk.custom_saved != base.custom_saved) && disk.custom != local.custom { return .None }
+        merged.custom = local.custom.clone()
+        merged.custom_saved = local.custom_saved
+    }
+    if local.provider != base.provider {
+        if disk.provider != base.provider && disk.provider != local.provider { return .None }
+        merged.provider = local.provider.clone()
+    }
+    if local.issues != base.issues { merged.issues = local.merge_issues(base,disk) }
+    if local.trackers != base.trackers {
+        if disk.trackers != base.trackers && disk.trackers != local.trackers { return .None }
+        merged.trackers = local.trackers.clone()
+    }
+    if local.compact != base.compact { merged.compact = local.compact }
+    .Some(move merged)
+}
+
+test "windows reconcile independent checkouts and keep concurrent removals" {
+    let base = Workspace {}
+    let _ = base.visit("/a")
+    let _ = base.visit("/b")
+    let local = base.clone()
+    local.tabs[0].draft.subject = "first"
+    let other = base.clone()
+    other.tabs[1].draft.subject = "second"
+    let .Some(merged) = local.merge(base, other) else { assert false; return }
+    assert merged.tabs[0].draft.subject == "first" && merged.tabs[1].draft.subject == "second"
+    other.tabs = [other.tabs[0].clone()]
+    let .Some(closed) = local.merge(base, other) else { assert false; return }
+    assert closed.tabs.len() == 1 && closed.tabs[0].draft.subject == "first"
+    other.tabs[0].draft.subject = "different"
+    assert local.merge(base, other).is_none()
+}

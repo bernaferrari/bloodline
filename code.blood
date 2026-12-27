@@ -1,0 +1,192 @@
+namespace lizard
+
+// Search in file contents. An overlay owns the query and its results, so the
+// view underneath keeps its place until a result is opened.
+@derive(Eq) pub enum CodeAction { Open, Query(str), History(bool), Case, Word, Move(bool), Jump(Jump), Pick(u64) }
+pub struct CodeSearch {
+    open: bool = false, root: str = "", query: lizard.core.CodeQuery = lizard.core.CodeQuery {}
+    results: lizard.core.CodeResults = lizard.core.CodeResults {}, rows: Vec<lizard.core.CodeRow> = []
+    cursor: u64 = 0, offset: i64 = 0, room: f32 = 420.0
+    busy: bool = false, problem: str = "", interrupted: bool = false
+}
+// Where to put the reader once the file or commit has loaded.
+pub struct Landing { target: lizard.core.Target, path: str, line: u64, removed: bool, text: str }
+
+pub const CODE_H: f32 = 30.0
+
+pub fn App.can_search_code(a: App) -> bool {
+    a.repo.root != "" && !a.home && a.form == .None && a.plan.is_none() && a.editor.is_none() && !a.locked && a.sheet == .None && !a.sky.open && !a.picker.open && a.identity_prompt.is_none()
+}
+
+pub fn App.code_action(mut a: App, move action: CodeAction) {
+    if action == .Open {
+        if a.code.open || !a.can_search_code() { return }
+        if a.code.root != a.repo.root { a.code = CodeSearch { root: a.repo.root.clone() } }
+        a.code.open = true
+        a.code.room = std.f32.round(std.num.clamp(a.height-300.0,240.0f32,510.0f32)/CODE_H)*CODE_H
+        a.code.interrupted = a.diff_read != .Idle
+        a.menu = .None
+        a.diff_read = .Idle
+        a.ask_code()
+        return
+    }
+    if !a.code.open { return }
+    let count = a.code.rows.len()
+    match move action {
+        .Open => {}
+        .Query(text) => if a.code.query.text != text { a.code.query.text = move text; a.ask_code() }
+        .History(on) => if a.code.query.history != on { a.code.query.history = on; a.ask_code() }
+        .Case => { a.code.query.exact_case = !a.code.query.exact_case; a.ask_code() }
+        .Word => { a.code.query.word = !a.code.query.word; a.ask_code() }
+        .Move(down) => a.step_code(down,1)
+        .Jump(to) => if count > 0 {
+            let page = std.num.max(1u64,(a.code.room/CODE_H).to_u64())
+            match to {
+                .First => { a.code.cursor = 0; a.code.offset = 0; a.step_code(true,1) }
+                .Last => { a.code.cursor = count-1; a.show_code() }
+                .Prior => a.step_code(false,page)
+                .Next => a.step_code(true,page)
+            }
+        }
+        .Pick(i) => if i < count { a.open_code(a.code.rows[i]) }
+    }
+}
+
+// Only lines can be chosen. Headings are passed over.
+priv fn App.step_code(mut a: App, down: bool, by: u64) {
+    let rows = a.code.rows
+    if rows.is_empty() { return }
+    let at = if down { std.num.min(rows.len()-1,a.code.cursor+by) } else { a.code.cursor.saturating_sub(by) }
+    if rows[at] is .Group(_) { at = if down || at == 0 { std.num.min(rows.len()-1,at+1) } else { at-1 } }
+    a.code.cursor = at
+    a.show_code()
+}
+priv fn App.show_code(mut a: App) {
+    let y = a.code.cursor.to_i64()*CODE_H.to_i64()
+    // The first line of a file brings its heading along.
+    let top = if a.code.cursor > 0 && a.code.rows[a.code.cursor-1] is .Group(_) { y-CODE_H.to_i64() } else { y }
+    let end = a.code.rows.len().to_i64()*CODE_H.to_i64()-a.code.room.to_i64()
+    a.code.offset = std.num.max(0i64,std.num.min(end,std.num.clamp(a.code.offset,std.num.max(0i64,y+CODE_H.to_i64()-a.code.room.to_i64()),std.num.max(0i64,top))))
+}
+
+// One search at a time. A new ticket makes the worker stop the old Git
+// process, and the old lines stay on screen until the new ones arrive.
+priv fn App.ask_code(mut a: App) {
+    a.ticket += 1
+    a.code.problem = ""
+    if !a.code.query.ready() {
+        a.pending = .None
+        a.busy = false
+        a.code.busy = false
+        a.code.results = lizard.core.CodeResults {}
+        a.code.rows = []
+        a.code.offset = 0
+        return
+    }
+    a.busy = true
+    a.code.busy = true
+    a.pending = .Some(Job { ticket: a.ticket,task: .Code { root: a.code.root.clone(),query: a.code.query.clone() } })
+}
+
+pub fn App.accept_code(mut a: App, move outcome: Outcome) {
+    a.busy = false
+    a.code.busy = false
+    a.code.offset = 0
+    a.code.cursor = 0
+    match move outcome {
+        .Code(results) => {
+            a.code.rows = results.rows()
+            a.code.results = move results
+            if !a.code.rows.is_empty() { a.code.cursor = 1 }
+        }
+        .Failed(message) => { a.code.problem = move message; a.code.rows = []; a.code.results = lizard.core.CodeResults {} }
+        _ => {}
+    }
+}
+
+pub fn App.close_code(mut a: App) {
+    if !a.code.open { return }
+    a.code.open = false
+    a.code.busy = false
+    a.ticket += 1
+    a.pending = .None
+    a.busy = false
+    // The diff that was loading underneath starts again.
+    if std.mem.replace(mut a.code.interrupted,false) { a.diff_read = .Idle; a.target = .None; a.select(a.selected) }
+}
+
+priv fn App.open_code(mut a: App, row: lizard.core.CodeRow) {
+    let (i,j) = match row { .Group(i) => (i,0u64), .Hit(i,j) => (i,j) }
+    if i >= a.code.results.groups.len() || j >= a.code.results.groups[i].hits.len() { return }
+    let group = a.code.results.groups[i]
+    let hit = group.hits[j]
+    let id = group.id.clone()
+    let landing = Landing { target: if id == "" { .Working { path: hit.path.clone(),line: hit.line } } else { .Commit(id.clone()) },
+        path: hit.path.clone(),line: hit.line,removed: hit.removed,text: a.code.query.text.clone() }
+    a.code.interrupted = false
+    a.close_code()
+    if id == "" {
+        let target = landing.target.clone()
+        a.landing = .Some(move landing)
+        a.base = ""
+        a.files = false
+        a.browsing = false
+        a.review(move target)
+        return
+    }
+    a.landing = .Some(move landing)
+    a.visit_commit(id)
+}
+
+// Show one commit in History, loading it when it is not in the list.
+pub fn App.visit_commit(mut a: App, id: str) {
+    a.base = ""
+    a.filter_open = false
+    a.wide = false
+    if a.page != .History { a.remember_page(); a.page = .History }
+    if a.repo.search == "" {
+        for i in 0..a.repo.commits.len() {
+            if a.repo.commits[i].id != id { continue }
+            a.query = ""
+            a.rows = lizard.core.filter(a.repo.commits,"")
+            a.inspecting = true
+            a.select(i)
+            a.center_selection()
+            return
+        }
+    }
+    a.visiting = id.clone()
+    a.queue(.Load { root: a.repo.root.clone(),id: id.clone(),label: lizard.core.short(id),limit: 200 })
+}
+
+// The diff may have been read with less context, or be cut short. Then the
+// file's heading is the closest honest place.
+pub fn App.land(mut a: App) {
+    let .Some(spot) = std.mem.replace(mut a.landing,.None) else { return }
+    if a.target != .Some(spot.target.clone()) { return }
+    if a.patch.lines.is_empty() { a.landing = .Some(move spot); return }
+    let found = std.u64.MAX
+    if spot.target is .Working { .. } {
+        if spot.line > a.patch.first && spot.line-a.patch.first <= a.patch.lines.len() { found = spot.line-a.patch.first-1 }
+    } else {
+        for f in 0..a.patch.files.len() {
+            if a.patch.files[f].name != spot.path { continue }
+            let end = if f+1 < a.patch.files.len() { a.patch.files[f+1].start } else { a.patch.lines.len() }
+            found = a.patch.files[f].start
+            for i in found..end {
+                let row = a.patch.lines[i]
+                if (spot.removed && row.tone == .Removed && row.old == spot.line) || (!spot.removed && row.tone == .Added && row.new == spot.line) { found = i; break }
+            }
+            break
+        }
+    }
+    if found == std.u64.MAX { a.notice = "The matching line is past the part of this diff that is shown."; return }
+    a.finding = true
+    a.needle = spot.text.clone()
+    a.hits = a.patch.find(a.needle)
+    a.hit = 0
+    for i in 0..a.hits.len() { if a.hits[i] == found { a.hit = i; break } }
+    a.jump(found)
+    a.patch_offset = std.num.max(0i64,a.patch_offset-126)
+    a.follow_file()
+}

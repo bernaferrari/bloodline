@@ -1,0 +1,95 @@
+namespace lizard
+
+// The rail reads in the order the work moves: what blocks a commit, what the
+// commit will hold, then what stays behind.
+@derive(Copy, Eq) pub enum ChangeGroup { Conflicts, Staged, Unstaged }
+pub const GROUP_H: f32 = 32.0
+pub const CHANGE_H: f32 = 36.0
+
+pub fn change_group(side: lizard.core.Side) -> ChangeGroup {
+    match side { .Conflict => .Conflicts, .Index => .Staged, .Work | .New => .Unstaged }
+}
+
+pub fn App.filter_paths(mut a: App) {
+    a.visible_changes = []
+    a.change_heads = []
+    a.picked = []
+    let q = std.text.lower(a.paths.trim())
+    // Stable partition the visible indices, keeping Git's order within each group.
+    for group in [ChangeGroup.Conflicts,.Staged,.Unstaged] {
+        let first = a.visible_changes.len()
+        for i in 0..a.repo.changes.len() {
+            let change = a.repo.changes[i]
+            if change_group(change.side)!=group { continue }
+            if q=="" || std.text.lower(lizard.core.display(change.path)).contains(q) { a.visible_changes.push(i) }
+        }
+        if a.visible_changes.len()>first { a.change_heads.push(first) }
+    }
+}
+pub fn App.batch(a: App, reverse: bool) -> Vec<str> {
+    let paths: Vec<str> = []
+    for i in a.visible_changes {
+        let c = a.repo.changes[i]
+        if c.side != .Conflict && (c.side == .Index) == reverse { paths.push(c.path.clone()) }
+    }
+    paths
+}
+
+// A heading belongs to the first row of its group. These three functions are
+// the only place that knows how rows and headings add up to a scroll height.
+pub fn App.row_top(a: App, i: u64) -> f32 {
+    let y = i.to_f32()*a.row_height()
+    if a.page==.Changes { for head in a.change_heads { if head<=i { y += GROUP_H } } }
+    y
+}
+pub fn App.list_total(a: App) -> f32 {
+    a.count().to_f32()*a.row_height()+(if a.page==.Changes { a.change_heads.len().to_f32()*GROUP_H } else { 0.0f32 })
+}
+pub fn App.heads(a: App, i: u64) -> bool { a.page==.Changes && a.change_heads.contains(i) }
+
+// Finder rules: a plain click selects one file, Command adds or removes one,
+// Shift extends from the selected file. Files keep their own checkbox action.
+pub fn App.pick_file(mut a: App, i: u64, range: bool) {
+    if a.page!=.Changes || i>=a.visible_changes.len() { return }
+    if a.picked.is_empty() && a.selected<a.visible_changes.len() { a.picked.push(a.selected) }
+    if range {
+        a.picked = []
+        for n in std.num.min(a.selected,i)..std.num.max(a.selected,i)+1 { a.picked.push(n) }
+        return
+    }
+    let next: Vec<u64> = []
+    for n in a.picked { if n!=i { next.push(n) } }
+    if next.len()==a.picked.len() { next.push(i) }
+    a.picked = move next
+}
+// Everything an action on row i should reach: the picked files when the row
+// is one of them, and otherwise only the row itself.
+pub fn App.reach(a: App, i: u64, reverse: bool) -> Vec<str> {
+    let paths: Vec<str> = []
+    let rows: Vec<u64> = if a.picked.contains(i) { a.picked.clone() } else { [i] }
+    for n in 0..a.visible_changes.len() {
+        if !rows.contains(n) { continue }
+        let c = a.repo.changes[a.visible_changes[n]]
+        if c.side!=.Conflict && (c.side==.Index)==reverse { paths.push(c.path.clone()) }
+    }
+    paths
+}
+
+test "changes read conflicts, staged, unstaged and picked files act together" {
+    let a = App { page: .Changes }
+    a.repo.root = "/example"
+    for (side,path) in [(lizard.core.Side.Work,"a"),(.Index,"b"),(.New,"c"),(.Conflict,"d"),(.Index,"e")] {
+        a.repo.changes.push(lizard.core.Change { side,code: "M",path: path.clone() })
+    }
+    a.filter_paths()
+    assert a.visible_changes == [3u64,1,4,0,2] && a.change_heads == [0u64,1,3]
+    assert a.row_top(0) == GROUP_H && a.row_top(4) == 4.0*CHANGE_H+3.0*GROUP_H
+    assert a.list_total() == 5.0*CHANGE_H+3.0*GROUP_H
+    a.selected = 3
+    a.pick_file(4,false)
+    assert a.reach(4,false) == ["a","c"] && a.reach(1,true) == ["b"]
+    a.pick_file(1,true)
+    assert a.picked == [1u64,2,3] && a.reach(2,true) == ["b","e"] && a.reach(2,false) == ["a"]
+    a.act(.Cancel)
+    assert a.picked.is_empty()
+}

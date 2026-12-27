@@ -1,0 +1,126 @@
+namespace lizard
+
+// Match copies by their original object ID. Never expose a projected ID to
+// the history selection, patch reader or command palette.
+priv fn proposed_rows(a: App, mut v: ui.View<Msg>, s: lizard.core.Snapshot, w: f32, choice: u64) {
+    let cols = std.num.clamp(s.columns,1u64,if w < 375.0 { 3u64 } else { 4u64 })
+    let m = graph_metrics(a)
+    let room = w-m.x(cols-1)-m.gutter-18.0
+    v.scroll("tree",ui.Box { h: .Fill }) { mut v =>
+        for i in 0..s.commits.len() {
+            let c = s.commits[i]
+            let merge = c.id == "future:merge"
+            let copied = !merge && c.id.starts_with("future:")
+            let id = if copied { c.id[7..c.id.len()].clone() } else { c.id.clone() }
+            let shared = i+1 == s.commits.len()
+            let pinned = !merge && a.studio.pin == id
+            let head = s.head == c.id
+            let ink = if head { ACCENT } else if c.label != "" { GREEN } else { DIM }
+            let style = clickable(mut v,pinned,0.0)
+            v.row_ix(i,ui.Box { h: .Fixed(a.row_height()),align: .Center,style }) { mut v =>
+                v.on_click(.FollowCommit(if merge { "" } else { id.clone() },choice))
+                paint_commit(mut v,a,s,i,cols,c.parents.len()>1,head,s.columns == 0,pinned)
+                v.col("info",ui.Box { w: .Fixed(room),gap: 4.0 }) { mut v =>
+                    let title = if merge && a.studio.join_message.trim() != "" { a.studio.join_message.trim() } else { c.subject.clone() }
+                    let subject = fit(mut v,title,room,13.0,ui.FACE_MEDIUM)
+                    txt(mut v,"subject",subject,13.0,if shared && !head { SOFT } else { INK })
+                    v.row("by",ui.Box { align: .Center,gap: 4.0 }) { mut v =>
+                        let name = if c.label != "" { c.label.clone() } else if shared { "Common ancestor" } else { c.author.clone() }
+                        let note = if merge { "New" } else if copied { "from ${lizard.core.short(id)}" } else { lizard.core.short(id) }
+                        let reserve = if merge { 42.0f32 } else if copied { 97.0f32 } else { 65.0f32 }
+                        txt(mut v,"label",fit(mut v,name,room-reserve,11.5,ui.FACE_MEDIUM),11.5,ink)
+                        v.space()
+                        if merge { badge(mut v,"new","New",ACCENT) }
+                        else { mono(mut v,"oid",note,11.0,if copied { ACCENT } else { DIM }) }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn result_column(a: App, mut v: ui.View<Msg>, w: f32, rebase: bool) {
+    let s = a.studio
+    let trees = s.trees
+    let selected = (s.choice == 1) == rebase
+    let choice = if rebase { 1u64 } else if selected { s.choice } else { 0u64 }
+    let key = if rebase { "rebase" } else { "merge" }
+    let (dest,other) = a.pair(rebase)
+    let name = if rebase { "Rebase" } else if choice == 4 { "Squash" } else { "Merge" }
+    let direction = if rebase { "${dest.name} onto ${other.name}" } else { "${other.name} into ${dest.name}" }
+    let ready = trees.counts.len()==2
+    let reverse = rebase && s.directed()
+    let local = if !ready { 0u64 } else if reverse { trees.counts[1] } else { trees.counts[0] }
+    let incoming = if !ready { 0u64 } else if reverse { trees.counts[0] } else { trees.counts[1] }
+    let blocked = if rebase { trees.blocked.clone() } else if choice == 2 && local>0 && incoming>0 { "The branches have diverged. Choose Automatic or Merge commit." } else { "" }
+    let facts = if rebase { trees.replay_facts } else { trees.join_facts }
+    let conflicts = if facts is .Some(result) { result.conflicts.len() } else { 0u64 }
+    let summary = if !ready { "" }
+        else if blocked != "" { "Unavailable" }
+        else if conflicts > 0 { if conflicts == 1 { "1 conflict" } else { "$conflicts conflicts" } }
+        else if incoming == 0 { "Up to date" }
+        else if choice == 4 { "Stage only" }
+        else if choice == 3 || (!rebase && local>0) { "+1 commit" }
+        else if local==0 { "Fast-forward" }
+        else { "$local rewritten" }
+    let st = v.style(ui.Style { radius: 13.0,clip_children: true,bg: .Some(color(BG)),border: .Some(color(if selected { ACCENT } else { BUTTON_HOVER })),border_w: if selected { 1.5 } else { 1.0 } })
+    v.col(key,ui.Box { w: .Fixed(w),h: .Fill,pad: ui.Insets.all(2.0),style: st }) { mut v =>
+        let header = v.style(ui.Style { radius: 10.0,bg: .Some(color(if selected { SELECTED } else { PANEL })),hover_bg: .Some(color(if selected { SELECTED_HOVER } else { HOVER })) })
+        v.col("choose",ui.Box { h: .Fixed(70.0),gap: 6.0,pad: ui.Insets.xy(15.0,13.0),style: header }) { mut v =>
+            v.on_click(.Join(.Choice(choice)))
+            v.row("heading",ui.Box { align: .Center,gap: 9.0 }) { mut v =>
+                v.canvas_static("dot",ui.Size { w: 18.0,h: 18.0 }) { mut c =>
+                    c.arc(pt(9.0,9.0),7.0,0.0,6.283185,stroke(if selected { ACCENT } else { DIM },1.5))
+                    if selected { dot(mut c,9.0,9.0,4.0,ACCENT) }
+                }
+                v.text("title",name,font(mut v,16.0,INK,ui.FACE_SEMIBOLD))
+                v.space()
+                if summary != "" { badge(mut v,"count",summary,if conflicts > 0 { RED } else if blocked != "" { GOLD } else if selected { ACCENT } else { SOFT }) }
+            }
+            txt(mut v,"subtitle",fit(mut v,direction,w-38.0,12.5,ui.FACE_MEDIUM),12.5,SOFT)
+        }
+        v.describe(if selected { ui.SELECTED } else { 0u8 },"$name $direction")
+        if !ready || blocked != "" {
+            let reason = if blocked != "" { blocked.clone() } else if trees.error != "" { trees.error.clone() } else { "Reading branches…" }
+            v.col("message",ui.Box { h: .Fill,pad: ui.Insets.all(18.0) }) { mut v =>
+                v.text_box("reason",reason,.Fixed(w-44.0),.Hug,font(mut v,13.0,SOFT,ui.FACE_MEDIUM))
+            }
+        } else if rebase { proposed_rows(a,mut v,trees.replay,w-4.0,choice) }
+        else if choice==4 { proposed_rows(a,mut v,trees.staged,w-4.0,choice) }
+        else if choice==3 && !trees.forced.commits.is_empty() { proposed_rows(a,mut v,trees.forced,w-4.0,choice) }
+        else { proposed_rows(a,mut v,trees.merge,w-4.0,choice) }
+        if ready && blocked=="" {
+            rule(mut v,"foot-line",false)
+            let hint = if incoming==0 { "No incoming commits." }
+                else if choice==4 { "Changes go to the index. The tip stays put." }
+                else if local>61 || incoming>61 { "Showing up to 61 commits per branch." }
+                else if local==0 && choice!=3 { "Move the branch pointer. Keep all IDs." }
+                else if rebase { "Replay ${commit_count(local)} with new IDs." }
+                else { "Join both branches. Keep existing IDs." }
+            v.row("foot",ui.Box { h: .Fixed(41.0),pad: ui.Insets.xy(12.0,0.0),align: .Center,gap: 7.0 }) { mut v =>
+                if incoming==0 || local>61 || incoming>61 || facts.is_none() {
+                    txt(mut v,"hint",fit(mut v,hint,w-34.0,12.0,ui.FACE_MEDIUM),12.0,SOFT)
+                } else if facts is .Some(result) {
+                    if result.unavailable { txt(mut v,"error","Trial unavailable",12.0,GOLD) }
+                    else if conflicts>0 {
+                        let file = result.conflicts[0]
+                        txt(mut v,"conflict",fit(mut v,"Conflict in $file",w-132.0,12.0,ui.FACE_MEDIUM),12.0,RED)
+                    } else {
+                        let files = if result.files==1 { "1 file" } else { "${result.files} files" }
+                        txt(mut v,"clean","✓",13.0,GREEN)
+                        if w>=406.0 { txt(mut v,"state","No conflicts  ·",12.0,SOFT) }
+                        txt(mut v,"files",files,12.0,SOFT)
+                        if result.added<100000 && result.removed<100000 && w>=310.0 {
+                            mono(mut v,"plus","+${result.added}",11.5,GREEN)
+                            mono(mut v,"minus","−${result.removed}",11.5,RED)
+                        }
+                    }
+                    v.space()
+                    if dest.name == a.repo.branch && !(choice == 4 && conflicts>0) {
+                        button(mut v,"inspect",if conflicts>0 { "See conflicts" } else { "View files" },.InspectResult(choice),false)
+                    }
+                }
+            }
+        }
+    }
+}

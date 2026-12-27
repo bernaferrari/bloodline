@@ -1,0 +1,178 @@
+namespace lizard.git
+
+priv struct ModuleSource { name: str,url: str,registered: bool,previous: str = "",branch: str = "" }
+
+// Never bring credentials, ambiguous multi-URL entries or include-based
+// overrides into the diff. Only a direct local HTTPS value may be replaced.
+priv fn module_url(url: str) -> bool {
+    if !url.starts_with("https://") || !endpoint(url) || url.contains("\\") || url.contains("%") { return false }
+    for c in url.chars() { if c<=' ' || c>'~' { return false } }
+    let fields = url.split("/")
+    fields.len()>=4 && fields[2]!="" && fields[3]!=""
+}
+
+priv fn direct_url(root: str,key: str) -> str needs { std.sys.Env,std.sys.Process,Interest } fails { Problem } {
+    let bad = Problem { message:"Review the submodule URL in Git. Expected one local HTTPS address without credentials." }
+    let raw = run(root,["config","--local","--no-includes","--null","--get-all",key.clone()])?
+    let values = raw.split("\x00")
+    if values.len()!=2 || !module_url(values[0]) || raw!=run(root,["config","--includes","--null","--get-all",key.clone()])? { fail bad }
+    values[0].clone()
+}
+
+// Only register exactly one unambiguous, committed path. Never resolve
+// relative URLs, import an update strategy, or read an include directive.
+priv fn module_source(root: str,path: str) -> ModuleSource needs { std.sys.Env, std.sys.Process, std.sys.Fs, Interest } fails { Problem } {
+    let bad = Problem { message: "Review .gitmodules in Git. Use one committed HTTPS source without credentials, includes or custom updates." }
+    let file = std.path.join(root,".gitmodules")
+    let st = std.sys.Fs.lstat(file) ?? fail bad
+    if st.kind!=.File || st.nlink!=1 || st.len>262144 { fail bad }
+    let text = std.sys.Fs.read_text(file) ?? fail bad
+    if text!=run(root,["show","HEAD:.gitmodules"])? || text!=run(root,["show",":.gitmodules"])? { fail bad }
+    let rows = run(root,["config","--no-includes","--file=.gitmodules","--null","--list"])?.split("\x00")
+    let prefix = ""
+    for row in rows {
+        if row=="" { continue }
+        if !row.starts_with("submodule.") { fail bad }
+        let split = row.find("\n") ?? fail bad
+        if row[0..split].ends_with(".path") && row[split+1..row.len()]==path {
+            if prefix!="" { fail bad }
+            prefix = row[0..split-5].clone()
+        }
+    }
+    if prefix.len()<=10 { fail bad }
+    let name = prefix[10..prefix.len()].clone()
+    if name.starts_with("-") || name.contains("..") || name.contains("\\") || name.starts_with("/") || name.trim()!=name { fail bad }
+    for c in name.chars() { if c<' ' || c=='\x7f' { fail bad } }
+    let url = ""
+    let branch = ""
+    for row in rows {
+        if !row.starts_with("$prefix.") { continue }
+        if row.starts_with("$prefix.path\n") && row=="$prefix.path\n$path" { continue }
+        if row.starts_with("$prefix.url\n") && url=="" { url = row[prefix.len()+5..row.len()].clone() }
+        else if row.starts_with("$prefix.branch\n") && branch=="" { branch=row[prefix.len()+8..row.len()].clone() }
+        else if !row.starts_with("$prefix.ignore\n") && !row.starts_with("$prefix.shallow\n") { fail bad }
+    }
+    if !module_url(url) { fail bad }
+    let registered = false
+    for key in run(root,["config","--includes","--null","--name-only","--list"])?.split("\x00") {
+        if key=="$prefix.url" { registered=true }
+        else if key=="$prefix.update" || key=="submodule.active" { fail bad }
+    }
+    let previous = if registered { direct_url(root,"$prefix.url")? } else { "" }
+    ModuleSource { name,url,registered,previous,branch }
+}
+
+priv fn module_stamp(root: str,dir: str) -> str needs { std.sys.Env, std.sys.Process, std.sys.Fs, Interest } fails { Problem } {
+    let bad = Problem { message: "Cannot confirm the identity of this checkout." }
+    let work = std.sys.Fs.lstat(root) ?? fail bad
+    let admin = std.sys.Fs.lstat(dir) ?? fail bad
+    if work.kind!=.Dir || admin.kind!=.Dir || work.inode==0 || admin.inode==0 { fail bad }
+    for file in ["config","HEAD","index"] { regular_or_missing(std.path.join(dir,file))? }
+    let config = run(root,["config","--includes","--null","--list"])?
+    fingerprint(root,"$root\x00${work.inode}\x00$dir\x00${admin.inode}\x00$config")?
+}
+
+// A pinned checkout is local only. Git's submodule update can clone a
+// missing checkout even with --no-fetch, so switch the verified child
+// directly and never give Git permission to recurse or use a transport.
+priv fn module_operation(root: str,r: lizard.core.Request) -> Invocation needs { std.sys.Env, std.sys.Process, std.sys.Fs, Interest } fails { Problem } {
+    let path = r.value
+    let bad = Problem { message: "The submodule changed or its checkout is unavailable. Inspect it again." }
+    if r.op==.AddModule { return module_add(root,r)? }
+    if !valid_oid(r.id) || path.starts_with("//bytes:") || path.starts_with("-") || path.contains("\\") { fail bad }
+    for c in path.chars() { if c<' ' || c=='\x7f' { fail bad } }
+    let m = inspect_module(root,path,"")?
+    if r.op==.TipModule {
+        if m.remote_tip!=r.id || m.sync_origin || m.sync_parent { fail bad }
+    } else if m.indexed!=r.id { fail bad }
+    if r.op==.CloneModule || r.op==.FetchModule { return module_download(m,r.op)? }
+    if r.op==.RemoveModule { return module_remove(m)? }
+    if r.op is .SyncModule(origin) {
+        let source = module_source(root,path)?
+        if !source.registered || (origin && !m.sync_origin) || (!origin && !m.sync_parent) { fail bad }
+        let target = if origin { std.path.join(root,path) } else { root.clone() }
+        let (common,_) = locations(target)?
+        let key = if origin { "remote.origin.url" } else { "submodule.${source.name}.url" }
+        let previous = direct_url(target,key)?
+        let args: Vec<str> = if origin { ["-C",path.clone()] } else { [] }
+        for part in ["config","--local","--no-includes",key.clone(),source.url.clone()] { args.push(part.clone()) }
+        let stamp = module_stamp(target,common)?
+        let scope = if origin { "Child checkout · origin" } else { "Parent registration" }
+        return Invocation { args,module_stamp:stamp,
+            evidence:"$scope   ·   $path\nBefore    $previous\nAfter     ${source.url}\n\nUse the committed .gitmodules URL here only. No download, checkout or nested updates." }
+    }
+    if r.op==.InitModule {
+        if m.status!=.Missing || !m.can_init { fail bad }
+        let source = module_source(root,path)?
+        if source.registered { fail bad }
+        let (common,_) = locations(root)?
+        let stamp = module_stamp(root,common)?
+        return Invocation { args:["submodule","init","--",path.clone()],module_stamp:stamp,
+            evidence:"Register   ${source.name}\nPath       $path\nSource     ${source.url}\nPin        ${m.indexed}\n\nOnly local Git configuration changes. Linked worktrees share it.\nNo clone, download or checkout." }
+    }
+    if (r.op!=.UpdateModule && r.op!=.TipModule) || m.status!=.Ready || m.checkout==r.id || !m.files.is_empty() { fail bad }
+    let child = std.path.join(root,path)
+    let admin = module_admin(root,child)?
+    let stamp = module_stamp(child,admin)?
+    check_idle(child)?
+    if timeline(admin)?.pending { fail Problem { message: "Resolve interrupted activity in the submodule first." } }
+    if (line(child,["cat-file","-t",r.id.clone()]) ?? "") != "commit" {
+        fail Problem { message: "The staged commit is unavailable locally. Fetch it separately in the submodule first." }
+    }
+    if run(child,["for-each-ref","--count=1","refs/replace/"])?!="" { fail bad }
+    if m.branch=="" && run(child,["for-each-ref","--count=1","--contains=${m.checkout}","refs/heads/","refs/remotes/","refs/tags/"])?=="" {
+        fail Problem { message: "Create a branch for the detached submodule commit before leaving it." }
+    }
+    for row in run(child,["ls-files","-v","-z"])?.split("\x00") {
+        if row!="" && !row.starts_with("H ") { fail Problem { message: "Sparse or unchecked paths prevent a safe checkout." } }
+    }
+    for row in run(child,["ls-files","--stage","-z"])?.split("\x00") {
+        if row.starts_with("160000 ") { fail Problem { message: "Review staged nested submodules in Git first." } }
+    }
+    for id in [m.checkout.clone(),r.id.clone()] {
+        for row in run(child,["ls-tree","-r","-z",id.clone(),"--"])?.split("\x00") {
+            if row.starts_with("160000 ") { fail Problem { message: "Manage nested submodules separately in Git." } }
+        }
+    }
+    clean(child,true)?
+    let from = if m.branch=="" { "Detached HEAD" } else { m.branch.clone() }
+    let patch = delta(child,m.checkout,r.id)?
+    let note = if r.op==.TipModule { "Use the fetched tip of origin/${m.topic}. Review staging this path separately in Changes." } else { "Use the staged pin." }
+    Invocation { args:["-C",path.clone(),"switch","--detach","--no-recurse-submodules","--no-overwrite-ignore",r.id.clone()],module_stamp:stamp,
+        evidence:"$path   ·   $from → detached HEAD\n$note Branches and the parent index stay unchanged.\nNo hooks, downloads or nested checkouts.\n\n$patch" }
+}
+
+priv fn publish_module(p: lizard.core.Plan,r: lizard.core.Request) -> str needs { std.sys.Env, std.sys.Process, std.sys.Fs, Interest } fails { Problem } {
+    let child = std.path.join(p.root,r.value)
+    if r.op==.UpdateModule || r.op==.SyncModule(true) || r.op==.TipModule || r.op==.FetchModule || r.op==.RemoveModule {
+        if (std.sys.Fs.resolve(child) ?? "")!=child { fail Problem { message:"Submodule checkout moved." } }
+        let lock = acquire(module_admin(p.root,child)?)?
+        defer (move lock).release()
+        return run_module(p,r)?
+    }
+    run_module(p,r)?
+}
+
+priv fn run_module(p: lizard.core.Plan,r: lizard.core.Request) -> str needs { std.sys.Env, std.sys.Process, std.sys.Fs, Interest } fails { Problem } {
+    let child = std.path.join(p.root,r.value)
+    let call = module_operation(p.root,r)?
+    if call.module_stamp!=p.working || call.args!=p.arguments || p.preview!="Manual recovery only\n${call.evidence}" {
+        fail Problem { message:"The submodule changed. Review again." }
+    }
+    if r.op.module_transfer() || r.op==.RemoveModule {
+        let cmd = module_command(p.root,call.args,r.op.module_transfer())
+        perform_module_command(cmd,r.op.module_transfer())?
+        verify_module_result(p.root,r)?
+        return p.command.clone()
+    }
+    let _ = run(p.root,call.args)?
+    if r.op==.UpdateModule || r.op==.TipModule {
+        let (branch,head) = identity(child)?
+        if head!=r.id || branch!="" { fail Problem { message:"Check the submodule HEAD. Git did not select the reviewed commit." } }
+    } else if r.op is .SyncModule(origin) {
+        let source = module_source(p.root,r.value)?
+        let after = if origin { direct_url(child,"remote.origin.url")? } else { source.previous.clone() }
+        if after!=source.url { fail Problem { message:"Git did not save the reviewed submodule URL." } }
+    } else if !module_source(p.root,r.value)?.registered { fail Problem { message:"Check the local submodule configuration." } }
+    p.command.clone()
+}

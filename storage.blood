@@ -1,0 +1,137 @@
+namespace lizard.storage
+
+// Desktop state is local to the user. Repository trust is deliberately
+// absent from this schema and cannot be restored from a saved session.
+priv fn directory() -> str needs { std.sys.Env } {
+    let home = std.sys.Env.var("HOME") ?? (std.sys.Env.var("USERPROFILE") ?? "")
+    if home == "" { return "" }
+    std.path.join(home, ".git-lizard-blood")
+}
+priv fn secure(dir: str) -> bool needs { std.sys.Fs } {
+    if dir == "" { return false }
+    let .Ok(info) = (try std.sys.Fs.lstat(dir)) else { return false }
+    info.kind == .Dir && (std.os.target_os() == 2 || (info.mode & 63u16) == 0)
+}
+priv fn load(dir: str) -> Option<lizard.core.Workspace> needs { std.sys.Fs } {
+    if !secure(dir) { return .None }
+    let path = std.path.join(dir, "workspace-v1.json")
+    let st = try { std.sys.Fs.lstat(path)? } catch {
+        std.sys.IoError { kind: .NotFound, .. } => return .Some(lizard.core.Workspace {})
+        std.sys.IoError { .. } => return .None
+    }
+    if st.kind != .File || st.len > 1048576 || st.nlink > 1 { return .None }
+    let .Ok(ws) = (try std.json.decode<lizard.core.Workspace>(std.sys.Fs.read_text(path) ?? "")) else { return .None }
+    ws.preferences.upgrade()
+    if !ws.preferences.valid() { return .None }
+    .Some(move ws)
+}
+
+pub fn read() -> lizard.core.Workspace needs { std.sys.Env, std.sys.Fs } {
+    load(directory()) ?? lizard.core.Workspace {}
+}
+
+priv fn save(ws: lizard.core.Workspace, expected: lizard.core.Workspace) -> bool needs { std.sys.Env, std.sys.Fs } {
+    let dir = directory()
+    if dir == "" { return false }
+    if !(std.sys.Fs.exists(dir) ?? true) {
+        if (try std.sys.Fs.create_dir_mode(dir, 448u32)).is_err() { return false }
+    }
+    if !secure(dir) { return false }
+    let .Some(guard) = (std.sys.Fs.try_lock_path(std.path.join(dir, "workspace")) ?? .None) else { return false }
+    defer (move guard).release()
+    let .Some(current) = load(dir) else { return false }
+    let .Some(merged) = ws.merge(expected, current) else { return false }
+    let text = std.json.encode(merged)
+    if text.len() > 1048576 { return false }
+    (try std.sys.Fs.write_durable(std.path.join(dir, "workspace-v1.json"), text, .Stable)).is_ok()
+}
+
+pub fn writer(initial: lizard.core.Workspace, saves: std.sync.Channel<lizard.core.Workspace>, blocked: std.sync.Atomic<bool>) needs { std.sys.Env, std.sys.Fs } {
+    let expected = initial.clone()
+    loop {
+        let next = try { saves.recv()? } catch { std.sync.ChannelClosed {} => return }
+        while saves.try_recv() is .Ok(latest) { next = move latest }
+        if next == expected { continue }
+        if !save(next, expected) { blocked.store(true, .Release); return }
+        expected = move next
+    }
+}
+
+test "concurrent windows cannot overwrite each other’s drafts" {
+    provide { std.sys.Host } {
+        std.r#test.with_temp_dir("prefs") { path =>
+            provide { std.sys.Env.Test } {
+                std.sys.Env.Test.set("HOME", path)
+                let ws = lizard.core.Workspace {}
+                ws.preferences.theme = .Crimson
+                let _ = ws.visit("/checkout")
+                assert save(ws, lizard.core.Workspace {})
+                let collision = ws.clone()
+                collision.tabs[0].draft.subject = "conflicting draft"
+                assert !save(collision, lizard.core.Workspace {})
+                assert read() == ws
+            }
+        }?
+    }
+}
+
+pub fn template(path: str) -> str needs { std.sys.Fs } fails { lizard.git.Problem } {
+    try {
+        let meta = std.sys.Fs.lstat(path)?
+        if meta.kind != .File || meta.len > 65536 { fail lizard.git.Problem { message: "Choose a text template under 64 KiB." } }
+        let text = std.sys.Fs.read_text(path)?
+        if text.contains("\x00") || text.lines().len() > 128 { fail lizard.git.Problem { message: "Choose a text template with at most 128 lines." } }
+        text
+    } catch {
+        std.Malformed { .. } | std.sys.IoError { .. } => fail lizard.git.Problem { message: "Could not read the selected UTF-8 template." }
+        _ => ?
+    }
+}
+
+test "a damaged workspace cannot be mistaken for an empty session on save" {
+    provide { std.sys.Host } {
+        std.r#test.with_temp_dir("malformed") { path =>
+            provide { std.sys.Env.Test } {
+                std.sys.Env.Test.set("HOME", path)
+                let empty = lizard.core.Workspace {}
+                assert save(empty, empty)
+                let file = std.path.join(directory(), "workspace-v1.json")
+                std.sys.Fs.write_durable(file, "{", .Stable)?
+                assert !save(empty, read())
+                assert std.sys.Fs.read_text(file)? == "{"
+            }
+        }?
+    }
+}
+
+test "bookmark edits across windows preserve unpins, new pins and drafts" {
+    provide { std.sys.Host } {
+        std.r#test.with_temp_dir("bookmarks") { path =>
+            provide { std.sys.Env.Test } {
+                std.sys.Env.Test.set("HOME",path)
+                let base = lizard.core.Workspace {}
+                let _ = base.visit("/a")
+                base.pin("/a","old","First")
+                base.pin("/b","old","Same commit in a different checkout")
+                assert save(base,lizard.core.Workspace {})
+                let first = read()
+                let second = read()
+                first.unpin("/a","old")
+                first.pin("/a","one","One")
+                first.pin("/a","shared","Both")
+                first.tabs[0].id = "one"
+                second.tabs[0].id = "two"
+                first.tabs[0].draft.subject = "Keep this draft"
+                assert save(first,base)
+                second.pin("/a","shared","Both")
+                second.pin("/a","two","Two")
+                assert save(second,base)
+                let result = read()
+                assert result.bookmarks.len() == 4 && result.bookmarks[0].id == "two"
+                assert result.pinned("/a","one") && result.pinned("/a","shared")
+                assert !result.pinned("/a","old") && result.pinned("/b","old")
+                assert result.tabs[0].draft.subject == "Keep this draft"
+            }
+        }?
+    }
+}

@@ -1,0 +1,65 @@
+namespace lizard.git
+
+test "maintenance tracks and untracks LFS rules without filters, touching data or staging" {
+    provide { std.sys.Host,Always } {
+        std.r#test.with_temp_dir("lfs-rules") { root =>
+            let head = seed(root)?
+            let start = "manual.txt text\r\n"
+            let file = "$root/.gitattributes"
+            std.sys.write_text(file,start)?
+            std.sys.write_text("$root/a.psd","binary")?
+            let before = run(root,["ls-files","--stage","-z"])?
+            let original = rule_book(root,.Track)?
+            let r = lizard.core.Request { op: .Rules(.Track),id:original.stamp.clone(),value:"*.psd" }
+            for pattern in ["*", "*.gitattributes", "*.Gitmodules", "*.psd filter=other","*.png\n* filter=malicious","../*.bin",".git/*.jpg","!*.mov","*.*"] {
+                let bad = r.clone()
+                bad.value = pattern.clone()
+                assert (try plan(root,head,"main",.Run(move bad))).is_err()
+            }
+            let step = plan(root,head,"main",.Run(r.clone()))?
+            assert step.preview.contains("+*.psd filter=lfs diff=lfs merge=lfs -text")
+            assert (try execute(step,true)).is_err()
+            std.sys.write_text(file,"new\n")?
+            assert (try execute(step,false)).is_err()
+            std.sys.write_text(file,start)?
+            let _ = execute(step,false)?
+            assert run(root,["check-attr","filter","--","a.psd"])?.contains("filter: lfs")
+            assert std.sys.Fs.read_text(file)?=="$start*.psd filter=lfs diff=lfs merge=lfs -text\r\n"
+            assert std.sys.Fs.read_text("$root/a.psd")?=="binary"
+            let tracked = rule_book(root,.Track)?
+            r.id = tracked.stamp.clone()
+            assert (try plan(root,head,"main",.Run(r.clone()))).is_err()
+            r.op = .Rules(.Untrack)
+            apply_to(root,.Run(move r))?
+            assert std.sys.Fs.read_text(file)?==start
+            assert run(root,["ls-files","--stage","-z"])?==before
+        }?
+    }
+}
+
+test "maintenance editing ignored files checks existence, content and filters" {
+    provide { std.sys.Host,Always } {
+        std.r#test.with_temp_dir("ignore-book") { root =>
+            let head = seed(root)?
+            let book = rule_book(root,.Ignore)?
+            assert book.creating && book.original==""
+            let req = lizard.core.Request { op:.Rules(.Ignore),id:book.stamp.clone(),value:"# build\nout/\n*.log" }
+            let first = plan(root,head,"main",.Run(req.clone()))?
+            assert first.preview.contains("--- /dev/null")
+            std.sys.write_text("$root/.gitignore","")?
+            assert (try execute(first,false)).is_err()
+            std.sys.Fs.remove("$root/.gitignore")?
+            let _ = execute(first,false)?
+            let updated = rule_book(root,.Ignore)?
+            assert updated.original==req.value && updated.lines.len()==3
+            req.id = updated.stamp.clone()
+            req.value = "# build\n!out/\n"
+            apply_to(root,.Run(req.clone()))?
+            assert std.sys.Fs.read_text("$root/.gitignore")?==req.value
+            let _ = run(root,["config","filter.x.clean","false"])?
+            req.id = rule_book(root,.Ignore)?.stamp
+            req.value = "never\n"
+            assert (try plan(root,head,"main",.Run(req))).is_err()
+        }?
+    }
+}

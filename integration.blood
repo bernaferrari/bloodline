@@ -1,0 +1,284 @@
+namespace lizard
+
+@derive(Copy,Eq) pub enum Join {
+    Open, Tip(u64), Branch(u64), Graph(u64), Drop(u64,u64), Cycle(bool), Choice(u64), Preview, Edit, Back
+    FoldReview, ToggleFold(u64), ApplyFolds, DraftUndo(bool)
+    Reverse, Restore, Pause(u64), Focus(u64), Move(u64,i64), Verb(u64,lizard.core.ReplayVerb), Switch
+}
+pub struct Studio {
+    folds: Option<lizard.core.Autosquash> = .None, history: DraftHistory = DraftHistory {}
+    show_now: bool = false
+    todo_stamp: str = "", todo_branch: str = ""
+    join_message: str = "", typing: bool = false, inspect_files: bool = false
+    trees: lizard.core.Branches = lizard.core.Branches {}, pin: str = ""
+    after: bool = false, future: lizard.core.Snapshot = lizard.core.Snapshot {}
+    offset: i64 = 0, peer: u64 = std.u64.MAX, choice: u64 = 0, editing: bool = false, cursor: u64 = 0
+    steps: Vec<lizard.core.ReplayStep> = [], original: Vec<lizard.core.ReplayStep> = []
+    source: u64 = std.u64.MAX, target: u64 = std.u64.MAX
+}
+pub struct ResumeJoin { root: str, checkout: str, head: str, reference: str, id: str, choice: u64 }
+
+// A drop is directional. Merge changes the target, rebase changes the
+// source. Opening from Sync instead always acts on the current checkout.
+pub fn Studio.directed(s: Studio) -> bool { s.source != std.u64.MAX }
+
+pub fn App.pair(a: App, rebase: bool) -> (lizard.core.Ref,lizard.core.Ref) {
+    let s = a.studio
+    if s.directed() {
+        let from = a.repo.refs[s.source]
+        let to = a.repo.refs[s.target]
+        return if rebase { (from.clone(),to.clone()) } else { (to.clone(),from.clone()) }
+    }
+    let current = lizard.core.Ref { kind: .Local,name: a.repo.branch.clone(),id: a.repo.head.clone() }
+    (move current,a.repo.refs[s.peer].clone())
+}
+
+pub fn App.resume_join(mut a: App, next: ResumeJoin) {
+    if a.repo.root != next.root || a.repo.branch != next.checkout || a.repo.head != next.head || a.repo.session != "" { return }
+    for i in 0..a.repo.refs.len() {
+        let r = a.repo.refs[i]
+        if eligible(a,i) && full_ref(r) == next.reference && r.id == next.id {
+            a.pick_peer(i)
+            a.studio.choice = next.choice
+            a.notice = ""
+            return
+        }
+    }
+    a.error = "The other branch changed. Choose it again."
+}
+
+priv fn eligible(a: App, i: u64) -> bool {
+    if i >= a.repo.refs.len() { return false }
+    let r = a.repo.refs[i]
+    (r.kind == .Local && r.name != a.repo.branch) || r.kind == .Remote
+}
+pub fn full_ref(r: lizard.core.Ref) -> str {
+    if r.kind == .Local { "refs/heads/${r.name}" } else { "refs/remotes/${r.name}" }
+}
+priv fn App.peer_at(a: App, pos: u64) -> u64 {
+    if pos >= a.rows.len() { return std.u64.MAX }
+    let c = a.repo.commits[a.rows[pos]]
+    let name = if c.id == a.repo.head { a.repo.branch.clone() } else { c.label.clone() }
+    for i in 0..a.repo.refs.len() {
+        let r = a.repo.refs[i]
+        if r.kind == .Local && r.id == c.id && r.name == name { return i }
+    }
+    std.u64.MAX
+}
+priv fn App.pick_peer(mut a: App, i: u64) {
+    if !eligible(a,i) { return }
+    if !a.busy { a.ticket += 1 }
+    a.studio = Studio { peer: i,offset: if a.form == .Integration { a.studio.offset } else { a.offset } }
+    a.error = ""
+    a.form = .Integration
+}
+
+pub fn App.join_action(mut a: App, op: Join) {
+    if op is .Move(_,_) || op == .Restore || op == .Back { a.drag_target = std.u64.MAX }
+    if a.home || a.repo.root == "" || a.plan.is_some() { return }
+    if a.form == .Integration && a.studio.editing && a.replay_action(op) { return }
+    if a.repo.session != "" { return }
+    if (op == .Open || op is .Graph(_) || op is .Drop(_,_)) && (a.scope_id != "" || a.repo.search != "" || a.stale) {
+        a.queue(.Live(a.repo.root.clone()))
+    }
+    if op == .Open {
+        a.studio = Studio {}
+        a.form = .Integration
+        for i in 0..a.repo.refs.len() {
+            if !eligible(a,i) { continue }
+            if a.studio.peer == std.u64.MAX { a.studio.peer = i }
+            if a.focused(a.repo.refs[i]) { a.studio.peer = i; break }
+        }
+        return
+    }
+    if op is .Graph(pos) {
+        let peer = a.peer_at(pos)
+        if eligible(a,peer) { a.pick_peer(peer) } else { a.join_action(.Open) }
+        return
+    }
+    if op is .Drop(from,to) {
+        if from >= a.rows.len() || to >= a.rows.len() { return }
+        let src = a.peer_at(from)
+        let dst = a.peer_at(to)
+        if src == dst || src >= a.repo.refs.len() || dst >= a.repo.refs.len() {
+            a.notice = "Drop onto a different local branch label."
+            return
+        }
+        let current = a.repo.refs[src].name == a.repo.branch
+        a.pick_peer(if current { dst } else { src })
+        a.studio.source = src
+        a.studio.target = dst
+        a.studio.choice = if current { 1 } else { 0 }
+        return
+    }
+    if op is .Branch(i) && a.overview() && !a.stale && a.scope_id == "" && a.repo.search == "" && a.repo.arrivals is .Some(item) && item.peer == i {
+        a.pick_peer(i)
+        if item.linear && a.form == .Integration { a.studio.choice = 2 }
+        return
+    }
+    if a.form != .Integration { return }
+    if op is .Branch(i) { a.pick_peer(i); return }
+    if !eligible(a,a.studio.peer) { return }
+    let n = a.studio.steps.len()
+    let (checkout,r) = a.pair(a.studio.choice == 1)
+    let switch = checkout.name != a.repo.branch
+    match op {
+        .Tip(i) => if i < a.repo.commits.len() && !a.studio.editing {
+            for j in 0..a.repo.refs.len() {
+                let ref = a.repo.refs[j]
+                if eligible(a,j) && ref.name == a.repo.commits[i].label && ref.id == a.repo.commits[i].id { a.pick_peer(j); break }
+            }
+        }
+        .Open | .Branch(_) | .Graph(_) | .Drop(_,_) => {}
+        .Cycle(next) => {
+            let len = a.repo.refs.len()
+            for i in 1..=len {
+                let index = (a.studio.peer+(if next { i } else { len-i }))%len
+                if eligible(a,index) { a.pick_peer(index); return }
+            }
+        }
+        .Choice(i) => if i < 5 { a.studio.choice = i; a.studio.editing = false; a.studio.typing = false; a.error = "" }
+        .Reverse => {
+            if !a.busy { a.ticket += 1 }
+            a.studio.join_message = ""
+            a.studio.typing = false
+            a.studio.trees = lizard.core.Branches {}
+            a.studio.pin = ""
+            if a.studio.directed() {
+                let temp = a.studio.source
+                a.studio.source = a.studio.target
+                a.studio.target = temp
+            } else if r.kind == .Local {
+                for i in 0..a.repo.refs.len() {
+                    if a.repo.refs[i].kind == .Local && a.repo.refs[i].name == a.repo.branch {
+                        a.studio.source = if a.studio.choice == 1 { a.studio.peer } else { i }
+                        a.studio.target = if a.studio.choice == 1 { i } else { a.studio.peer }
+                        break
+                    }
+                }
+            }
+            a.studio.steps = []
+            a.studio.history = DraftHistory {}
+            a.studio.folds = .None
+            a.studio.original = []
+            a.error = ""
+        }
+        .Restore | .FoldReview | .ToggleFold(_) | .ApplyFolds | .DraftUndo(_) => {}
+        .Switch => if !a.read_only && switch && checkout.kind == .Local {
+            a.prepare(.Run(lizard.core.Request { op: .Switch,value: checkout.name.clone(),id: checkout.id.clone() }))
+        }
+        .Edit => {
+            if a.studio.choice != 1 { a.studio.choice = 1; a.join_action(.Edit); return }
+            if switch { a.join_action(.Switch); return }
+            if n > 0 { a.studio.editing = true; return }
+            a.queue(.Replay { root: a.repo.root.clone(),head: a.repo.head.clone(),other: r.id.clone(),reference: full_ref(r) })
+        }
+        .Back | .Pause(_) | .Focus(_) | .Move(_,_) | .Verb(_,_) => {}
+        .Preview => {
+            if switch { a.join_action(.Switch); return }
+            let choice = a.studio.choice
+            let kind: lizard.core.Operation = match choice { 1 => .Rebase, 2 => .FastForward, _ => .Merge }
+            let options: lizard.core.Options = if choice == 3 || choice == 4 { .Merge { no_ff: choice == 3,squash: choice == 4,no_commit: false } } else { .Default }
+            let steps: Vec<lizard.core.ReplayStep> = if a.studio.editing { a.studio.steps.clone() } else { [] }
+            if a.studio.editing && lizard.core.replay_error(steps) != "" { return }
+            let join_message = if choice == 0 || choice == 3 { a.studio.join_message.trim() } else { "" }
+            let action = lizard.core.Action.Run(lizard.core.Request { op: kind,options,join_message,reference: full_ref(r),id: r.id.clone(),steps })
+            a.queue(.Prepare { root: a.repo.root.clone(),head: a.repo.head.clone(),branch: a.repo.branch.clone(),action })
+        }
+    }
+}
+
+priv fn remap(old: lizard.core.Snapshot, next: lizard.core.Snapshot, index: u64) -> u64 {
+    if index >= old.refs.len() { return std.u64.MAX }
+    let r = old.refs[index]
+    for i in 0..next.refs.len() {
+        if next.refs[i].kind == r.kind && next.refs[i].name == r.name { return i }
+    }
+    std.u64.MAX
+}
+
+// A new snapshot can move refs, insert rows, or drop a branch entirely.
+// Restore by ref identity, never by a numeric row in the previous snapshot.
+pub fn App.refresh_join(mut a: App, move next: lizard.core.Snapshot) {
+    if next.root != a.repo.root { return }
+    if a.studio.todo_stamp != "" {
+        a.plan = .None
+        a.stale = true
+        a.error = "The checkout changed. Close the editor and refresh before editing the remaining steps."
+        return
+    }
+    let peer = remap(a.repo,next,a.studio.peer)
+    let source = remap(a.repo,next,a.studio.source)
+    let target = remap(a.repo,next,a.studio.target)
+    let valid = next.branch == a.repo.branch && peer != std.u64.MAX && (!a.studio.directed() || (source != std.u64.MAX && target != std.u64.MAX))
+    let changed = a.stale
+    if !a.studio.steps.is_empty() && (!valid || next.head != a.repo.head || next.refs[peer].id != a.repo.refs[a.studio.peer].id) {
+        a.stale = true
+        a.error = "Branch tips moved. Your draft is still here. Close the editor and refresh before applying."
+        return
+    }
+    let previous = std.mem.replace(mut a.studio,Studio {})
+    a.plan = .None
+    a.accept(Reply { ticket: a.ticket,outcome: .Loaded { snapshot: move next,id: "",label: "All branches",limit: 200 } })
+    if a.repo.session != "" { return }
+    if valid {
+        a.studio = move previous
+        a.studio.trees = lizard.core.Branches {}
+        a.studio.pin = ""
+        a.studio.peer = peer
+        a.studio.source = source
+        a.studio.target = target
+        a.form = .Integration
+    } else { a.join_action(.Open) }
+    if changed { a.notice = "Graph refreshed. Review the latest branches before applying." }
+}
+
+priv fn studio_keys(a: App, mut v: ui.View<Msg>) {
+    let none = ui.Mods {}
+    if a.studio.folds.is_some() { v.key(.Enter,none,.Join(.ApplyFolds)); return }
+    v.key(.Enter,none,.Join(.Preview))
+    if a.studio.typing { return }
+    if a.studio.editing {
+        let i = a.studio.cursor
+        if i<a.studio.steps.len() && a.studio.steps[i].verb == .Reword { return }
+        v.key(.Char { ch: 'a' },none,.Join(.FoldReview))
+        v.key(.Char { ch: 'z' },ui.Mods { cmd: true },.Join(.DraftUndo(false)))
+        v.key(.Char { ch: 'z' },ui.Mods { cmd: true,shift: true },.Join(.DraftUndo(true)))
+        v.key(.Char { ch: 'b' },none,.Join(.Pause(i)))
+        v.key(.Char { ch: 'e' },none,.Join(.Verb(i,.Edit)))
+        v.key(.Char { ch: 'r' },none,.Join(.Verb(i,.Reword)))
+        v.key(.Up,none,.Join(.Focus(i.saturating_sub(1))))
+        v.key(.Down,none,.Join(.Focus(i+1)))
+        v.key(.Up,ui.Mods { shift: true },.Join(.Move(i,-1)))
+        v.key(.Down,ui.Mods { shift: true },.Join(.Move(i,1)))
+        v.key(.Char { ch: 'p' },none,.Join(.Verb(i,.Pick)))
+        v.key(.Char { ch: 's' },none,.Join(.Verb(i,.Squash)))
+        v.key(.Char { ch: 'f' },none,.Join(.Verb(i,.Fixup)))
+        v.key(.Char { ch: 'd' },none,.Join(.Verb(i,.Drop)))
+        return
+    }
+    v.key(.Up,none,.Join(.Cycle(false)))
+    v.key(.Down,none,.Join(.Cycle(true)))
+    v.key(.Left,none,.Join(.Choice(0)))
+    v.key(.Right,none,.Join(.Choice(1)))
+    v.key(.Char { ch: 'x' },none,.Join(.Reverse))
+    v.key(.Char { ch: 'e' },none,.Join(.Edit))
+    for i in 0..5u64 { v.key(.Char { ch: '1'+i.to_u32() },none,.Join(.Choice(i))) }
+}
+
+
+// A background comparison is replaceable, never modal. A peer selection
+// can change without changing the main request ticket.
+pub fn App.compare_branches(mut a: App) {
+    if a.form != .Integration || a.plan.is_some() || a.busy || a.pending.is_some() || a.studio.editing || !eligible(a,a.studio.peer) || a.repo.branch == "" { return }
+    let (left,right) = a.pair(false)
+    if a.studio.trees.left == left.id && a.studio.trees.right == right.id {
+        if a.studio.trees.error != "" { return }
+        let rebase = a.studio.trees.join_facts.is_some()
+        if rebase && (a.studio.trees.replay_facts.is_some() || a.studio.trees.blocked != "") { return }
+        let (dest,source) = a.pair(rebase)
+        a.pending = .Some(Job { ticket: a.ticket,task: .Analyze { root: a.repo.root.clone(),head: dest.id.clone(),other: source.id.clone(),rebase } })
+        return
+    }
+    a.pending = .Some(Job { ticket: a.ticket,task: .Branches { root: a.repo.root.clone(),left,right,directed: a.studio.directed() } })
+}

@@ -1,0 +1,67 @@
+namespace lizard
+
+test "history arrivals open the exact remote in integration without writing" {
+    let a = orbit_demo()
+    a.read_only = false
+    a.repo.head = "m"
+    a.repo.branch = "main"
+    a.repo.refs = [
+        lizard.core.Ref { name: "mirror/next",kind: .Local,id: "x" },
+        lizard.core.Ref { name: "mirror/next",kind: .Remote,id: "a" }
+    ]
+    a.repo.arrivals = .Some(lizard.core.Arrivals { peer: 1,count: 2 })
+    a.repo.more = true
+    let key = ui.key("root").child("app").child("body").child("listing").child("timeline").child("labels").child("message").child("incoming")
+    let scene = ui.Scene.open<Msg>(4096,1020.0,620.0)
+    let sh = ui.FakeShell {}
+    for state in 0..4u64 {
+        a.stale = state == 0
+        a.scope_id = if state == 1 { "a" } else { "" }
+        a.repo.session = if state == 2 { "MERGE_HEAD" } else { "" }
+        a.filter_open = state == 3
+        scene.invalidate()
+        let _ = scene.step_with(a,mut sh,ui.OutlineText {},draw)
+        assert scene.rect_of(key).is_none()
+    }
+    a.filter_open = false
+    scene.invalidate()
+    let _ = scene.step_with(a,mut sh,ui.OutlineText {},draw)
+    let .Some(rect) = scene.rect_of(key) else { assert false; return }
+    scene.input_with(mut a,.Down { x: rect.x+10.0,y: rect.y+10.0 },draw,update)
+    scene.input_with(mut a,.Up { x: rect.x+10.0,y: rect.y+10.0 },draw,update)
+    assert a.form == .Integration && a.studio.peer == 1 && a.studio.choice == 0
+    assert a.plan.is_none() && !a.writing && a.pending.is_none()
+}
+
+test "tracking arrivals select fast-forward for linear history and offer a reviewed undo" {
+    let a = orbit_demo()
+    a.read_only = false
+    a.repo.head = "a"
+    a.repo.branch = "main"
+    a.repo.refs = [lizard.core.Ref { name: "mirror/next",kind: .Remote,id: "m" }]
+    a.repo.arrivals = .Some(lizard.core.Arrivals { peer: 0,count: 2,linear: true })
+    a.act(.Join(.Branch(0)))
+    assert a.form == .Integration && a.studio.choice == 2 && !a.writing && a.pending.is_none()
+    a.act(.Join(.Preview))
+    assert a.pending is .Some(job) && job.task is .Prepare { action: .Run(r),.. } && r.op == .FastForward && r.reference == "refs/remotes/mirror/next"
+    a.pending = .None
+    a.locked = false
+    a.busy = false
+    a.form = .None
+    a.repo.arrivals = .None
+    a.repo.head = "m"
+    a.repo.timeline.record(lizard.core.Receipt { branch: "main",before: "a",after: "m",landing: .Some(lizard.core.Landing { tracking: "refs/remotes/mirror/next",checkout: "token",count: 2 }) })
+    let key = ui.key("root").child("app").child("body").child("listing").child("timeline").child("labels").child("message").child("landed")
+    let scene = ui.Scene.open<Msg>(4096,1280.0,720.0)
+    let sh = ui.FakeShell {}
+    for stale in [true,false] {
+        a.stale = stale
+        scene.invalidate()
+        let _ = scene.step_with(a,mut sh,ui.OutlineText {},draw)
+        if stale { assert scene.rect_of(key).is_none(); continue }
+        let .Some(rect) = scene.rect_of(key) else { assert false; return }
+        scene.input_with(mut a,.Down { x: rect.x+10.0,y: rect.y+10.0 },draw,update)
+        scene.input_with(mut a,.Up { x: rect.x+10.0,y: rect.y+10.0 },draw,update)
+        assert a.pending is .Some(job) && job.task is .QuickApply { action: .Recover(false),.. } && a.writing
+    }
+}

@@ -1,0 +1,360 @@
+namespace lizard.git
+
+priv fn act_on(root: str, op: lizard.core.Operation, value: str = "", id: str = "") needs { std.sys.Process, std.sys.Fs, std.sys.Env, Interest } fails { Problem } {
+    apply_to(root, .Run(lizard.core.Request { op, value: value.clone(), id: id.clone() }))?
+}
+
+priv fn seed(root: str) -> str needs { std.sys.Process, std.sys.Fs, std.sys.Env, Interest } fails { Problem, std.sys.IoError } {
+    fixture(root)?
+    std.sys.write_text("$root/a", "first\n")?
+    let _ = run(root, ["add", "a"])?
+    let _ = run(root, ["commit", "-m", "base"])?
+    line(root, ["rev-parse", "HEAD"])?
+}
+
+test "switch rename linked checkout ignored file guard and branch retirement" {
+    provide { std.sys.Host, Always } {
+        std.r#test.with_temp_dir("branch") { tmp =>
+            let root = "$tmp/main"
+            std.sys.Fs.create_dir(root)?
+            let id = seed(root)?
+            act_on(root, .CreateSwitch, "trial", id)?
+            act_on(root, .Rename, "review")?
+            act_on(root, .Switch, "main")?
+            let path = "$tmp/linked"
+            act_on(root, .Link, path, id)?
+            std.sys.write_text("$path/.gitignore", "cache\n")?
+            let _ = run(path, ["add", ".gitignore"])?
+            let _ = run(path, ["commit", "-m", "ignored"])?
+            std.sys.write_text("$path/cache", "keep")?
+            assert (try clean(path, true)).is_err()
+            assert (try act_on(root, .Unlink, path)).is_err()
+            let other = "$tmp/other"
+            act_on(root, .Link, other, id)?
+            act_on(root, .Unlink, other)?
+            assert !std.sys.Fs.exists(other)?
+            act_on(root, .DeleteBranch, "review")?
+            assert resolve_ref(root, "refs/heads/review")? == ""
+            assert load(root, "", 10)?.timeline.boundary(false).is_none()
+        }?
+    }
+}
+
+test "stash untracked preview, stale save rejection and pop" {
+    provide { std.sys.Host, Always } {
+        std.r#test.with_temp_dir("stash") { root =>
+            let head = seed(root)?
+            std.sys.write_text("$root/b", "untracked\n")?
+            let p = plan(root, head, "main", .Run(lizard.core.Request { op: .Save, value: "checkpoint" }))?
+            std.sys.write_text("$root/b", "updated\n")?
+            assert (try execute(p, false)).is_err()
+            act_on(root, .Save, "checkpoint")?
+            assert !std.sys.Fs.exists("$root/b")?
+            let id = line(root, ["rev-parse", "refs/stash"])?
+            assert diff(root, .Stash(id.clone()))?.contains("+updated")
+            act_on(root, .Pop, "", id)?
+            assert std.sys.Fs.read_text("$root/b")? == "updated\n"
+        }?
+    }
+}
+
+test "merge conflict exposes three stages, resolves theirs and continues" {
+    provide { std.sys.Host, Always } {
+        std.r#test.with_temp_dir("merge") { root =>
+            let head = seed(root)?
+            act_on(root, .CreateSwitch, "incoming", head)?
+            std.sys.write_text("$root/a", "incoming\n")?
+            let _ = run(root, ["commit", "-am", "incoming"])?
+            let id = line(root, ["rev-parse", "HEAD"])?
+            act_on(root, .Switch, "main")?
+            std.sys.write_text("$root/a", "ours\n")?
+            let _ = run(root, ["commit", "-am", "ours"])?
+            assert (try act_on(root, .Merge, "", id)).is_err()
+            let stages = conflict(root, "a")?
+            assert stages.contains("first") && stages.contains("ours") && stages.contains("incoming")
+            act_on(root, .Theirs, "a")?
+            act_on(root, .Resolved, "a")?
+            act_on(root, .ContinueMerge)?
+            assert std.sys.Fs.read_text("$root/a")? == "incoming\n"
+            assert load(root, "", 5)?.commits[0].parents.len() == 2
+        }?
+    }
+}
+
+test "offline remote planning and non-forcing publication to two bare remotes" {
+    provide { std.sys.Host, Always } {
+        std.r#test.with_temp_dir("remotes") { tmp =>
+            let root = "$tmp/main"
+            std.sys.Fs.create_dir(root)?
+            let id = seed(root)?
+            for name in ["origin", "mirror"] {
+                let remote = "$tmp/$name"
+                let _ = run(tmp, ["init", "--bare", "-b", "main", remote.clone()])?
+                let _ = run(root, ["remote", "add", name.clone(), remote.clone()])?
+                act_on(root, .Push, name)?
+                assert line(remote, ["rev-parse", "main"])? == id
+                act_on(root, .Fetch, name)?
+            }
+            let _ = run(root, ["commit", "--allow-empty", "-m", "remote"])?
+            act_on(root, .Push, "origin")?
+            act_on(root, .SoftReset, "", id)?
+            let _ = run(root, ["commit", "--allow-empty", "-m", "local"])?
+            assert (try act_on(root, .Push, "origin")).is_err()
+            act_on(root, .SoftReset, "", id)?
+            act_on(root, .Pull, "origin")?
+            assert line("$tmp/origin", ["rev-parse", "main"])? == line(root, ["rev-parse", "HEAD"])?
+        }?
+    }
+}
+
+test "stack closure checks the saved parent and lands only a verified fast-forward" {
+    provide { std.sys.Host, Always } {
+        std.r#test.with_temp_dir("layers") { root =>
+            let base = seed(root)?
+            act_on(root, .CreateSwitch, "layer", base)?
+            let _ = run(root, ["commit", "--allow-empty", "-m", "layer"])?
+            let tip = line(root, ["rev-parse", "HEAD"])?
+            act_on(root, .Switch, "main")?
+            let folder = "$root/.git/git-lizard"
+            std.sys.Fs.create_dir(folder)?
+            let data = "{\"version\":1,\"branches\":[{\"id\":\"1\",\"name\":\"layer\",\"baseBranch\":\"main\",\"baseTip\":\"$base\",\"commitHash\":\"$tip\"}]}"
+            std.sys.write_text("$folder/stacks.json", data)?
+            assert load(root, "", 5)?.stack[0].parent == base
+            assert (try act_on(root, .Land, "1", base)).is_err()
+            act_on(root, .Land, "1", tip)?
+            assert line(root, ["rev-parse", "main"])? == tip
+            assert std.sys.Fs.read_text("$folder/stacks.json")? == data
+        }?
+    }
+}
+
+test "agent checkout uses a separate branch and leaves the initiating checkout alone" {
+    provide { std.sys.Host, Always } {
+        std.r#test.with_temp_dir("agent") { dir =>
+            let root = "$dir/main"
+            std.sys.Fs.create_dir(root)?
+            let id = seed(root)?
+            act_on(root, .Agent, "$dir/scope", id)?
+            let agent = load("$dir/scope", "", 1)?
+            assert agent.branch == "agent/scope"
+            let original = load(root,"",1)?
+            let linked = false
+            for ref in original.refs {
+                if ref.kind == .Worktree && ref.detail == "agent/scope" && ref.name == agent.root && ref.id == id { linked = true }
+            }
+            assert linked
+            assert load(root, "", 1)?.branch == "main"
+        }?
+    }
+}
+
+test "merge and two-step replay previews leave the checkout, refs and object database unchanged" {
+    provide { std.sys.Host, Always } {
+        std.r#test.with_temp_dir("trial") { root =>
+            let base = seed(root)?
+            act_on(root, .CreateSwitch, "peer", base)?
+            std.sys.write_text("$root/b", "incoming\n")?
+            let _ = run(root, ["add", "b"])?
+            let _ = run(root, ["commit", "-m", "incoming"])?
+            let other = line(root, ["rev-parse", "HEAD"])?
+            act_on(root, .Switch, "main")?
+            for i in 0..2u64 {
+                std.sys.write_text("$root/a", "local $i\n")?
+                let _ = run(root, ["commit", "-am", "local $i"])?
+            }
+            let head = line(root, ["rev-parse", "HEAD"])?
+            let before = run(root, ["count-objects", "-v"])?
+            let refs = run(root, ["show-ref"])?
+            for op in [lizard.core.Operation.Merge, .Rebase] {
+                let p = plan(root, head, "main", .Run(lizard.core.Request { op, id: other.clone() }))?
+                assert p.preview.contains("+incoming") && !p.preview.contains("Conflicts expected")
+                if op == .Rebase { assert p.preview.contains("local 0") && p.preview.contains("local 1") }
+            }
+            assert before == run(root, ["count-objects", "-v"])?
+            assert refs == run(root, ["show-ref"])?
+            assert !std.sys.Fs.exists("$root/b")?
+            assert std.sys.Fs.read_text("$root/a")? == "local 1\n"
+        }?
+    }
+}
+
+test "manual conflict edit rejects a stale working file and does not stage implicitly" {
+    provide { std.sys.Host, Always } {
+        std.r#test.with_temp_dir("resolve") { root =>
+            let head = seed(root)?
+            act_on(root, .CreateSwitch, "incoming", head)?
+            std.sys.write_text("$root/a", "incoming\n")?
+            let _ = run(root, ["commit", "-am", "incoming"])?
+            let id = line(root, ["rev-parse", "HEAD"])?
+            act_on(root, .Switch, "main")?
+            std.sys.write_text("$root/a", "ours\n")?
+            let _ = run(root, ["commit", "-am", "ours"])?
+            assert (try act_on(root, .Merge, "", id)).is_err()
+            let edit = editable(root,"a")?
+            let original = edit.original.clone()
+            assert edit.blocks().len() == 1
+            edit.decide(edit.blocks()[0],.Both)
+            assert edit.output() == "ours\nincoming\n"
+            edit.replace(0,.Some("combined"),false)
+            edit.replace(1,.None,false)
+            let action = lizard.core.Action.EditFile { path: "a", original: original.clone(), changed: edit.output() }
+            let (_, oid) = identity(root)?
+            let p = plan(root, oid, "main", action)?
+            std.sys.write_text("$root/a", "external\n")?
+            assert (try execute(p, false)).is_err()
+            assert std.sys.Fs.read_text("$root/a")? == "external\n"
+            std.sys.write_text("$root/a", original)?
+            apply_to(root, action)?
+            assert std.sys.Fs.read_text("$root/a")? == "combined\n"
+            assert load(root, "", 2)?.count(.Conflict) == 1
+            act_on(root, .Resolved, "a")?
+            act_on(root, .ContinueMerge)?
+            assert run(root, ["show", "HEAD:a"])? == "combined\n"
+        }?
+    }
+}
+
+test "stale server leases reject a reviewed push, track and retire a topic, publish one tag" {
+    provide { std.sys.Host, Always } {
+        std.r#test.with_temp_dir("lease") { tmp =>
+            let root = "$tmp/client"
+            let remote = "$tmp/remote"
+            std.sys.Fs.create_dir(root)?
+            let base = seed(root)?
+            let _ = run(tmp, ["init", "--bare", "-b", "main", remote.clone()])?
+            let _ = run(root, ["remote", "add", "origin", remote.clone()])?
+            act_on(root, .Push, "origin")?
+            let _ = run(root, ["commit", "--allow-empty", "-m", "new"])?
+            let head = line(root, ["rev-parse", "HEAD"])?
+            let candidate = plan(root, head, "main", .Run(lizard.core.Request { op: .Push, value: "origin" }))?
+            let _ = run(remote, ["update-ref", "-d", "refs/heads/main", base.clone()])?
+            assert (try execute(candidate, false)).is_err()
+            assert resolve_ref(remote, "refs/heads/main")? == ""
+            let _ = run(remote, ["update-ref", "refs/heads/topic", base.clone()])?
+            act_on(root, .Fetch, "origin")?
+            act_on(root, .Track, "origin/topic")?
+            assert resolve_ref(root, "refs/heads/topic")? == base
+            act_on(root, .DeleteRemote, "origin/topic")?
+            assert resolve_ref(remote, "refs/heads/topic")? == ""
+            apply_to(root, .Tag { name: "v1", id: head.clone() })?
+            act_on(root, .PublishTag, "origin/v1")?
+            assert resolve_ref(remote, "refs/tags/v1")? == head
+        }?
+    }
+}
+
+test "delete versus modify and binary conflicts are resolved without touching neighboring paths" {
+    provide { std.sys.Host, Always } {
+        std.r#test.with_temp_dir("binary") { root =>
+            let _ = seed(root)?
+            std.sys.write_text("$root/b", "one\x00one")?
+            let _ = run(root, ["add", "b"])?
+            let _ = run(root, ["commit", "-m", "binary"])?
+            let head = line(root, ["rev-parse", "HEAD"])?
+            act_on(root, .CreateSwitch, "incoming", head)?
+            let _ = run(root, ["rm", "a"])?
+            std.sys.write_text("$root/b", "two\x00two")?
+            let _ = run(root, ["commit", "-am", "incoming"])?
+            let id = line(root, ["rev-parse", "HEAD"])?
+            act_on(root, .Switch, "main")?
+            std.sys.write_text("$root/a", "ours\n")?
+            std.sys.write_text("$root/b", "three\x00three")?
+            let _ = run(root, ["commit", "-am", "ours"])?
+            assert (try act_on(root, .Merge, "", id)).is_err()
+            assert load(root, "", 4)?.count(.Conflict) == 2
+            assert (try editable(root, "b")).is_err()
+            act_on(root, .Theirs, "a")?
+            assert !std.sys.Fs.exists("$root/a")?
+            act_on(root, .Theirs, "b")?
+            assert std.sys.Fs.read_text("$root/b")? == "two\x00two"
+            act_on(root, .Resolved, "b")?
+            act_on(root, .ContinueMerge)?
+            assert load(root, "", 4)?.changes.is_empty()
+        }?
+    }
+}
+
+test "reopened interrupted rebase and merge protect unrelated staged work before abort" {
+    provide { std.sys.Host, Always } {
+        std.r#test.with_temp_dir("abort") { root =>
+            let base = seed(root)?
+            act_on(root, .CreateSwitch, "topic", base)?
+            std.sys.write_text("$root/a", "theirs\n")?
+            let _ = run(root, ["commit", "-am", "topic"])?
+            let tip = line(root, ["rev-parse", "HEAD"])?
+            act_on(root, .Switch, "main")?
+            std.sys.write_text("$root/a", "mine\n")?
+            let _ = run(root, ["commit", "-am", "checkout"])?
+            let head = line(root, ["rev-parse", "HEAD"])?
+            for op in [lizard.core.Operation.Merge, .Rebase] {
+                assert (try act_on(root, op, "", tip)).is_err()
+                let s = load(root, "", 3)?
+                assert s.count(.Conflict) == 1 && s.session != ""
+                let abort: lizard.core.Operation = if op == .Merge { .AbortMerge } else { .AbortRebase }
+                let resume: lizard.core.Operation = if op == .Merge { .ContinueMerge } else { .ContinueRebase }
+                assert (try act_on(root, resume)).is_err()
+                std.sys.write_text("$root/extra", "precious")?
+                let _ = run(root, ["add", "extra"])?
+                assert (try act_on(root, abort)).is_err()
+                assert run(root, ["show", ":extra"])? == "precious"
+                let _ = run(root, ["rm", "--cached", "extra"])?
+                act_on(root, abort)?
+                assert load(root, "", 3)?.head == head && std.sys.Fs.read_text("$root/extra")? == "precious"
+                std.sys.Fs.remove("$root/extra")?
+            }
+        }?
+    }
+}
+
+test "cancelled network writes still publish a durable manual-recovery boundary" {
+    provide { std.sys.Host, Always } {
+        std.r#test.with_temp_dir("cancel") { dir =>
+            let root = "$dir/client"
+            std.sys.Fs.create_dir(root)?
+            let id = seed(root)?
+            let remote = "$dir/remote"
+            let _ = run(dir, ["init", "--bare", "-b", "main", remote.clone()])?
+            assert (try act_on(root, .Connect, "https://user:secret@example.invalid/x")).is_err()
+            act_on(root, .Connect, remote)?
+            let plan = plan(root, id, "main", .Run(lizard.core.Request { op: .Push, value: "origin" }))?
+            let epoch = std.sync.Atomic.new(2u64)
+            cancelled_write(plan, epoch)
+            assert resolve_ref(remote, "refs/heads/main")? == ""
+            let journal = load(root, "", 2)?.timeline
+            assert !journal.pending && journal.entries.len() == 2
+            assert journal.entries[1].command.starts_with("Stopped") && !journal.entries[1].reversible
+            assert !std.json.encode(journal).contains(remote)
+        }?
+    }
+}
+
+priv fn cancelled_write(p: lizard.core.Plan, epoch: std.sync.Atomic<u64>) needs { std.sys.Env, std.sys.Process, std.sys.Fs } {
+    provide { Writing(epoch, 1) } {
+        assert (try execute(p, false)).is_err()
+    }
+}
+
+test "gitflow cleanup rechecks the topic and both destinations before removing a branch" {
+    provide { std.sys.Host, Always } {
+        std.r#test.with_temp_dir("finish") { root =>
+            let base = seed(root)?
+            let _ = run(root,["commit","--allow-empty","-m","version two"])?
+            let tip = line(root,["rev-parse","HEAD"])?
+            let _ = run(root,["branch","release/v2",tip.clone()])?
+            let _ = run(root,["branch","develop",tip.clone()])?
+            let req = lizard.core.Request { op:.DeleteBranch,value:"release/v2",id:tip.clone(),
+                cleanup:.Some(lizard.core.FlowCleanup { development:"develop",production:"main" }) }
+            let p = plan(root,tip,"main",.Run(req.clone()))?
+            assert p.preview.contains("Merged into develop") && p.preview.contains("Merged into main")
+            let _ = run(root,["branch","-f","develop",base.clone()])?
+            assert (try execute(p,false)).is_err()
+            assert resolve_ref(root,"refs/heads/release/v2")?==tip
+            let _ = run(root,["branch","-f","develop",tip.clone()])?
+            let _ = run(root,["branch","-f","release/v2",base.clone()])?
+            assert (try plan(root,tip,"main",.Run(req.clone()))).is_err()
+            let _ = run(root,["branch","-f","release/v2",tip.clone()])?
+            apply_to(root,.Run(req.clone()))?
+            assert resolve_ref(root,"refs/heads/release/v2")?==""
+        }?
+    }
+}

@@ -1,0 +1,135 @@
+namespace lizard
+
+// Only the worker touches the filesystem or decodes pixels. The window
+// owns all texture handles and releases them when the selection changes.
+pub struct Portrait { email: str, photo: image.Image }
+pub struct Texture { key: str, id: ui.ImageId, w: u32, h: u32 }
+pub struct Media {
+    incoming: Option<Photos> = .None, before: Option<Texture> = .None, clear: bool = false
+    portraits: Vec<Portrait> = []
+    reset: bool = false, avatars: Vec<Texture> = [], picture: Option<Texture> = .None
+}
+
+pub fn raster(name: str) -> bool {
+    let lower = std.text.lower(name)
+    for suffix in [".png", ".jpg", ".jpeg", ".webp", ".bmp"] { if lower.ends_with(suffix) { return true } }
+    false
+}
+
+priv fn safe_email(email: str) -> bool {
+    if email.len() > 180 || !email.contains("@") || email.starts_with(".") { return false }
+    for c in email.chars() {
+        if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '@' || c == '-' || c == '_' || c == '.' || c == '+' { continue }
+        return false
+    }
+    true
+}
+
+priv fn portrait(dir: str, name: str) -> Option<image.Image> needs { std.sys.Fs } {
+    for ext in ["png", "jpg", "jpeg", "webp"] {
+        let path = std.path.join(dir, "$name.$ext")
+        let .Ok(meta) = (try std.sys.Fs.lstat(path)) else { continue }
+        if meta.kind != .File || meta.len > 1048576 || meta.nlink != 1 { continue }
+        let .Ok(raw) = (try std.sys.Fs.read(path)) else { continue }
+        let .Ok(photo) = (try image.decode(raw.view_of(), image.Caps { max_pixels: 1048576 })) else { continue }
+        if photo.w != photo.h || photo.w == 0 { continue }
+        let .Ok(thumb) = (try image.resize(photo, 40, 40)) else { continue }
+        return .Some(move thumb)
+    }
+    .None
+}
+
+pub fn portraits(commits: Vec<lizard.core.Commit>) -> Vec<Portrait> needs { std.sys.Env, std.sys.Fs, lizard.git.Interest } {
+    let home = std.sys.Env.var("HOME") ?? (std.sys.Env.var("USERPROFILE") ?? "")
+    if home == "" { return [] }
+    let config = std.sys.Env.var("XDG_CONFIG_HOME") ?? std.path.join(home, ".config")
+    let dir = std.path.join(config, "git-lizard/avatars")
+    let .Ok(meta) = (try std.sys.Fs.lstat(dir)) else { return [] }
+    if meta.kind != .Dir { return [] }
+    let seen: Vec<str> = []
+    let out: Vec<Portrait> = []
+    for c in commits {
+        let name = std.text.lower(c.email)
+        if !safe_email(name) || seen.contains(name) { continue }
+        if !lizard.git.Interest.current() || seen.len() >= 64 { break }
+        seen.push(name.clone())
+        if portrait(dir, name) is .Some(photo) { out.push(Portrait { email: name, photo }) }
+    }
+    out
+}
+
+pub fn Media.avatar(m: Media, email: str) -> Option<ui.ImageId> {
+    let key = std.text.lower(email)
+    for texture in m.avatars { if texture.key == key { return .Some(texture.id) } }
+    .None
+}
+
+priv fn upload(mut win: ui.Window, key: str, photo: image.Image) -> Texture needs { ui.WindowHost } {
+    let id = win.upload_image(photo.pixels.view_of(), photo.w.to_u64(), photo.h.to_u64())
+    Texture { key: key.clone(), id, w: photo.w, h: photo.h }
+}
+
+pub fn App.upload_media(mut a: App, mut win: ui.Window) needs { ui.WindowHost } {
+    if a.media.reset {
+        for t in a.media.avatars { win.release_image(t.id) }
+        a.media.avatars = []
+        a.media.reset = false
+    }
+    if !a.media.portraits.is_empty() {
+        for p in a.media.portraits {
+            if a.media.avatars.len() >= 64 || a.media.avatar(p.email).is_some() { continue }
+            let t = upload(mut win, p.email, p.photo)
+            if !t.id.is_none() { a.media.avatars.push(move t) }
+        }
+        a.media.portraits = []
+    }
+    if a.media.clear || a.target.is_none() || a.media.incoming.is_some() {
+        if a.media.picture is .Some(t) { win.release_image(t.id) }
+        if a.media.before is .Some(t) { win.release_image(t.id) }
+        a.media.picture = .None
+        a.media.before = .None
+        a.media.clear = false
+    }
+    if std.mem.replace(mut a.media.incoming,.None) is .Some(pair) && a.target.is_some() {
+        if pair.before is .Some(photo) { a.media.before = upload_photo(mut win, photo) }
+        if pair.after is .Some(photo) { a.media.picture = upload_photo(mut win, photo) }
+        if a.media.before.is_none() && a.media.picture.is_none() { a.error = "Could not upload the image to the window." }
+    }
+}
+
+priv fn upload_photo(mut win: ui.Window, photo: image.Image) -> Option<Texture> needs { ui.WindowHost } {
+    let t = upload(mut win,"",photo)
+    if t.id.is_none() { return .None }
+    .Some(move t)
+}
+
+pub struct Photos { before: Option<image.Image> = .None, after: Option<image.Image> = .None }
+
+priv fn decode_photo(root: str, move raw: std.bytes.Bytes) -> Option<image.Image> needs { std.sys.Fs, std.sys.Env, std.sys.Process, lizard.git.Interest } {
+    let data = lizard.git.materialize(root, move raw)
+    let photo = image.decode(data.view_of(),image.Caps { max_pixels: 4194304 }) ?? return .None
+    if photo.w == 0 || photo.h == 0 { return .None }
+    .Some(move photo)
+}
+
+priv fn photos_for(root: str, target: lizard.core.Target) -> Option<Photos> needs { std.sys.Fs, std.sys.Env, std.sys.Process, lizard.git.Interest } {
+    let pair = Photos {}
+    if target is .Blob(item) && raster(item.path) {
+        let raw = lizard.git.raster_bytes(root,item) ?? return .None
+        pair.after = decode_photo(root,move raw)
+    } else if target is .File { side, path } && side != .Conflict && raster(path) {
+        if side != .New && lizard.git.version_bytes(root,path,if side == .Index { .Head } else { .Index }) is .Some(raw) {
+            pair.before = decode_photo(root,move raw)
+        }
+        if lizard.git.version_bytes(root,path,if side == .Index { .Index } else { .Work }) is .Some(raw) {
+            pair.after = decode_photo(root,move raw)
+        }
+    }
+    if pair.before.is_none() && pair.after.is_none() { return .None }
+    .Some(move pair)
+}
+
+test "author-controlled email is never a directory or remote resource" {
+    assert safe_email("user+git@example.org")
+    for value in ["../a@example.org", "/tmp/a@b", "a@b\\x", "https://a@b", "a@b\n"] { assert !safe_email(value) }
+}

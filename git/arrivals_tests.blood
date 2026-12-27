@@ -1,0 +1,133 @@
+namespace lizard.git
+
+test "history arrivals follow the configured tracking name without contacting a remote" {
+    provide { std.sys.Host, Always } {
+        std.r#test.with_temp_dir("arrivals") { root =>
+            let base = seed(root)?
+            let _ = run(root,["switch","-c","build"])?
+            let _ = add_step(root,"first")?
+            let tip = add_step(root,"second")?
+            let _ = run(root,["switch","main"])?
+            let _ = run(root,["remote","add","mirror","$root/offline"])?
+            let ref = "refs/remotes/mirror/releases/next"
+            let _ = run(root,["update-ref",ref.clone(),tip.clone()])?
+            assert load(root,"",12)?.arrivals.is_none()
+            let _ = run(root,["branch","--set-upstream-to=mirror/releases/next","main"])?
+            let before = run(root,["show-ref"])?
+            let s = load(root,"",12)?
+            let .Some(item) = s.arrivals else { assert false; return }
+            assert item.count == 2 && s.refs[item.peer].kind == .Remote
+            assert s.refs[item.peer].id == tip && s.refs[item.peer].name == "mirror/releases/next"
+            assert run(root,["show-ref"])? == before && !std.sys.Fs.exists("$root/.git/FETCH_HEAD")?
+            let local = add_step(root,"local")?
+            let diverged = load(root,"",12)?
+            assert diverged.arrivals is .Some(d) && d.count == 2
+            let _ = run(root,["update-ref",ref.clone(),base.clone()])?
+            assert load(root,"",12)?.arrivals.is_none()
+            let _ = run(root,["update-ref",ref.clone(),local.clone()])?
+            assert load(root,"",12)?.arrivals.is_none()
+            let _ = run(root,["update-ref","-d",ref.clone()])?
+            assert load(root,"",12)?.arrivals.is_none()
+        }?
+    }
+}
+
+priv fn incoming_fixture(root: str) -> (str,str,str) needs { std.sys.Fs,std.sys.Env,std.sys.Process,Interest } fails { Problem,std.sys.IoError } {
+    let base = seed(root)?
+    let _ = run(root,["switch","-c","build"])?
+    let _ = add_step(root,"first")?
+    let tip = add_step(root,"second")?
+    let _ = run(root,["switch","main"])?
+    let _ = run(root,["remote","add","mirror","$root/offline"])?
+    let reference = "refs/remotes/mirror/releases/next"
+    let _ = run(root,["update-ref",reference.clone(),tip.clone()])?
+    let _ = run(root,["branch","--set-upstream-to=mirror/releases/next","main"])?
+    (base,tip,reference)
+}
+
+test "tracking arrivals undo after restart guards the upstream and working files and supports redo" {
+    provide { std.sys.Host, Always } {
+        std.r#test.with_temp_dir("landed") { root =>
+            let (base,tip,reference) = incoming_fixture(root)?
+            let action = lizard.core.Action.Run(lizard.core.Request { op: .FastForward,id: tip.clone(),reference: reference.clone() })
+            let p = plan(root,base,"main",action)?
+            assert p.landing is .Some(landing) && landing.count == 2 && landing.tracking == reference
+            assert line(root,["rev-parse","HEAD"])? == base
+            let _ = execute(p,false)?
+            let s = load(root,"",10)?
+            assert s.timeline.boundary(false) is .Some(entry) && entry.landing == p.landing && entry.after == tip
+            let undo = plan(root,tip,"main",.Recover(false))?
+            assert undo.preview.contains("Undo 2") && undo.preview.contains("-second") && undo.arguments == ["reset","--keep",base.clone()]
+            std.sys.write_text("$root/second","local")?
+            assert (try execute(undo,false)).is_err() && std.sys.Fs.read_text("$root/second")? == "local"
+            let _ = run(root,["add","second"])?
+            assert (try execute(undo,false)).is_err()
+            let _ = run(root,["restore","--source=HEAD","--staged","--worktree","second"])?
+            let _ = run(root,["update-ref",reference.clone(),base.clone()])?
+            assert (try execute(undo,false)).is_err()
+            let _ = run(root,["update-ref",reference.clone(),tip.clone()])?
+            let _ = run(root,["update-ref","refs/heads/main",base.clone()])?
+            assert (try execute(undo,false)).is_err()
+            let _ = run(root,["update-ref","refs/heads/main",tip.clone()])?
+            let _ = execute(undo,false)?
+            assert line(root,["rev-parse","HEAD"])? == base && !std.sys.Fs.exists("$root/first")?
+            assert load(root,"",10)?.timeline.boundary(true).is_some()
+            std.sys.write_text("$root/.git/info/exclude","second\n")?
+            std.sys.write_text("$root/second","ignored")?
+            assert (try apply_to(root,.Recover(true))).is_err() && std.sys.Fs.read_text("$root/second")? == "ignored"
+            std.sys.Fs.remove("$root/second")?
+            apply_to(root,.Recover(true))?
+            assert line(root,["rev-parse","HEAD"])? == tip && std.sys.Fs.read_text("$root/first")? == "first"
+            apply_to(root,.Branch { name: "another",id: tip.clone() })?
+            assert (try execute(undo,false)).is_err()
+            assert line(root,["rev-parse","HEAD"])? == tip && line(root,["rev-parse","another"])? == tip
+        }?
+    }
+}
+
+test "tracking arrivals reject a copied journal in a replacement checkout at the same path" {
+    provide { std.sys.Host, Always } {
+        std.r#test.with_temp_dir("moved") { tmp =>
+            let root = "$tmp/root"
+            std.sys.Fs.create_dir(root)?
+            let (base,tip,reference) = incoming_fixture(root)?
+            let path = "$tmp/sibling"
+            let _ = run(root,["switch","build"])?
+            let _ = run(root,["worktree","add",path.clone(),"main"])?
+            let p = plan(path,base,"main",.Run(lizard.core.Request { op: .FastForward,id: tip.clone(),reference }))?
+            let _ = execute(p,false)?
+            let old = std.sys.Fs.read_text(ledger_path(p.dir))?
+            let _ = run(root,["worktree","move",path.clone(),"$tmp/moved"])?
+            let _ = run(root,["switch","--detach"])?
+            let _ = run("$tmp/moved",["switch","--detach"])?
+            let _ = run(root,["worktree","add",path.clone(),"main"])?
+            let (_,dir) = locations(path)?
+            std.sys.write_text(ledger_path(dir),old)?
+            assert (try plan(path,tip,"main",.Recover(false))).is_err()
+            assert line(path,["rev-parse","HEAD"])? == tip
+        }?
+    }
+}
+
+test "tracking arrivals sync pull pins the exact upstream for reviewed recovery" {
+    provide { std.sys.Host, Always } {
+        std.r#test.with_temp_dir("received") { root =>
+            let (base,tip,_) = incoming_fixture(root)?
+            let name = "refs/remotes/mirror/main"
+            let _ = run(root,["update-ref",name.clone(),tip.clone()])?
+            let _ = run(root,["branch","--set-upstream-to=mirror/main","main"])?
+            let route = exchange(root,"mirror")?.route
+            assert route.configured && route.tracking == name
+            let action = lizard.core.Action.Run(lizard.core.Request { op: .Pull,id: tip.clone(),value: "mirror",sync: .Some(move route) })
+            let review = plan(root,base,"main",action)?
+            assert review.landing is .Some(l) && l.count == 2 && l.tracking == name
+            let _ = execute(review,false)?
+            assert load(root,"",8)?.head == tip
+            let _ = run(root,["branch","--set-upstream-to=mirror/releases/next","main"])?
+            assert (try plan(root,tip,"main",.Recover(false))).is_err()
+            let _ = run(root,["branch","--set-upstream-to=mirror/main","main"])?
+            apply_to(root,.Recover(false))?
+            assert line(root,["rev-parse","HEAD"])? == base
+        }?
+    }
+}

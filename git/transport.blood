@@ -1,0 +1,176 @@
+namespace lizard.git
+
+// Planning stays offline. Only the configured remote name enters argv or
+// durable activity. Never echo a URL or human transport diagnostic to the UI.
+priv fn transport(root: str, branch: str, head: str, r: lizard.core.Request) -> Invocation needs { std.sys.Env, std.sys.Process, Interest } fails { Problem } {
+    if r.op == .Connect {
+        let normalized = normalize_endpoint(r.value)
+        if !endpoint(normalized) { fail Problem { message: "Use a local path, SSH or HTTPS without credentials." } }
+        if run(root, ["remote"])?.lines().contains("origin") { fail Problem { message: "An origin remote already exists." } }
+        return Invocation { args: ["remote", "add", "origin", normalized.clone()], evidence: "Connect origin to $normalized\nThis changes local configuration. Fetch separately to contact the remote." }
+    }
+    if r.op == .AddRemote {
+        let parts = r.value.trim().split(" ")
+        if parts.len() < 2 { fail Problem { message: "Enter remote name and URL separated by a space." } }
+        let rname = parts[0].trim()
+        let url = normalize_endpoint(parts[1].trim())
+        if rname == "" || rname.starts_with("-") || rname.contains("/") { fail Problem { message: "Choose a valid remote name." } }
+        if !endpoint(url) { fail Problem { message: "Use a local path, SSH or HTTPS without credentials." } }
+        if run(root, ["remote"])?.lines().contains(rname) { fail Problem { message: "Remote $rname already exists." } }
+        return Invocation { args: ["remote", "add", rname.clone(), url.clone()], evidence: "Add remote $rname pointing to $url" }
+    }
+    if r.op == .SetRemoteUrl {
+        let parts = r.value.trim().split(" ")
+        if parts.len() < 2 { fail Problem { message: "Enter remote name and new URL separated by a space." } }
+        let rname = parts[0].trim()
+        let url = normalize_endpoint(parts[1].trim())
+        if !run(root, ["remote"])?.lines().contains(rname) { fail Problem { message: "No such remote: $rname." } }
+        if !endpoint(url) { fail Problem { message: "Use a local path, SSH or HTTPS without credentials." } }
+        return Invocation { args: ["remote", "set-url", rname.clone(), url.clone()], evidence: "Update URL of $rname to $url" }
+    }
+    if r.op == .RemoveRemote {
+        let rname = r.value.trim()
+        if !run(root, ["remote"])?.lines().contains(rname) { fail Problem { message: "No such remote: $rname." } }
+        return Invocation { args: ["remote", "remove", rname.clone()], evidence: "Remove remote $rname and its tracking refs." }
+    }
+    if r.op == .SetUpstream {
+        if branch == "" { fail Problem { message: "Check out a local branch first." } }
+        let target = r.value.trim()
+        if !target.contains("/") { fail Problem { message: "Choose remote/branch." } }
+        let oid = line(root, ["rev-parse", "--revs-only", "--end-of-options", "refs/remotes/$target"])?
+        if !valid_oid(oid) { fail Problem { message: "Fetch first to set upstream to $target." } }
+        return Invocation { args: ["branch", "--set-upstream-to=$target", branch.clone()], evidence: "Track $target from $branch." }
+    }
+    let name = r.value.clone()
+    let topic = ""
+    if r.op == .Track || r.op == .DeleteRemote || r.op == .PublishTag {
+        let slash = r.value.find("/") ?? r.value.len()
+        if slash == 0 || slash+1 >= r.value.len() { fail Problem { message: "Choose a remote and a ref, separated by a slash." } }
+        name = r.value[0..slash].clone()
+        topic = r.value[slash+1..r.value.len()].clone()
+        if topic.starts_with("-") || topic == "HEAD" { fail Problem { message: "Choose a named ref." } }
+        let _ = run(root, ["check-ref-format", "refs/heads/$topic"])?
+    }
+    let endpoint = transport_destination(root,name,r.op == .Push || r.op == .PublishTag || r.op == .DeleteRemote)?
+    if r.op == .PublishTag {
+        let tag = "refs/tags/$topic"
+        let oid = resolve_ref(root, tag)?
+        if !valid_oid(oid) { fail Problem { message: "No such local tag." } }
+        return Invocation { args: ["push", "--no-follow-tags", "--recurse-submodules=no", "--force-with-lease=$tag:", name.clone(), "$oid:$tag"],
+            evidence: "Publish $tag only if absent\n$endpoint\n$oid" }
+    }
+    if r.op == .Track || r.op == .DeleteRemote {
+        let tracking = "refs/remotes/$name/$topic"
+        let oid = line(root, ["rev-parse", "--revs-only", "--end-of-options", tracking.clone()])?
+        if !valid_oid(oid) { fail Problem { message: "Fetch first to review this remote branch." } }
+        if r.op == .Track {
+            if resolve_ref(root, "refs/heads/$topic")? != "" { fail Problem { message: "This local branch exists." } }
+            return Invocation { args: ["branch", "--track", "--", topic.clone(), tracking.clone()], evidence: "Create local $topic tracking $tracking at $oid" }
+        }
+        if topic == branch { fail Problem { message: "Cannot delete the remote branch matching this checkout." } }
+        let remote_ref = "refs/heads/$topic"
+        return Invocation { args: ["push", "--no-follow-tags", "--recurse-submodules=no", "--force-with-lease=$remote_ref:$oid", name.clone(), ":$remote_ref"],
+            evidence: "Delete $remote_ref on $endpoint\nOnly if it still points to $oid. This cannot be undone locally." }
+    }
+    if r.op == .Fetch {
+        let args: Vec<str> = ["fetch","--no-recurse-submodules","--no-auto-maintenance"]
+        let note = ""
+        if r.options is .Fetch { prune } {
+            args.push(if prune { "--prune" } else { "--no-prune" })
+            if prune { note = "Prune obsolete refs covered by this remote’s fetch refspecs.\n" }
+        }
+        args.push(name.clone())
+        return Invocation { args, evidence: "Update tracking refs from $endpoint\n${note}Working files stay in place." }
+    }
+    if branch == "" || head == "" { fail Problem { message: "Check out a local branch first." } }
+    let (_,route) = sync_target(root,branch,name)?
+    let tracked = line(root, ["rev-parse", "--revs-only", "--end-of-options", route.tracking.clone()])?
+    if (r.sync is .Some(expected) && expected != route) || ((r.sync.is_some() || r.id != "") && r.id != tracked) {
+        fail Problem { message: "The tracking branch changed. Reopen Sync." }
+    }
+    let push = r.op == .Push
+    let force_lease = push && (r.options is .Push { force_with_lease: true })
+    let pull_strategy = if r.options is .Pull { strategy } { strategy } else { lizard.core.PullStrategy.FastForward }
+    let evidence = "$endpoint\n$branch    $head\nTracking   ${route.tracking}\nServer   ${route.destination}\n"
+    if tracked != "" {
+        let from = if push { tracked.clone() } else { head.clone() }
+        let to = if push { head.clone() } else { tracked.clone() }
+        let ff = (try run(root, ["merge-base", "--is-ancestor", from.clone(), to.clone()])).is_ok()
+        if !ff && push && !force_lease {
+            fail Problem { message: "This would not be a fast-forward. Fetch and compare, or use Push with lease to overwrite the remote tip." }
+        }
+        if !ff && !push && pull_strategy == .FastForward {
+            fail Problem { message: "Cannot fast-forward. Choose Pull (Merge) or Pull (Rebase)." }
+        }
+        if force_lease && !ff {
+            evidence.push("FORCE-WITH-LEASE: Replacing remote tip $tracked with $head\n")
+        }
+        let commits = run(root, ["log", "-100", "--format=%h  %s", "$from..$to", "--"])?
+        evidence.push("Last fetched   $tracked\n$commits\n")
+        let summary = run(root, ["diff", "--stat", "--no-ext-diff", "--no-textconv", from, to, "--"])?
+        evidence.push(summary)
+    } else if !push { fail Problem { message: "Fetch first to review the remote tip." } }
+    else { evidence.push("Publish this branch if missing.") }
+    let args: Vec<str> = if push {
+        ["push", "--no-follow-tags", "--recurse-submodules=no", "--force-with-lease=${route.destination}:$tracked", name.clone(), "$head:${route.destination}"]
+    } else {
+        match pull_strategy {
+            .FastForward => ["merge", "--ff-only", "--no-overwrite-ignore", "--no-autostash", tracked.clone()]
+            .Merge => ["merge", "--no-edit", "--no-overwrite-ignore", "--no-autostash", tracked.clone()]
+            .Rebase => ["rebase", "--no-autostash", tracked.clone()]
+        }
+    }
+    Invocation { args, evidence }
+}
+
+pub fn exchange(root: str, name: str, selected: Option<lizard.core.Ref> = .None) -> lizard.core.Exchange needs { std.sys.Process, std.sys.Env, Interest } fails { Problem } {
+    let (branch, head) = identity(root)?
+    let result = lizard.core.Exchange { remote: name.clone(), branch, head }
+    if selected is .Some(ref) {
+        if ref.kind != .Local { fail Problem { message: "Choose a local branch to compare." } }
+        let scope = ref.name
+        let expected = ref.id
+        let current = line(root,["rev-parse","--revs-only","--end-of-options","refs/heads/$scope"])?
+        if !valid_oid(expected) || current != expected { fail Problem { message: "The selected branch moved. Refresh before comparing." } }
+        result.checked_out = result.branch == scope && result.head == expected
+        result.branch = scope.clone()
+        result.head = current
+    }
+    let (remote,route) = sync_target(root,result.branch,name)?
+    result.remote = move remote
+    result.route = move route
+    if result.branch == "" || result.head == "" { return result }
+    let tip = line(root, ["rev-parse", "--revs-only", "--end-of-options", result.route.tracking.clone()])?
+    if tip == "" { return result }
+    let local = result.head.clone()
+    let counts = line(root, ["rev-list", "--left-right", "--count", "$local...$tip"])?.split("\t")
+    if counts.len() != 2 { fail Problem { message: "Could not measure branch divergence." } }
+    result.tip = tip.clone()
+    result.ahead = std.num.parse_u64(counts[0]) ?? 0
+    result.behind = std.num.parse_u64(counts[1]) ?? 0
+    result.base = if result.behind == 0 { tip.clone() } else if result.ahead == 0 { local.clone() }
+        else { line(root,["merge-base",local.clone(),tip.clone()]) ?? "" }
+    for incoming in [true, false] {
+        let range = if incoming { "$local..$tip" } else { "$tip..$local" }
+        let list = history(run(root, ["log", "-z", "-60", "--topo-order", "--format=%H%x00%P%x00%an%x00%as%x00%s%x00%b", range, "--"])?)?
+        if incoming { result.incoming = move list } else { result.outgoing = move list }
+    }
+    result
+}
+
+priv fn transport_destination(root: str, name: str, push: bool) -> str needs { std.sys.Env, std.sys.Process, Interest } fails { Problem } {
+    if !run(root, ["remote"])?.lines().contains(name) { fail Problem { message: "Choose a configured remote name." } }
+    let query: Vec<str> = ["remote", "get-url", "--all"]
+    if push { query.push("--push") }
+    query.push(name.clone())
+    let url = line(root, query)?
+    let effective: Vec<str> = ["-c", "color.ui=false"]
+    for item in query { effective.push(item.clone()) }
+    if line(root, effective)? != url { fail Problem { message: "A global Git rule changes this endpoint. Review the remote configuration." } }
+    if !endpoint(url) {
+        fail Problem { message: "Use one local, SSH or credential-free HTTPS endpoint." }
+    }
+    let key = fingerprint(root, url)?
+    let host = if url.starts_with("/") { "local directory" } else if url.starts_with("git@") { url.split(":")[0].clone() } else { url.split("/")[2].clone() }
+    "$name   ·   $host   ·   endpoint $key"
+}

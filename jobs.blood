@@ -1,0 +1,294 @@
+namespace lizard
+
+pub enum Task {
+    Browse { root: str,log: bool }
+    FindIssues { project: str,words: str }
+    Brief { root: str,purpose: lizard.core.Purpose }
+    KeepKey { provider: lizard.core.Provider,key: str }
+    ForgetKey(str)
+    Ask { provider: lizard.core.Provider,text: str,message: bool }
+    Stats { root: str,span: lizard.core.Period }
+    Custom { root: str,args: Vec<str> }
+    Arrive(str)
+    Code { root: str,query: lizard.core.CodeQuery }
+    Submodule { root: str,path: str,selected: str }
+    Origins { root: str, query: lizard.core.OriginQuery }
+    CompareTips { root: str,base: str,tip: str,since: bool,reading: lizard.core.Reading }
+    Analyze { root: str,head: str,other: str,rebase: bool }
+    Branches { root: str,left: lizard.core.Ref,right: lizard.core.Ref,directed: bool }
+    Live(str)
+    Remaining { root: str,head: str }
+    Replay { root: str,head: str,other: str,reference: str }
+    Impact { root: str,first: u64,ids: Vec<str> }
+    Flow(str)
+    HookFile { root: str,event: str }
+    RuleBook { root: str,kind: lizard.core.RuleKind }
+    Lfs(str), ExportLfs(lizard.git.LfsExport)
+    Configuration(str)
+    External { root: str, path: str, side: lizard.core.Side, compare: bool }
+    Server { root: str, remote: str }, Contact { root: str, expected: lizard.core.Server }
+    GroupPreview(Vec<str>), GroupApply(Vec<lizard.core.Plan>)
+    Inbox(str), ReviewTicket(lizard.core.Ticket), Decide { request: lizard.core.Ticket, allow: bool }
+    Login, Forget(str), Account
+    ReviewRange { root: str, base: str, tip: str }
+    Discussion { root: str,project: str,number: u64,saved: bool,cursor: lizard.core.DiscussionCursor }
+    Publish { root: str, request: lizard.core.Publication }
+    Compose { root: str, proposal: lizard.core.Proposal }
+    Reviews { root: str, project: str, saved: bool }
+    Containing { root: str, id: str }
+    Exchange { root: str, name: str, selected: Option<lizard.core.Ref> }
+    Probe(str), Appearance
+    Edit { root: str, path: str }
+    Template(str)
+    Start { dest: str, source: str }
+    Tree { root: str, location: TreeLocation }
+    Scope { root: str, branch: lizard.core.Ref }
+    Page { root: str, request: lizard.core.PageQuery }
+    Load { root: str, id: str, label: str, limit: u64 }
+    Review { root: str, target: lizard.core.Target, reading: lizard.core.Reading }
+    QuickApply { root: str, head: str, branch: str, action: lizard.core.Action }
+    SaveIdentity { root: str, head: str, branch: str, name: str, email: str, pending: Option<lizard.core.Action> }
+    Prepare { root: str, head: str, branch: str, action: lizard.core.Action }
+    Apply(lizard.core.Plan)
+}
+
+pub struct Job { ticket: u64, task: Task }
+pub enum Outcome {
+    Browsed(Vec<lizard.core.RefEntry>)
+    Counted(lizard.core.Insights)
+    Issues(Vec<lizard.core.IssueHit>)
+    Briefed(lizard.core.Brief)
+    KeyKept(lizard.core.Provider)
+    KeyForgotten
+    Advised(lizard.core.Advice)
+    Ran(lizard.core.CommandRun)
+    Arrived(lizard.core.Arrival)
+    Code(lizard.core.CodeResults)
+    Submodule(lizard.core.Submodule)
+    Origins(lizard.core.OriginPage)
+    Compared { facts: lizard.core.ComparisonFacts,patch: lizard.core.Patch }
+    Analysis { head: str,other: str,rebase: bool,facts: lizard.core.TrialFacts }
+    Branches { data: lizard.core.Branches, left: str,right: str,directed: bool }
+    Live(lizard.core.Snapshot)
+    Remaining(lizard.core.Remaining)
+    Replay(Vec<lizard.core.ReplayStep>)
+    Impact { first: u64,sizes: Vec<lizard.core.Impact> }
+    Flow(lizard.core.FlowConfig)
+    HookFile(lizard.core.HookFile)
+    RuleBook(lizard.core.RuleBook)
+    Lfs(lizard.core.LfsInventory), LfsSaved, LfsReport(lizard.core.LfsReport)
+    Configuration(lizard.core.RepositorySettings)
+    External(lizard.core.Handoff)
+    Server(lizard.core.Server)
+    Group(Vec<lizard.core.Plan>)
+    Inbox(Vec<lizard.core.Ticket>)
+    DeviceCode(str), SignedIn(str), SignedOut
+    ReviewRange(lizard.core.ReviewRange)
+    Discussion(lizard.core.Discussion)
+    Published(str)
+    ComposerLink(str)
+    Reviews(Vec<lizard.core.PullRequest>)
+    Picture(Photos)
+    Containing(Vec<lizard.core.Ref>)
+    Exchange(lizard.core.Exchange)
+    Observed(str), Appearance(bool)
+    Editing(lizard.core.Resolution)
+    Template(str)
+    Tree { location: TreeLocation,items: Vec<lizard.core.Entry> }
+    Scoped { branch: lizard.core.Ref, batch: lizard.core.Slice }
+    Slice { batch: lizard.core.Slice, reset: bool }
+    Loaded { snapshot: lizard.core.Snapshot, id: str, label: str, limit: u64 }
+    Reviewed(lizard.core.Patch)
+    Prepared { plan: lizard.core.Plan, patch: lizard.core.Patch }
+    Applied(str)
+    MissingIdentity { name: str, email: str, action: lizard.core.Action }
+    Failed(str)
+}
+pub struct Reply { ticket: u64, outcome: Outcome, portraits: Vec<Portrait> = [] }
+
+priv fn dated(move s: lizard.core.Snapshot) -> lizard.core.Snapshot needs { std.sys.Clock } {
+    let day = std.sys.Clock.wall().ns/86_400_000_000_000
+    s.year = std.time.format_date(std.time.civil_from_days(day))[0..4].clone()
+    move s
+}
+
+pub fn perform(job: Job, read_only: bool) -> Reply needs { lizard.git.Interest, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Fs } {
+    let outcome: Outcome = try {
+        match job.task {
+            .Brief { root,purpose } => .Briefed(lizard.git.assist_brief(root,purpose)?)
+            .KeepKey { provider,key } => {
+                if read_only { fail lizard.git.Problem { message: "This window is read only." } }
+                lizard.git.keep_assist_key(provider.host(),key)?
+                let kept = provider.clone()
+                kept.keyed = provider.host()
+                .KeyKept(kept)
+            }
+            .ForgetKey(host) => {
+                if read_only { fail lizard.git.Problem { message: "This window is read only." } }
+                lizard.git.forget_assist_key(host)?
+                .KeyForgotten
+            }
+            .Ask { provider,text,message } => {
+                if read_only { fail lizard.git.Problem { message: "This window is read only." } }
+                .Advised(lizard.git.assist_ask(provider,text,message)?)
+            }
+            .FindIssues { project,words } => .Issues(lizard.git.find_issues(project,words)?)
+            .Stats { root,span } => .Counted(lizard.git.insights(root,span)?)
+            .Browse { root,log } => .Browsed(lizard.git.browse(root,log)?)
+            .Custom { root,args } => .Ran(lizard.git.run_custom(root,args,read_only)?)
+            .Arrive(root) => {
+                if read_only { fail lizard.git.Problem { message: "This session is read-only." } }
+                .Arrived(lizard.git.fetch_quietly(root) ?? lizard.core.Arrival { root: root.clone() })
+            }
+            .Code { root,query } => .Code(lizard.git.search_code(root,query)?)
+            .Submodule { root,path,selected } => .Submodule(lizard.git.inspect_module(root,path,selected)?)
+            .Origins { root,query } => .Origins(lizard.git.origins(root,query)?)
+            .Analyze { root,head,other,rebase } => {
+                let facts = lizard.git.trial_facts(root,head,other,rebase) ?? lizard.core.TrialFacts { unavailable: true }
+                .Analysis { head: head.clone(),other: other.clone(),rebase,facts: move facts }
+            }
+            .Branches { root,left,right,directed } => {
+                let data = try { lizard.git.branch_comparison(root,left,right,directed)? } catch {
+                    lizard.git.Problem { .. } => lizard.core.Branches { left: left.id.clone(),right: right.id.clone(),error: "No common history available for this pair." }
+                }
+                .Branches { data: move data,left: full_ref(left),right: full_ref(right),directed }
+            }
+            .Live(root) => .Live(lizard.git.load(root,"",200)?)
+            .Remaining { root,head } => .Remaining(lizard.git.remaining(root,head)?)
+            .Replay { root,head,other,reference } => .Replay(lizard.git.replay_steps(root,head,lizard.core.Request { op: .Rebase,id: other.clone(),reference: reference.clone() })?)
+            .Impact { root,first,ids } => .Impact { first,sizes: lizard.git.impact(root,ids) ?? [] }
+            .Flow(root) => .Flow(lizard.git.flow_config(root)?)
+            .HookFile { root,event } => .HookFile(lizard.git.hook_file(root,event)?)
+            .RuleBook { root,kind } => .RuleBook(lizard.git.rule_book(root,kind)?)
+            .Lfs(root) => .Lfs(lizard.git.lfs_inventory(root)?)
+            .ExportLfs(request) => { lizard.git.export_lfs(request,read_only)?; .LfsSaved }
+            .Configuration(root) => .Configuration(lizard.git.repository_settings(root)?)
+            .External { root, path, side, compare } => .External(lizard.git.handoff(root,path,side,if compare { .FileMerge } else { .Editor },read_only)?)
+            .Server { root, remote } => .Server(lizard.git.server(root,remote)?)
+            .Contact { root, expected } => {
+                if read_only { fail lizard.git.Problem { message: "Network checks require a writable session." } }
+                .Server(lizard.git.advertised(root,expected)?)
+            }
+            .GroupPreview(paths) => .Group(lizard.git.group_preview(paths)?)
+            .GroupApply(plans) => .Applied(lizard.git.apply_group(plans,read_only)?)
+            .Inbox(root) => .Inbox(lizard.git.inbox(root)?)
+            .ReviewTicket(t) => {
+                let plan = lizard.git.review_ticket(t)?
+                let patch = lizard.core.patch(plan.preview,false)
+                .Prepared { plan, patch }
+            }
+            .Decide { request, allow } => {
+                lizard.git.decide(request,if allow { .Allow } else { .Deny },read_only)?
+                .Inbox(lizard.git.inbox(request.root)?)
+            }
+            .Login => fail lizard.git.Problem { message: "Sign-in requires a desktop worker." }
+            .Account => .SignedIn(lizard.git.current_login()?)
+            .Forget(login) => {
+                if read_only { fail lizard.git.Problem { message: "This session is read-only." } }
+                lizard.git.forget_login(login)?
+                .SignedOut
+            }
+            .ReviewRange { root,base,tip } => .ReviewRange(lizard.git.review_range(root,base,tip)?)
+            .Discussion { root,project,number,saved,cursor } => {
+                if saved && read_only { fail lizard.git.Problem {message:"This session is read-only."} }
+                .Discussion(lizard.git.load_discussion(root,project,number,saved,cursor)?)
+            }
+            .Publish { root,request } => .Published(lizard.git.publish(root,request,read_only)?)
+            .Compose { root, proposal } => {
+                if read_only { fail lizard.git.Problem { message: "Open a writable session to start a pull request." } }
+                .ComposerLink(lizard.git.composer_link(root,proposal)?)
+            }
+            .Reviews { root, project, saved } => {
+                if saved && read_only { fail lizard.git.Problem { message: "This session is read-only." } }
+                .Reviews(lizard.git.review_list(root, project, saved)?)
+            }
+            .Containing { root, id } => .Containing(lizard.git.containing(root, id)?)
+            .Exchange { root, name, selected } => .Exchange(lizard.git.exchange(root, name, selected)?)
+            .Appearance => .Appearance(lizard.git.dark_appearance())
+            .Probe(root) => .Observed(lizard.git.probe(root) ?? "")
+            .Edit { root, path } => .Editing(lizard.git.editable(root, path)?)
+            .Template(path) => .Template(lizard.storage.template(path)?)
+            .Start { dest, source } => {
+                lizard.git.create(dest, source, read_only)?
+                .Loaded { snapshot: dated(lizard.git.load(dest, "", 200)?), id: "", label: "All branches", limit: 200 }
+            }
+            .Tree { root, location } => {
+                let (id,prefix) = location.current()
+                let items = lizard.git.entries(root,id,prefix,location.all)?
+                .Tree { location: location.clone(),items }
+            }
+            .Scope { root,branch } => {
+                let batch = lizard.git.page(root,lizard.core.PageQuery { scope:branch.id.clone(),limit:200 })?
+                .Scoped { branch:branch.clone(),batch }
+            }
+            .Page { root, request } => .Slice { batch: lizard.git.indexed_page(root, request, read_only)?, reset: request.skip == 0 }
+            .Load { root, id, label, limit } => .Loaded { snapshot: dated(lizard.git.load(root, id, limit)?), id: id.clone(), label: label.clone(), limit }
+            .CompareTips { root,base,tip,since,reading } => {
+                let (facts,patch) = lizard.git.compare_tips(root,base,tip,since,reading)?
+                .Compared { facts,patch }
+            }
+            .Review { root, target, reading } => {
+                if target is .Working { path,line } { .Reviewed(lizard.git.working_file(root,path,line)?) }
+                else if photos_for(root,target) is .Some(pair) { .Picture(move pair) }
+                else { .Reviewed(lizard.git.review(root, target, reading)?) }
+            }
+            .QuickApply { root, head, branch, action } => {
+                let res = try lizard.git.quick_apply(root, head, branch, action, read_only)
+                match move res {
+                    .Ok(msg) => .Applied(move msg)
+                    .Err(lizard.git.Problem { message }) => {
+                        if message.starts_with("MISSING_IDENTITY:") {
+                            let body = message[17..message.len()].clone()
+                            let rest = body.split("\x00")
+                            let name = if rest.len() > 0 { rest[0].clone() } else { "" }
+                            let email = if rest.len() > 1 { rest[1].clone() } else { "" }
+                            .MissingIdentity { name, email, action: action.clone() }
+                        } else { .Failed(message.clone()) }
+                    }
+                }
+            }
+            .SaveIdentity { root, head, branch, name, email, pending } => {
+                lizard.git.save_identity(root, name, email, read_only)?
+                if pending is .Some(action) {
+                    .Applied(lizard.git.quick_apply(root, head, branch, action, read_only)?)
+                } else { .Applied("Saved author identity") }
+            }
+            .Prepare { root, head, branch, action } => {
+                let plan = lizard.git.plan(root, head, branch, action)?
+                let patch = plan.review_patch()
+                .Prepared { plan, patch }
+            }
+            .Apply(p) => if p.ticket.is_some() { .Applied(lizard.git.execute_ticket(p,read_only)?) }
+                else if p.action is .Run(r) && r.op is .Lfs(kind) && kind.report() {
+                    .LfsReport(lizard.git.lfs_report(kind,r.value,lizard.git.execute(p,read_only)?)?)
+                } else { .Applied(lizard.git.execute(p, read_only)?) }
+        }
+    } catch { lizard.git.Problem { message } => .Failed(message.clone()) }
+    let photos: Vec<Portrait> = match outcome {
+        .Loaded { snapshot, .. } => portraits(snapshot.commits)
+        .Slice { batch, .. } | .Scoped { batch, .. } => portraits(batch.commits)
+        _ => []
+    }
+    Reply { ticket: job.ticket, outcome, portraits: photos }
+}
+
+pub fn worker(epoch: std.sync.Atomic<u64>, jobs: std.sync.Channel<Job>, replies: std.sync.Channel<Reply>, read_only: bool) needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    loop {
+        let job = try { jobs.recv()? } catch { std.sync.ChannelClosed {} => return }
+        let reply = if job.task is .Login && !read_only {
+            provide { lizard.git.Watching(epoch, job.ticket) } {
+                let outcome: Outcome = try {
+                    let challenge = lizard.git.begin_login()?
+                    let _ = replies.try_send(Reply { ticket: job.ticket, outcome: .DeviceCode(challenge.code.clone()) })
+                    .SignedIn(lizard.git.finish_login(challenge)?)
+                } catch { lizard.git.Problem { message } => .Failed(message.clone()) }
+                Reply { ticket: job.ticket, outcome }
+            }
+        } else if job.task is .ExportLfs(_) || job.task is .Apply(_) || job.task is .Custom { .. } || job.task is .QuickApply { .. } || job.task is .SaveIdentity { .. } || job.task is .GroupApply(_) || job.task is .Forget(_) || job.task is .Decide { .. } {
+            provide { lizard.git.Writing(epoch, job.ticket) } { perform(job, read_only) }
+        } else {
+            provide { lizard.git.Watching(epoch, job.ticket) } { perform(job, read_only) }
+        }
+        let _ = replies.try_send(move reply)
+    }
+}

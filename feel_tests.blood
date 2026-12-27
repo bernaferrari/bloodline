@@ -1,0 +1,113 @@
+namespace lizard
+
+test "opening and closing an overlay keeps the workspace nodes and fades the dialog out" {
+    let a = sample()
+    a.trusted_dir = "/example/.git"
+    let scene = ui.Scene.open<Msg>(4096,1440.0,860.0)
+    let sh = ui.FakeShell {}
+    let bar = ui.key("root").child("app").child("bar")
+    let _ = scene.step_with(a,mut sh,ui.OutlineText {},draw)
+    let .Some(before) = scene.rect_of(bar) else { assert false; return }
+    for form in [Form.Palette,.Branch,.Settings] {
+        if form == .Settings { a.act(.Settings) } else { a.act(.Compose(form)) }
+        scene.invalidate()
+        let _ = scene.step_with(a,mut sh,ui.OutlineText {},draw)
+        assert scene.rect_of(bar) is .Some(now) && now.y == before.y
+        assert a.overview()
+        scene.input_with(mut a,.Key { key: .Escape },draw,update)
+        let _ = scene.step_with(a,mut sh,ui.OutlineText {},draw)
+        assert a.form == .None && scene.rect_of(dialog_key()).is_none()
+    }
+}
+
+test "a confirmation keeps the open diff and cancelling reads nothing again" {
+    let a = sample()
+    a.act(.Select(0))
+    a.accept(Reply { ticket: a.ticket,outcome: .Reviewed(lizard.core.patch("open diff\n",true)) })
+    let action = lizard.core.Action.Run(lizard.core.Request { op: .DeleteBranch,value: "topic" })
+    a.prepare(action.clone())
+    let plan = lizard.core.Plan { root: "/example",head: a.repo.head.clone(),branch: "main",action,index: "",preview: "Delete topic\n",command: "git branch -d topic",dir: "/example/.git" }
+    a.accept(Reply { ticket: a.ticket,outcome: .Prepared { plan,patch: lizard.core.patch("Delete topic\n",true) } })
+    assert a.modal() && a.patch.lines[0].text == "open diff" && a.preview.lines[0].text == "Delete topic"
+    let ticket = a.ticket
+    a.pending = .None
+    a.act(.Apply)
+    assert a.plan.is_some() && a.pending.is_none()
+    a.act(.Cancel)
+    assert a.plan.is_none() && a.ticket == ticket && a.pending.is_none() && a.patch.lines[0].text == "open diff"
+}
+
+test "typing lands in a dialog on the frame it opens" {
+    let a = sample()
+    a.trusted_dir = "/example/.git"
+    let scene = ui.Scene.open<Msg>(4096,1440.0,860.0)
+    let sh = ui.FakeShell {}
+    let _ = scene.step_with(a,mut sh,ui.OutlineText {},draw)
+    scene.input_with(mut a,.Key { key: .Char { ch: 'k' },mods: ui.Mods { cmd: true } },draw,update)
+    let _ = scene.step_with(a,mut sh,ui.OutlineText {},draw)
+    scene.input_with(mut a,.Commit { text: "create branch" },draw,update)
+    let _ = scene.step_with(a,mut sh,ui.OutlineText {},draw)
+    scene.input_with(mut a,.Key { key: .Enter },draw,update)
+    let _ = scene.step_with(a,mut sh,ui.OutlineText {},draw)
+    assert a.form == .Branch && scene.focused() == draft_key(a)
+    scene.input_with(mut a,.Commit { text: "topic" },draw,update)
+    assert a.draft == "topic"
+}
+
+test "a result leaves by itself while a problem and an offer wait" {
+    let a = sample()
+    a.notice = "Completed   git switch topic"
+    assert a.has_toast() && !a.age_toast(2) && a.age_toast(6) && a.notice == ""
+    a.notice = "Choose a second commit to compare"
+    assert !a.has_toast()
+    a.notice = "Completed   git stash drop"
+    a.dropped_stash_id = "abc"
+    assert a.has_toast() && !a.age_toast(60)
+    a.dropped_stash_id = ""
+    a.error = "Could not switch"
+    assert a.has_toast() && !a.age_toast(60) && a.error != ""
+}
+
+test "a branch name Git refuses stays in the dialog to be corrected" {
+    let a = sample()
+    a.act(.Compose(.Branch))
+    a.act(.Edit("main"))
+    a.act(.Prepare)
+    assert a.pending is .Some(job) && job.task is .QuickApply { action: .Branch { name,.. },.. } && name == "main"
+    a.accept(Reply { ticket: a.ticket,outcome: .Failed("a branch named 'main' already exists") })
+    assert a.form == .Branch && a.draft == "main" && a.modal() && a.has_toast() && !a.writing
+}
+
+// Milliseconds of screen time, at 120 frames a second, until nothing moves.
+priv fn settle(mut a: App, mut scene: ui.Scene<Msg>, mut sh: ui.FakeShell, mut now: u64) -> u64 {
+    let start = now
+    while now-start < 3_000_000_000 {
+        now += 8_333_333
+        scene.input_with(mut a,.Tick { now_ns: now },draw,update)
+        let _ = scene.step_with(a,mut sh,ui.OutlineText {},draw)
+        if !scene.wants_frame_now() { break }
+    }
+    (now-start)/1_000_000
+}
+priv fn dialog_motion(pref: ui.MotionPref) -> (u64,u64) {
+    let a = sample()
+    let scene = ui.Scene.open<Msg>(4096,1440.0,860.0)
+    let sh = ui.FakeShell {}
+    let now: u64 = 1_000_000_000
+    scene.prefer(pref)
+    let _ = settle(mut a,mut scene,mut sh,mut now)
+    a.act(.Compose(.Branch))
+    scene.invalidate()
+    let opening = settle(mut a,mut scene,mut sh,mut now)
+    a.act(.Cancel)
+    scene.invalidate()
+    (opening,settle(mut a,mut scene,mut sh,mut now))
+}
+
+test "a dialog eases in and out, and motion can be switched off" {
+    let (opening,closing) = dialog_motion(.Full)
+    assert opening > 60 && opening < 700
+    assert closing > 60 && closing < 700
+    let (calm,quiet) = dialog_motion(.Instant)
+    assert calm < 40 && quiet < 40
+}

@@ -1,0 +1,82 @@
+namespace lizard
+
+test "history selection by keyboard shows one toolbar and hands off to the cherry planner" {
+    let a = orbit_demo()
+    a.repo.branch = "main"
+    a.read_only = false
+    a.select(1)
+    let scene = ui.Scene.open<Msg>(4096,1120.0,660.0)
+    let sh = ui.FakeShell {}
+    let _ = scene.step_with(a,mut sh,ui.OutlineText {},draw)
+    scene.input_with(mut a,.Key { key: .Space },draw,update)
+    assert a.marks.len() == 1
+    let _ = scene.step_with(a,mut sh,ui.OutlineText {},draw)
+    scene.input_with(mut a,.Key { key: .Down },draw,update)
+    let _ = scene.step_with(a,mut sh,ui.OutlineText {},draw)
+    scene.input_with(mut a,.Key { key: .Space },draw,update)
+    assert a.marks.len() == 2 && a.marks[0].id == "a" && a.marks[1].id == "x"
+    let _ = scene.step_with(a,mut sh,ui.OutlineText {},draw)
+    scene.input_with(mut a,.Key { key: .Char { ch: 'c' },mods: ui.Mods { cmd: true } },draw,update)
+    assert a.copy == "a\nx"
+    let path = ui.key("root").child("app").child("body").child("listing").child("timeline").child("labels")
+    let .Some(pick) = scene.rect_of(path.child("pick")) else { assert false; return }
+    scene.input_with(mut a,.Down { x: pick.x+12.0,y: pick.y+10.0 },draw,update)
+    scene.input_with(mut a,.Up { x: pick.x+12.0,y: pick.y+10.0 },draw,update)
+    assert a.marks.is_empty() && a.choosing_pick() && a.picks.len() == 2
+    assert a.picks[0].id == "a" && a.picks[1].id == "x" && a.plan.is_none() && !a.writing
+}
+
+test "history selection range follows rows, compares oldest first and pins by object" {
+    let a = orbit_demo()
+    a.read_only = false
+    a.select(2)
+    a.act(.Mark(4,"root",true))
+    assert a.marks.len() == 3 && a.marks[0].id == "root"
+    a.act(.Mark(3,"b",false))
+    a.act(.Selection(.Pin))
+    assert a.workspace.bookmarks.len() == 2 && a.workspace.bookmarks[0].id == "a"
+    assert a.marks.is_empty() && a.dirty
+    a.act(.Mark(2,"a",false))
+    a.act(.Mark(4,"root",false))
+    a.act(.Selection(.Compare))
+    assert a.marks.is_empty() && a.inspecting && a.target is .Some(.Pair { base: "root",tip: "a" })
+}
+
+test "history selection rejects stale rows and merge batches and clears on escape and filters" {
+    let a = orbit_demo()
+    a.read_only = false
+    a.act(.Mark(0,"wrong",false))
+    assert a.marks.is_empty()
+    a.act(.Mark(1,"x",true))
+    a.act(.Selection(.Pick))
+    assert !a.choosing_pick() && a.marks.len() == 2 && a.error != ""
+    a.act(.Cancel)
+    assert a.marks.is_empty() && a.overview()
+    a.act(.Mark(1,"x",false))
+    a.act(.Mark(2,"a",false))
+    a.rows.swap(1,2)
+    a.act(.Selection(.Pick))
+    assert a.marks.is_empty() && !a.choosing_pick() && !a.writing
+    a.act(.Mark(2,"x",false))
+    a.act(.Search("author:Ali"))
+    assert a.marks.is_empty()
+}
+
+test "history selection handles modified clicks and plain clicks still open details" {
+    let a = orbit_demo()
+    let scene = ui.Scene.open<Msg>(4096,1120.0,660.0)
+    let sh = ui.FakeShell {}
+    let list = ui.key("root").child("app").child("body").child("listing").child("timeline").child("list")
+    for i in 0..3u64 {
+        let _ = scene.step_with(a,mut sh,ui.OutlineText {},draw)
+        let .Some(cell) = scene.rect_of(list.index(if i == 0 { 1 } else { 3 }).child("message")) else { assert false; return }
+        let mods = ui.engine.mac_mod_bits(ui.Mods { cmd: i == 0,shift: i == 1 })
+        for kind in [ui.engine.EV_DOWN,ui.engine.EV_UP] {
+            let event = ui.engine.HostEvent { kind,mods,a: ((cell.x+12.0)*16.0).to_i32(),b: ((cell.y+12.0)*16.0).to_i32(),t_ns: 10*i+kind.to_u64() }
+            assert ui.engine.dispatch_host_event_with(event,mut scene,mut a,draw,update)
+        }
+        if i == 0 { assert a.overview() && a.marks.len() == 1 && a.marked(1) }
+        if i == 1 { assert a.overview() && a.marks.len() == 3 && a.marked(2) && a.marked(3) }
+    }
+    assert a.marks.is_empty() && a.inspecting && a.oid() == "b"
+}

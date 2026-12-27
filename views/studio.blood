@@ -1,0 +1,157 @@
+namespace lizard
+
+priv fn branch_name(mut v: ui.View<Msg>, key: str, name: str, ink: u32, width: f32) {
+    v.row(key,ui.Box { w: .Hug,gap: 6.0,align: .Center }) { mut v =>
+        if std.os.target_os() == 1 { v.icon_styled("branch","arrow.triangle.branch",ui.Size { w: 14.0,h: 14.0 },ui.IconSpec {},font(mut v,13.0,ink,ui.FACE_MEDIUM)) }
+        txt(mut v,"label",fit(mut v,name,width,13.0,ui.FACE_MEDIUM),13.0,ink)
+    }
+}
+
+priv fn studio(a: App, mut v: ui.View<Msg>, available: f32) {
+    let s = a.studio
+    let width = if s.editing { std.num.min(874.0f32,available-62.0) } else { available-48.0 }
+    let sheet = if s.editing { v.style(ui.Style { radius: 17.0,bg: .Some(color(PANEL)),border: .Some(color(BUTTON_HOVER)),border_w: 1.0 }) } else { surface(mut v,NAV) }
+    v.col("studio",ui.Box { h: .Fill,align: .Center,justify: .Center,style: surface(mut v,NAV) }) { mut v =>
+        v.col("sheet",ui.Box { w: .Fixed(width+48.0),h: if s.editing { .Hug } else { .Fill },gap: 14.0,pad: ui.Insets.all(24.0),style: sheet }) { mut v =>
+            v.row("heading",ui.Box { align: .Center,gap: 12.0 }) { mut v =>
+                v.text("title",if s.folds.is_some() { "Autosquash" } else if s.todo_stamp != "" { "Remaining commits" } else if s.editing { "Rebase studio" } else { "Merge or rebase" },font(mut v,20.0,INK,ui.FACE_SEMIBOLD))
+                v.describe_heading()
+                if a.read_only { badge(mut v,"ro","Preview only",GOLD) }
+                v.space()
+                if s.editing && s.folds.is_none() {
+                    if !s.history.undo.is_empty() { tool(mut v,"undo","arrow.uturn.backward","Undo",.Join(.DraftUndo(false))) }
+                    if !s.history.redo.is_empty() { tool(mut v,"redo","arrow.uturn.forward","Redo",.Join(.DraftUndo(true))) }
+                    if s.steps!=s.original { quiet(mut v,"restore","Reset edits",.Join(.Restore)) }
+                }
+                quiet(mut v,"close",if s.editing { "Back" } else { "Cancel" },.Cancel)
+            }
+            if s.todo_stamp != "" {
+                v.row("paused",ui.Box { gap: 10.0,align: .Center }) { mut v =>
+                    branch_name(mut v,"branch",s.todo_branch,ACCENT,width-420.0)
+                    badge(mut v,"status","Paused at ${lizard.core.short(a.repo.head)}",GOLD)
+                    txt(mut v,"hint","Saving keeps the rebase paused.",12.5,SOFT)
+                }
+                edit_steps(a,mut v,width)
+                return
+            }
+            if !eligible(a,s.peer) || a.repo.branch == "" {
+                txt(mut v,"empty",if a.repo.branch == "" { "Check out a local branch to integrate changes." } else { "Create or fetch a second branch to compare histories." },14.0,SOFT)
+                return
+            }
+            let (dest,other) = a.pair(s.choice == 1)
+            let switch = dest.name != a.repo.branch
+            v.row("peer",ui.Box { gap: 10.0,align: .Center }) { mut v =>
+                let limit = (width-if s.editing { 135.0f32 } else { 608.0f32 })*0.5
+                let pick_dest = s.directed() && full_ref(dest) == full_ref(a.repo.refs[s.peer])
+                if !s.editing && pick_dest { branch_trigger(mut v,"dest",dest.name,ACCENT,limit-22.0) }
+                else { branch_name(mut v,"dest",dest.name,ACCENT,limit) }
+                if !s.editing && other.kind == .Local {
+                    tool(mut v,"switch","arrow.left.arrow.right","Reverse direction",.Join(.Reverse))
+                } else { txt(mut v,"onto",if s.choice == 1 { "onto" } else { "with" },12.5,DIM) }
+                if !s.editing && !pick_dest { branch_trigger(mut v,"peer",other.name,0x62d5b8,limit-22.0) }
+                else { branch_name(mut v,"peer",other.name,0x62d5b8,limit) }
+                if !s.editing {
+                    if s.trees.counts.len() == 2 {
+                        let reverse = s.directed() && s.choice == 1
+                        let local = if reverse { s.trees.counts[1] } else { s.trees.counts[0] }
+                        let incoming = if reverse { s.trees.counts[0] } else { s.trees.counts[1] }
+                        txt(mut v,"counts","$local local   ·   $incoming incoming",12.5,SOFT)
+                    }
+                    button(mut v,"prev","↑",.Join(.Cycle(false)),false)
+                    v.describe(0,"Previous branch")
+                    button(mut v,"next","↓",.Join(.Cycle(true)),false)
+                    v.describe(0,"Next branch")
+                    v.space()
+                    if s.pin != "" { button(mut v,"clear","Tracking ${lizard.core.short(s.pin)}   ×",.PinBranch(""),false) }
+                    else if width>=1120.0 { txt(mut v,"guide","Select a commit to follow it across histories.",12.5,DIM) }
+                }
+            }
+            if s.editing { edit_steps(a,mut v,width); return }
+            v.row("strategies",ui.Box { h: .Fill,gap: 14.0 }) { mut v =>
+                let card = (width-28.0)/3.0
+                live_history(a,mut v,card)
+                result_column(a,mut v,card,false)
+                result_column(a,mut v,card,true)
+            }
+            v.row("modes",ui.Box { gap: 7.0,align: .Center }) { mut v =>
+                if s.choice == 1 {
+                    if !switch { button(mut v,"edit","Edit commits…",.Join(.Edit),false) }
+                    txt(mut v,"about",if switch { "Switch branches before editing the replay." } else { "Reorder, reword, squash, fix up or drop commits." },12.5,SOFT)
+                } else {
+                    for i in [0u64,2u64,3u64,4u64] {
+                        let name = match i { 0 => "Automatic",2 => "Fast-forward only",3 => "Merge commit",_ => "Squash" }
+                        toggle(mut v,"mode$i",name,.Join(.Choice(i)),s.choice == i)
+                    }
+                    if !switch && s.trees.counts.len()==2 && s.trees.counts[1]>0 && (s.choice==3 || (s.choice==0 && s.trees.counts[0]>0)) {
+                        if s.typing {
+                            let st = v.style(ui.Style { radius: 7.0,bg: .Some(color(BG)),border_w: 1.0,border: .Some(color(ACCENT)),color: .Some(color(if s.join_message == "" { DIM } else { INK })),caret_ink: .Some(color(ACCENT)),font: ui.Font.sized(13.0,ui.FACE_MEDIUM),pad: ui.Insets.xy(10.0,5.0) })
+                            v.field("subject","Merge commit subject",s.join_message,ui.FieldSpec { w: .Fill,h: .Fixed(29.0),style: st }) { move value => .JoinSubject(move value) }
+                            quiet(mut v,"reset","Reset",.Cancel)
+                        } else {
+                            v.space()
+                            button(mut v,"message",if s.join_message == "" { "Write merge message…" } else { "Edit merge message…" },.ComposeJoin,false)
+                        }
+                    }
+                }
+            }
+            rule(mut v,"divider",false)
+            v.row("effect",ui.Box { gap: 10.0,align: .Center }) { mut v =>
+                let both = if s.trees.join_facts is .Some(m) && s.trees.replay_facts is .Some(r) && m.tree != "" && r.tree != "" && s.trees.counts.len()==2 && s.trees.counts[1]>0 && s.trees.counts[0]>0 {
+                    if m.tree == r.tree { "Same files either way. Merge keeps the original commits. Rebase rewrites them." }
+                    else { "The resulting files differ. Review each diff before choosing." }
+                } else { "" }
+                let label = if switch && a.read_only { "Open a writable window to switch branches." }
+                    else if switch { "Switch to ${dest.name} first. Review each step separately." }
+                    else if s.choice == 4 { "Stages changes on ${dest.name} without committing." }
+                    else if a.repo.changes.len()>0 { "Comparing committed changes only. Clean the checkout before applying." }
+                    else if (s.choice == 0 || s.choice == 1 || s.choice == 3) && both != "" { both.clone() }
+                    else if s.choice == 1 { "Review the replay on ${dest.name} and check for conflicts." }
+                    else { "Review changes to ${dest.name} and check for conflicts." }
+                txt(mut v,"label",fit(mut v,label,width-175.0,13.0,ui.FACE_MEDIUM),13.0,if switch { GOLD } else { SOFT })
+                v.space()
+                if !(switch && a.read_only) {
+                    let text = if a.busy { "Preparing…" } else if switch { "Review switch  ↵" } else if s.choice == 1 { "Preview rebase  ↵" } else { "Preview merge  ↵" }
+                    button(mut v,"preview",text,.Join(.Preview),true)
+                }
+            }
+        }
+    }
+}
+
+priv fn recovery_bar(a: App, mut v: ui.View<Msg>, w: f32) {
+    let rebase = a.repo.session == "rebase-merge"
+    let count = a.repo.count(.Conflict)
+    let cherry = a.repo.session == "CHERRY_PICK_HEAD"
+    let title = if rebase { "Rebase" } else if cherry { "Cherry-pick" } else { "Merge" }
+    let final_step = a.repo.rebase_progress is .Some(p) && p.step == p.total
+    v.col("session",ui.Box { h: .Fixed(a.recovery_height()),gap: 10.0,pad: ui.Insets.xy(14.0,12.0),style: surface(mut v,PANEL) }) { mut v =>
+        v.row("progress",ui.Box { align: .Center,gap: 9.0 }) { mut v =>
+            if a.repo.rebase_progress is .Some(p) {
+                txt(mut v,"title",if a.repo.editing_step { "Editing commit" } else if a.repo.paused { "Rebase paused" } else { "Rebasing" },14.0,INK)
+                if w >= 375.0 { badge(mut v,"step","Step ${p.step} of ${p.total}",ACCENT) }
+            } else { txt(mut v,"title",if rebase && a.repo.paused { "Rebase paused" } else { "$title in progress" },14.0,INK) }
+            if count > 0 { badge(mut v,"pending",if count == 1 { "1 conflict" } else { "$count conflicts" },GOLD) }
+            else if rebase && a.repo.paused && !final_step && !a.busy && a.plan.is_none() {
+                v.space()
+                quiet(mut v,"todo",if a.read_only { "View remaining…" } else { "Edit remaining…" },.Choose(.EditTodo))
+            } else if !a.repo.paused { badge(mut v,"ready","No conflicts",GREEN) }
+        }
+        if a.repo.rebase_progress is .Some(p) {
+            let prefix = if w < 375.0 { "${p.step}/${p.total}   ·   " } else { "" }
+            txt(mut v,"current",fit(mut v,"$prefix${p.branch} onto ${p.onto}   ·   ${p.subject}",w-28.0,12.5,ui.FACE_MEDIUM),12.5,SOFT)
+        }
+        v.row("controls",ui.Box { align: .Center,gap: 8.0 }) { mut v =>
+            if a.read_only { txt(mut v,"readonly","Open a writable window to continue.",12.0,SOFT) }
+            else if a.plan.is_some() || a.editor.is_some() || a.busy { txt(mut v,"review","Review the current step.",12.5,SOFT) }
+            else {
+                if count == 0 {
+                    if a.repo.editing_step { button(mut v,"amend","Amend…",.Choose(.AmendStep),true) }
+                    button(mut v,"resume",if a.repo.editing_step { "Continue…" } else if rebase && final_step { "Finish rebase…" } else if rebase { "Continue rebase…" } else if cherry { "Continue pick…" } else { "Finish merge…" },.Choose(if rebase { .ContinueRebase } else if cherry { .ContinuePick } else { .ContinueMerge }),!a.repo.editing_step)
+                } else { txt(mut v,"hint","Resolve and stage each file.",12.0,SOFT) }
+                v.space()
+                button(mut v,"abort","Abort…",.Choose(if rebase { .AbortRebase } else if cherry { .AbortPick } else { .AbortMerge }),false)
+            }
+        }
+    }
+    rule(mut v,"session-end",false)
+}

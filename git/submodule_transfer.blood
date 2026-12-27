@@ -1,0 +1,209 @@
+namespace lizard.git
+
+// Only explicitly reviewed HTTPS endpoints may be contacted. Start with the
+// inspection environment, so repository hooks and inherited Git settings,
+// proxy credentials and user helpers cannot run during nested operations.
+priv fn module_command(root: str,args: Vec<str>,network: bool) -> std.sys.Command needs { std.sys.Env } {
+    let cmd=command(root,["--no-replace-objects"],.None)
+    let env=std.mem.replace(mut cmd.env,.None) ?? []
+    env.push(if network { "GIT_ALLOW_PROTOCOL=https" } else { "GIT_ALLOW_PROTOCOL=" })
+    env.push("GIT_TEMPLATE_DIR=")
+    env.push("GIT_NO_REPLACE_OBJECTS=1")
+    cmd.env=.Some(move env)
+    for option in ["http.followRedirects=false","http.sslVerify=true","submodule.recurse=false","fetch.recurseSubmodules=false",
+        "transfer.fsckObjects=true","credential.helper=","credential.interactive=false","core.askPass=","submodule.fetchJobs=1"] {
+        cmd.args.push("-c")
+        cmd.args.push(option.clone())
+    }
+    for arg in args { cmd.args.push(arg.clone()) }
+    if network { cmd.timeout_ns=120_000_000_000 }
+    cmd
+}
+
+priv fn perform_module_command(cmd: std.sys.Command,network: bool) needs { std.sys.Process,Interest } fails { Problem } {
+    if network && !Interest.transport() { fail Problem {message:"Transfer cancelled."} }
+    if (try collect(cmd,"Submodule", "",network,false,false)).is_err() {
+        let text=if network { "Transfer stopped. Verify access to the public HTTPS source and inspect the checkout before retrying." }
+            else { "Git stopped removal. Check local work and the parent index before retrying." }
+        fail Problem {message:text}
+    }
+}
+
+priv fn module_policy(root: str) needs { std.sys.Env,std.sys.Process,Interest } fails { Problem } {
+    screen_filters(root)?
+    for key in run(root,["config","--null","--name-only","--includes","--list"])?.split("\x00") {
+        let k=std.text.lower(key)
+        if k.starts_with("url.") || k.starts_with("include.") || k.starts_with("includeif.") ||
+            k.starts_with("credential.") || k.starts_with("http.") || k.starts_with("protocol.") ||
+            k.starts_with("remote.") && (k.ends_with(".proxy") || k.ends_with(".vcs") || k.ends_with(".uploadpack")) ||
+            k.starts_with("submodule.") && (k.ends_with(".branch") || k.ends_with(".update")) ||
+            k=="core.askpass" || k=="core.sparsecheckout" || k=="core.gitproxy" {
+            fail Problem {message:"Review local Git overrides outside Bloodline before managing this submodule."}
+        }
+    }
+}
+
+priv fn module_topic(child: str,configured: str,parent: str) -> str needs { std.sys.Env,std.sys.Process,Interest } fails { Problem } {
+    let bad=Problem {message:"Cannot verify a tracking branch for this submodule."}
+    let branch=configured.clone()
+    if branch=="." { branch=line(parent,["branch","--show-current"])? }
+    else if branch=="" {
+        let head=line(child,["symbolic-ref","-q","refs/remotes/origin/HEAD"])?
+        if !head.starts_with("refs/remotes/origin/") { fail bad }
+        branch=head[20..head.len()].clone()
+    }
+    if branch=="" || branch=="HEAD" || branch.starts_with("-") { fail bad }
+    let _=run(child,["check-ref-format","refs/heads/$branch"])?
+    move branch
+}
+
+priv fn module_name(path: str) -> bool {
+    if path=="" || path.starts_with("-") || path.contains("\\") || path.contains(":") || path.len()>512 { return false }
+    for part in path.split("/") {
+        if part=="" || part.trim()!=part || part.starts_with(".") || part.ends_with(".") || part.starts_with("-") { return false }
+        for c in part.chars() {
+            if !(c>='a' && c<='z') && !(c>='A' && c<='Z') && !(c>='0' && c<='9') && c!='-' && c!='_' && c!='.' && c!=' ' { return false }
+        }
+    }
+    true
+}
+
+// Check every ancestor even when the final component doesn't exist. Never
+// reuse stale .git/modules content or a linked destination on clone/add.
+priv fn vacant_module(base: str,relative: str,empty_ok: bool) needs { std.sys.Fs } fails { Problem } {
+    let bad=Problem {message:"Choose an unused physical path. Existing files or cached submodule data require review in Git."}
+    if !module_name(relative) { fail bad }
+    let full=base.clone()
+    for part in relative.split("/") {
+        full=std.path.join(full,part)
+        let st=try { std.sys.Fs.lstat(full)? } catch {
+            std.sys.IoError {kind:.NotFound,..} => return
+            std.sys.IoError {..} => fail bad
+        }
+        if st.kind!=.Dir || (std.sys.Fs.resolve(full) ?? "")!=full { fail bad }
+    }
+    if !empty_ok || !(std.sys.Fs.list(full) ?? fail bad).is_empty() { fail bad }
+}
+
+priv fn module_add(root: str,r: lizard.core.Request) -> Invocation needs { std.sys.Env,std.sys.Process,std.sys.Fs,Interest } fails { Problem } {
+    let bad=Problem {message:"Choose a new relative path and a public HTTPS Git URL without credentials."}
+    let .Some(input)=r.module else { fail bad }
+    let path=r.value
+    if path!=input.path || !module_name(path) || !module_url(input.url) || r.id!="" { fail bad }
+    module_policy(root)?
+    let (common,_)=locations(root)?
+    vacant_module(root,path,false)?
+    vacant_module(common,"modules/$path",false)?
+    if run(root,["ls-files","--stage","-z","--",path.clone()])?!="" { fail bad }
+    let inspect=command(root,["check-ignore","--no-index","--",path.clone()],.None)
+    let filtered: Vec<str>=[]
+    for arg in inspect.args { if arg!="--literal-pathspecs" { filtered.push(arg.clone()) } }
+    inspect.args=move filtered
+    if collect(inspect,"Check submodule path","",false,false,true)?.len()!=0 { fail Problem {message:"This submodule path is ignored."} }
+    let (_,head)=identity(root)?
+    if head!="" && run(root,["ls-tree","-z","HEAD","--",path.clone()])?!="" { fail bad }
+    let file=std.path.join(root,".gitmodules")
+    regular_or_missing(file)?
+    let tracked=run(root,["ls-files","--stage","-z","--",".gitmodules"])?
+    if std.sys.Fs.exists(file) ?? true {
+        let st=std.sys.Fs.lstat(file) ?? fail bad
+        if !tracked.starts_with("100") || st.len>262144 { fail bad }
+        let content=std.sys.Fs.read_text(file) ?? fail bad
+        if content!=run(root,["show","HEAD:.gitmodules"])? || content!=run(root,["show",":.gitmodules"])? { fail bad }
+        for row in run(root,["config","--file=.gitmodules","--no-includes","--null","--list"])?.split("\x00") {
+            if row=="" { continue }
+            if !row.starts_with("submodule.") || row.starts_with("submodule.$path.") || row.ends_with(".path\n$path") { fail bad }
+        }
+    } else if tracked!="" || (head!="" && run(root,["ls-tree","-z","HEAD","--",".gitmodules"])?!="") { fail bad }
+    for key in run(root,["config","--null","--name-only","--list"])?.split("\x00") {
+        if key.starts_with("submodule.$path.") { fail bad }
+    }
+    let args: Vec<str>=["submodule","add"]
+    let branch=input.branch
+    if branch!="" {
+        if branch.starts_with("-") || branch=="HEAD" || branch.contains("\x00") { fail bad }
+        let _=run(root,["check-ref-format","refs/heads/$branch"])?
+        args.push("-b")
+        args.push(branch.clone())
+    }
+    args.push("--")
+    args.push(input.url.clone())
+    args.push(path.clone())
+    let target=if branch=="" { "Remote default" } else { branch.clone() }
+    Invocation { args,module_stamp:module_stamp(root,common)?,
+        evidence:"Add   $path\nSource   ${input.url}\nBranch   $target\n\nDownload the branch tip at execution time. Stage .gitmodules and the new pin. Review the fetched commit in Changes before committing.\nNo credentials, hooks or nested downloads." }
+}
+
+priv fn module_download(m: lizard.core.Submodule,op: lizard.core.Operation) -> Invocation needs { std.sys.Env,std.sys.Process,std.sys.Fs,Interest } fails { Problem } {
+    let bad=Problem {message:"Check the registered URL and submodule path. Synchronize URL changes first."}
+    let path=m.path
+    let source=module_source(m.root,path)?
+    if !module_name(path) || !module_name(source.name) || !source.registered || source.url!=source.previous || m.sync_origin { fail bad }
+    let (common,_)=locations(m.root)?
+    module_policy(m.root)?
+    let stamp=module_stamp(m.root,common)?
+    if op==.CloneModule {
+        if m.status!=.Missing { fail bad }
+        vacant_module(m.root,path,true)?
+        vacant_module(common,"modules/${source.name}",false)?
+        return Invocation { args:["submodule","update","--checkout","--no-recommend-shallow","--",path.clone()],module_stamp:stamp,
+            evidence:"Clone   $path\nSource   ${source.url}\nPin   ${m.indexed}\n\nPopulate this path at the indexed commit. The parent index stays unchanged.\nNo credentials, hooks or nested downloads." }
+    }
+    if m.status!=.Ready || m.topic=="" { fail bad }
+    let child=std.path.join(m.root,path)
+    let admin=module_admin(m.root,child)?
+    module_policy(child)?
+    check_idle(child)?
+    let refname="refs/remotes/origin/${m.topic}"
+    if (try line(child,["symbolic-ref","-q",refname.clone()])).is_ok() { fail bad }
+    let current=if m.remote_tip=="" { "Not fetched" } else { m.remote_tip.clone() }
+    Invocation { args:["-C",path.clone(),"fetch","--atomic","--no-tags","--no-prune","--no-write-fetch-head","--no-recurse-submodules","--no-auto-maintenance","--",source.url.clone(),"refs/heads/${m.topic}:$refname"],
+        module_stamp:"$stamp/${module_stamp(child,admin)?}",
+        evidence:"Fetch   origin/${m.topic}  ·  $path\nSource   ${source.url}\nCurrent   $current\n\nUpdate this tracking branch only. Review its new commit separately before switching the checkout. No credentials or nested downloads." }
+}
+
+priv fn verify_module_result(root: str,r: lizard.core.Request) needs { std.sys.Env,std.sys.Process,std.sys.Fs,Interest } fails { Problem } {
+    let bad=Problem {message:"Git finished but the expected submodule state could not be confirmed. Inspect Changes before retrying."}
+    if r.op==.RemoveModule {
+        if gitlink(root,r.value,true)?!="" { fail bad }
+        return
+    }
+    let m=inspect_module(root,r.value,"")?
+    if m.status!=.Ready { fail bad }
+    if r.op==.CloneModule && (m.checkout!=r.id || m.indexed!=r.id) { fail bad }
+    if r.op==.AddModule {
+        let .Some(input)=r.module else { fail bad }
+        if m.checkout!=m.indexed || !valid_oid(m.indexed) || (input.branch!="" && m.branch!=input.branch) ||
+            direct_url(std.path.join(root,m.path),"remote.origin.url")?!=input.url ||
+            line(root,["config","--no-includes","--blob=:.gitmodules","--get","submodule.${m.path}.url"])?!=input.url { fail bad }
+    }
+    if r.op==.FetchModule && !valid_oid(m.remote_tip) { fail bad }
+}
+
+// Never deinit first or force a removal. An unforced git rm checks the
+// worktree again and leaves the module's Git directory and refs intact.
+priv fn module_remove(m: lizard.core.Submodule) -> Invocation needs { std.sys.Env,std.sys.Process,std.sys.Fs,Interest } fails { Problem } {
+    let bad=Problem {message:"Remove only a clean, fully populated submodule matching HEAD and the staged pin. Preserve local work first."}
+    if !m.can_remove || !module_name(m.path) || m.checkout=="" { fail bad }
+    let source=module_source(m.root,m.path)?
+    let child=std.path.join(m.root,m.path)
+    let (common,_)=locations(m.root)?
+    let admin=module_admin(m.root,child)?
+    if !module_name(source.name) || admin!="$common/modules/${source.name}" { fail bad }
+    module_policy(m.root)?
+    module_policy(child)?
+    check_idle(child)?
+    if timeline(admin)?.pending { fail bad }
+    for row in run(child,["ls-files","-v","-z"])?.split("\x00") {
+        if row!="" && !row.starts_with("H ") { fail bad }
+    }
+    for row in run(child,["ls-files","--stage","-z"])?.split("\x00") {
+        if row.starts_with("160000 ") { fail Problem {message:"Manage nested submodule removal in Git."} }
+    }
+    clean(child,true)?
+    let args: Vec<str>=["rm","--",m.path.clone()]
+    let check=module_command(m.root,["rm","--dry-run","--",m.path.clone()],false)
+    let _=collect(check,"Verify submodule removal","",false,false,false)?
+    Invocation { args,module_stamp:"${module_stamp(m.root,common)?}/${module_stamp(child,admin)?}",
+        evidence:"Remove   ${m.path}\nPinned commit   ${m.checkout}\n\nDelete the clean working directory. Stage the gitlink removal and .gitmodules change. The module’s Git data and local registration stay in the parent Git directory.\nThis does not delete the remote repository." }
+}

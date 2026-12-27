@@ -1,0 +1,91 @@
+namespace lizard.cli
+
+// Context groups have a different wire shape and conflict grouping from
+// status. Both projections share one porcelain decoder.
+@derive(std.Json) priv struct ContextFile {
+    kind: str, status: str, indexStatus: str, workTreeStatus: str, path: str, originalPath: Option<str>
+}
+@derive(std.Json) priv struct Upstream { remote: str, branch: str }
+@derive(std.Json,Copy) priv struct Observation { lastFetchedAt: Option<f64> = .None, lastFetchedAgeMs: Option<f64> = .None }
+@derive(std.Json) priv struct CurrentOperation { kind: Option<str> = .None }
+
+priv fn config_value(root: str, key: str) -> str needs { std.sys.Env, std.sys.Process, lizard.git.Interest } {
+    (lizard.git.line(root,["config","--get",key.clone()]) ?? "").trim()
+}
+
+priv fn no_push(reason: str, message: str) -> str {
+    "{\"ok\":false,\"reason\":${std.json.encode(reason)},\"message\":${std.json.encode(message)}}"
+}
+
+priv fn publish(root: str, branch: str) -> str needs { std.sys.Env, std.sys.Process, lizard.git.Interest } fails { lizard.git.Problem } {
+    if branch == "" || branch == "HEAD" || branch.starts_with("(") { return no_push("no-branch","Checkout a branch before publishing.") }
+    let remotes = lizard.git.run(root,["remote"])?.lines()
+    let remote = config_value(root,"branch.$branch.pushRemote")
+    if remote == "" { remote = config_value(root,"remote.pushDefault") }
+    if remote == "" { remote = config_value(root,"branch.$branch.remote") }
+    if remote == "" && remotes.len() == 1 { remote = remotes[0].clone() }
+    if remote == "" {
+        if remotes.is_empty() { return no_push("no-remote","This repository has no remotes. Add a publish remote before pushing.") }
+        return no_push("unknown-remote","Choose a publish destination. This branch has no pushRemote, remote.pushDefault, or branch remote, and more than one remote exists.")
+    }
+    if !remotes.contains(remote) { return no_push("unknown-remote","Configured publish remote “$remote” is not one of this repository’s remotes.") }
+    if config_value(root,"remote.$remote.push") != "" {
+        return no_push("ambiguous-refspec","Remote “$remote” has a configured push refspec. Choose an explicit destination instead of guessing.")
+    }
+    let policy = std.text.lower(config_value(root,"push.default"))
+    if policy == "nothing" { return no_push("nothing","push.default is nothing. Choose an explicit destination.") }
+    let target = branch.clone()
+    if policy == "upstream" || policy == "tracking" {
+        let merge = config_value(root,"branch.$branch.merge")
+        target = if merge.starts_with("refs/heads/") { merge[11..merge.len()].clone() } else if merge.starts_with("refs/") { "" } else { merge.clone() }
+        if target == "" { return no_push("missing-upstream","push.default is $policy, but $branch has no branch.<name>.merge destination.") }
+    }
+    "{\"ok\":true,\"remote\":${std.json.encode(remote)},\"remoteBranch\":${std.json.encode(target)},\"setUpstream\":false}"
+}
+
+priv fn context(root: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, lizard.git.Interest } fails { lizard.git.Problem } {
+    let s = status_data(root,true)?
+    let push = publish(root,s.branch.head ?? "")?
+    let pull: Option<Upstream> = .None
+    if s.branch.upstream is .Some(up) {
+        let at = up.find("/") ?? up.len()
+        pull = .Some(Upstream { remote: up[0..at].clone(), branch: if at < up.len() { up[at+1..up.len()].clone() } else { "" } })
+    }
+    s.branch.ahead = .Some(s.branch.ahead ?? 0)
+    s.branch.behind = .Some(s.branch.behind ?? 0)
+    let (_, dir) = lizard.git.locations(root)?
+    let op = CurrentOperation {}
+    for name in ["REBASE_HEAD","MERGE_HEAD","CHERRY_PICK_HEAD","REVERT_HEAD","BISECT_LOG"] {
+        if (try std.sys.Fs.lstat(std.path.join(dir,name))).is_ok() {
+            op.kind = .Some(match name { "REBASE_HEAD" => "rebase", "MERGE_HEAD" => "merge", "CHERRY_PICK_HEAD" => "cherry-pick", "REVERT_HEAD" => "revert", _ => "bisect" })
+            break
+        }
+    }
+    let remote = Observation {}
+    if (try std.sys.Fs.lstat(std.path.join(dir,"FETCH_HEAD"))) is .Ok(st) && st.kind == .File {
+        let at = st.modified.ns.to_f64()/1000000.0
+        remote.lastFetchedAt = .Some(at)
+        remote.lastFetchedAgeMs = .Some((std.sys.Clock.wall().ns/1000000).to_f64()-at)
+    }
+    let files: Vec<ContextFile> = []
+    let staged: Vec<ContextFile> = []
+    let unstaged: Vec<ContextFile> = []
+    let untracked: Vec<ContextFile> = []
+    let conflicted: Vec<ContextFile> = []
+    for f in s.files {
+        let kind = match f.kind { "tracked" => "changed", "conflict" => "unmerged", _ => f.kind.clone() }
+        let file = ContextFile { kind, path: f.path.clone(), originalPath: f.original.clone(), status: "${f.index}${f.worktree}", indexStatus: f.index.clone(), workTreeStatus: f.worktree.clone() }
+        if f.kind == "conflict" { conflicted.push(file.clone()) }
+        else if f.kind == "untracked" { untracked.push(file.clone()) }
+        else {
+            if f.index != "." { staged.push(file.clone()) }
+            if f.worktree != "." { unstaged.push(file.clone()) }
+        }
+        files.push(move file)
+    }
+    let repo = std.json.encode(root)
+    let out = "{\"kind\":\"context\",\"schemaVersion\":1,\"repository\":$repo,\"worktree\":$repo,\"repositoryName\":${std.json.encode(s.repositoryName)},\"head\":${std.json.encode(s.head)},\"branch\":${std.json.encode(s.branch)}"
+    out.push(",\"push\":$push,\"pull\":${std.json.encode(pull)},\"operation\":${std.json.encode(op)},\"remote\":${std.json.encode(remote)}")
+    out.push(",\"clean\":${s.clean},\"unavailable\":[],\"files\":${std.json.encode(files)},\"staged\":${std.json.encode(staged)},\"unstaged\":${std.json.encode(unstaged)},\"untracked\":${std.json.encode(untracked)},\"conflicted\":${std.json.encode(conflicted)}}")
+    out
+}

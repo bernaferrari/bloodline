@@ -1,0 +1,59 @@
+namespace lizard.git
+
+// A preview may read a physical file in the selected checkout or the local
+// LFS store. Never run a smudge filter, follow a link or fetch a missing OID.
+pub fn physical_file(root: str, path: str) -> Option<str> needs { std.sys.Fs } {
+    if path == "" || path.contains("\\") || path.contains("\x00") || path.contains(":") { return .None }
+    for part in path.split("/") {
+        if part == "" || part == "." || part == ".." || std.text.lower(part) == ".git" { return .None }
+    }
+    let base = std.sys.Fs.resolve(root) ?? return .None
+    let full = std.path.join(base,path)
+    if (std.sys.Fs.resolve(full) ?? "") != full { return .None }
+    let st = std.sys.Fs.lstat(full) ?? return .None
+    if st.kind != .File || st.nlink != 1 { return .None }
+    .Some(move full)
+}
+
+priv fn local_lfs(common: str, pointer: str) -> Option<std.bytes.Bytes> needs { std.sys.Fs } {
+    let (oid,size) = lfs_pointer(pointer) ?? return .None
+    verified_lfs(common,oid,size,8388608)
+}
+
+pub fn materialize(root: str, move bytes: std.bytes.Bytes) -> std.bytes.Bytes needs { std.sys.Fs, std.sys.Env, std.sys.Process, Interest } {
+    if bytes.len() <= 1024 && (try bytes.to_str()) is .Ok(text) && text.starts_with("version https://git-lfs.github.com/spec/v1\n") {
+        if (try locations(root)) is .Ok((common,_)) && local_lfs(common,text) is .Some(data) { return move data }
+    }
+    move bytes
+}
+
+@derive(Eq,Copy) pub enum Version { Head, Index, Work }
+
+pub fn version_bytes(root: str, path: str, side: Version) -> Option<std.bytes.Bytes> needs { std.sys.Fs, std.sys.Env, std.sys.Process, Interest } {
+    if side == .Work {
+        let file = physical_file(root,path) ?? return .None
+        return .Some(std.sys.Fs.read_regular_bounded_nofollow(file,8388608) ?? return .None)
+    }
+    let index = side == .Index
+    let args: Vec<str> = if index { ["ls-files","--stage","-z","--",path.clone()] } else { ["ls-tree","-z","HEAD","--",path.clone()] }
+    let raw = run(root,args) ?? return .None
+    let tab = raw.find("\t") ?? return .None
+    if raw[tab+1..raw.len()] != "$path\x00" { return .None }
+    let fields = raw[0..tab].clone().split(" ")
+    if fields.len() != 3 || (index && fields[2] != "0") { return .None }
+    let item = lizard.core.Entry { mode: fields[0].clone(), path: path.clone(), oid: fields[if index { 1 } else { 2 }].clone() }
+    .Some(raster_bytes(root,item) ?? return .None)
+}
+
+@derive(Eq,Copy) pub enum Tool { Editor, FileMerge }
+
+pub fn handoff(root: str, path: str, side: lizard.core.Side, tool: Tool, read_only: bool) -> lizard.core.Handoff needs { std.sys.Fs, std.sys.Env, std.sys.Process, Interest } fails { Problem } {
+    let denied = Problem { message: "Choose a regular file in a writable checkout." }
+    if read_only || side == .Conflict || path.starts_with("//bytes:") { fail denied }
+    if tool == .Editor { return .Edit(physical_file(root,path) ?? fail denied) }
+    let missing = Problem { message: "FileMerge needs two regular versions up to 8 MiB each." }
+    if side == .New { fail missing }
+    let before = version_bytes(root,path,if side == .Index { .Head } else { .Index }) ?? fail missing
+    let after = version_bytes(root,path,if side == .Index { .Index } else { .Work }) ?? fail missing
+    .Compare { before, after }
+}

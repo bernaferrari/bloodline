@@ -1,0 +1,74 @@
+namespace lizard
+
+// The keys of one commit, beside its date. The rest are one click away.
+priv fn issue_chip(a: App, mut v: ui.View<Msg>, id: str, c: lizard.core.Commit) {
+    let keys = a.commit_issues(id,"${c.subject}\n${c.body}")
+    if keys.is_empty() { return }
+    let st = v.style(ui.Style { radius: 5.0,bg: .Some(ui.Color.from_rgb(ACCENT,0.13)),hover_bg: .Some(ui.Color.from_rgb(ACCENT,0.24)) })
+    v.row("issues",ui.Box { w: .Hug,h: .Fixed(20.0),align: .Center,gap: 5.0,pad: ui.Insets.xy(7.0,0.0),style: st }) { mut v =>
+        txt(mut v,"key",fit(mut v,keys[0],120.0,11.5,ui.FACE_MEDIUM),11.5,ACCENT)
+        if keys.len() > 1 { txt(mut v,"more","+${keys.len()-1}",11.0,SOFT) }
+    }
+    v.on_click(.Issue(.Open(id.clone())))
+    v.describe(0,"${a.translate("Issues")}: ${keys[0]}")
+}
+
+priv fn issues_sheet(a: App, mut v: ui.View<Msg>, w: f32) {
+    let p = a.issues
+    let rows = a.issue_rows()
+    let github = a.can_search_issues()
+    v.key(.Enter,ui.Mods {},.Issue(.Add))
+    sheet_head(a,mut v,"Issues") { mut _v => }
+    v.scroll("body",ui.Box { h: .Fill,gap: 10.0,pad: ui.Insets.all(20.0) }) { mut v =>
+        v.row("commit",ui.Box { h: .Fixed(20.0),align: .Center,gap: 9.0 }) { mut v =>
+            mono(mut v,"id",lizard.core.short(p.id),12.0,ACCENT)
+            txt(mut v,"subject",fit(mut v,p.subject,w-140.0,13.0,ui.FACE_MEDIUM),13.0,INK)
+        }
+        v.row("add",ui.Box { h: .Fixed(36.0),align: .Center,gap: 8.0 }) { mut v =>
+            input(mut v,"text",a.translate(if github { "Key, link or words to search" } else { "Key or link" }),p.text,BG) { move text => .Issue(.Type(move text)) }
+            if github { quiet(mut v,"search",a.translate("Search GitHub"),.Issue(.Search)) }
+            button(mut v,"attach",a.translate("Link"),.Issue(.Add),true)
+        }
+        if p.searching { txt(mut v,"wait",a.translate("Searching GitHub…"),12.5,SOFT) }
+        else if p.searched {
+            if p.hits.is_empty() { txt(mut v,"none",a.translate("No matches"),12.5,SOFT) }
+            v.col("hits",ui.Box { w: .Fill,gap: 1.0 }) { mut v =>
+                for i in 0..p.hits.len() {
+                    let hit = p.hits[i]
+                    v.row_ix(i,ui.Box { h: .Fixed(34.0),align: .Center,gap: 9.0,pad: ui.Insets.xy(9.0,0.0),style: clickable(mut v,false,7.0) }) { mut v =>
+                        v.on_click(.Issue(.Take(i)))
+                        txt(mut v,"dot","●",9.0,if hit.open { GREEN } else { ACCENT })
+                        txt(mut v,"title",fit(mut v,hit.title,w-170.0,13.0,ui.FACE_MEDIUM),13.0,INK)
+                        v.space()
+                        mono(mut v,"key",hit.key,12.0,DIM)
+                    }
+                    v.describe(0,"${a.translate("Link")} ${hit.key}, ${hit.title}")
+                }
+            }
+        }
+        rule(mut v,"line",false)
+        if rows.is_empty() { txt(mut v,"empty",a.translate("No issues on this commit yet"),13.0,SOFT) }
+        v.col("rows",ui.Box { w: .Fill,gap: 1.0 }) { mut v =>
+            for i in 0..rows.len() {
+                let item = rows[i]
+                v.row_ix(i,ui.Box { h: .Fixed(36.0),align: .Center,gap: 10.0 }) { mut v =>
+                    icon(mut v,"icon",if item.own { "link" } else { "text.quote" },12.0,DIM)
+                    txt(mut v,"key",fit(mut v,item.key,230.0,13.0,ui.FACE_MEDIUM),13.0,INK)
+                    txt(mut v,"from",a.translate(if item.own { "Linked by you" } else { "In the message" }),12.0,DIM)
+                    v.space()
+                    if item.url != "" { quiet(mut v,"open",a.translate("Open"),.Issue(.Visit(item.url.clone()))); v.describe(0,"${a.translate("Open")} ${item.key}") }
+                    else { txt(mut v,"no-address",a.translate(if item.key.starts_with("#") { "No known server" } else { "Needs an address" }),12.0,GOLD) }
+                    if item.own { quiet(mut v,"remove",a.translate("Remove"),.Issue(.Remove(item.key.clone()))); v.describe(0,"${a.translate("Remove")} ${item.key}") }
+                }
+            }
+        }
+        rule(mut v,"address-line",false)
+        txt(mut v,"address-label",a.translate("Address for keys such as ABC-12"),12.5,SOFT)
+        v.row("address",ui.Box { h: .Fixed(36.0),align: .Center,gap: 8.0 }) { mut v =>
+            input(mut v,"value","https://example.atlassian.net/browse/{key}",p.address,BG) { move text => .Issue(.Address(move text)) }
+            if p.address.trim() != a.workspace.tracker(a.repo.root) { button(mut v,"save",a.translate("Save"),.Issue(.SaveAddress),false) }
+        }
+        v.text_box("where",a.translate("Works with Jira, Linear and any tracker with one page per key. Links stay on this computer."),.Fill,.Hug,font(mut v,12.0,DIM,ui.FACE_REGULAR))
+    }
+    sheet_foot(a,mut v,w,"↵   Link      Esc   Close")
+}

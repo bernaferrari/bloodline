@@ -1,0 +1,76 @@
+namespace lizard
+
+test "autosquash review keyboard pointer and undo change only the live draft" {
+    let a = orbit_demo()
+    a.repo.branch = "main"
+    a.repo.head = "m"
+    a.repo.refs = [lizard.core.Ref { kind: .Local,id: "m",name: "main" },lizard.core.Ref { kind: .Local,id: "a",name: "topic" }]
+    a.act(.Join(.Open))
+    a.act(.Join(.Edit))
+    a.pending = .None
+    a.accept(Reply { ticket: a.ticket,outcome: .Replay([
+        lizard.core.ReplayStep { id: "x",parent: "base",subject: "One" },
+        lizard.core.ReplayStep { id: "y",parent: "x",subject: "Two" },
+        lizard.core.ReplayStep { id: "m",parent: "y",subject: "fixup! One" }
+    ]) })
+    let scene = ui.Scene.open<Msg>(4096,1020.0,620.0)
+    let sh = ui.FakeShell {}
+    let _ = scene.step_with(a,mut sh,ui.OutlineText {},draw)
+    let sheet = ui.key("root").child("app").child("body").child("studio").child("sheet")
+    assert scene.rect_of(sheet.child("order").child("autosquash")).is_some()
+    scene.input_with(mut a,.Key { key: .Char { ch: 'a' } },draw,update)
+    let _ = scene.step_with(a,mut sh,ui.OutlineText {},draw)
+    let .Some(row) = scene.rect_of(sheet.child("suggestions").index(0)) else { assert false; return }
+    let .Some(apply) = scene.rect_of(sheet.child("footer").child("apply")) else { assert false; return }
+    assert apply.y+apply.h<620.0 && apply.x+apply.w<1020.0 && row.y+row.h<apply.y
+    scene.input_with(mut a,.Down { x: row.x+10.0,y: row.y+20.0 },draw,update)
+    scene.input_with(mut a,.Up { x: row.x+10.0,y: row.y+20.0 },draw,update)
+    let _ = scene.step_with(a,mut sh,ui.OutlineText {},draw)
+    assert scene.rect_of(sheet.child("footer").child("apply")).is_none()
+    a.act(.Join(.ApplyFolds))
+    assert a.studio.folds.is_some() && a.studio.steps==a.studio.original
+    a.act(.Cancel)
+    assert a.studio.folds.is_none() && a.studio.editing
+    a.act(.Join(.FoldReview))
+    a.act(.Join(.Move(0,1)))
+    a.act(.Join(.Preview))
+    assert a.pending.is_none() && a.studio.steps==a.studio.original
+    a.act(.Join(.ApplyFolds))
+    assert a.studio.steps[1].verb==.Fixup && a.studio.cursor==1 && a.pending.is_none()
+    a.act(.Join(.DraftUndo(false)))
+    assert a.studio.steps==a.studio.original
+    a.act(.Join(.DraftUndo(true)))
+    assert a.studio.steps[1].verb==.Fixup
+    a.act(.Join(.DraftUndo(false)))
+    a.act(.Join(.Verb(1,.Reword)))
+    a.reword(1,"Re")
+    a.reword(1,"Renamed")
+    a.act(.Join(.DraftUndo(false)))
+    assert a.studio.steps[1].message=="Two" && a.pending.is_none()
+}
+
+test "autosquash while paused reviews a stamped todo only and blocks a stale checkout" {
+    let a = orbit_demo()
+    a.read_only = false
+    a.repo.head = "m"
+    a.repo.session = "rebase-merge"
+    a.repo.paused = true
+    a.page = .Changes
+    a.act(.Choose(.EditTodo))
+    a.pending = .None
+    a.accept(Reply { ticket: a.ticket,outcome: .Remaining(lizard.core.Remaining { stamp: "pinned",branch: "feature",steps: [
+        lizard.core.ReplayStep { id: "x",parent: "base",subject: "One" },
+        lizard.core.ReplayStep { id: "m",parent: "x",subject: "squash! One" }
+    ] }) })
+    a.act(.Join(.FoldReview))
+    a.act(.Join(.ApplyFolds))
+    assert a.pending.is_none() && a.studio.steps[1].verb==.Squash && a.studio.todo_stamp=="pinned"
+    a.stale = true
+    a.act(.Join(.Preview))
+    assert a.pending.is_none()
+    a.stale = false
+    a.act(.Join(.Preview))
+    assert a.pending is .Some(job) && job.task is .Prepare { head: "m",branch: "",action: .Run(r),.. } &&
+        r.op==.EditTodo && r.todo_stamp=="pinned" && r.steps==a.studio.steps
+    assert !a.writing && a.plan.is_none()
+}

@@ -1,0 +1,58 @@
+namespace lizard
+
+pub fn App.open_sync(mut a: App, name: str) {
+    a.server_offset = 0
+    a.server = .None
+    a.browsing = false
+    a.form = .Sync
+    a.exchange = .None
+    if a.repo.remotes.is_empty() { return }
+    let selected: Option<lizard.core.Ref> = .None
+    if a.page == .History && (a.scope_id != "" || a.navigation.focus.is_some()) {
+        for r in a.repo.refs {
+            if r.kind == .Local && a.focused(r) { selected = .Some(r.clone()); break }
+        }
+    }
+    // An empty name asks Git for this branch's configured peer. An explicit
+    // remote tab must always keep the user's choice.
+    a.queue(.Exchange { root: a.repo.root.clone(),name: name.clone(),selected })
+}
+
+pub fn App.sync_action(mut a: App, op: lizard.core.Operation) {
+    let .Some(x) = a.exchange else { return }
+    if a.read_only || a.form != .Sync { return }
+    if op == .Fetch {
+        a.prepare(.Run(lizard.core.Request { op,value: x.remote.clone() }))
+        return
+    }
+    if !x.checked_out || x.branch != a.repo.branch || x.head != a.repo.head || x.route.destination == "" { return }
+    if op != .Merge && op != .Rebase && op != .Pull && op != .Push { return }
+    a.prepare(.Run(lizard.core.Request { op,value: x.remote.clone(),id: x.tip.clone(),sync: .Some(x.route.clone()) }))
+}
+
+test "sync routing preserves inspected branch previews and guards write destinations" {
+    let a = App {}
+    a.repo.root = "/sample"
+    a.repo.remotes = ["origin","mirror"]
+    a.repo.head = "a"
+    a.repo.branch = "main"
+    a.scope_id = "b"
+    a.label = "local"
+    a.repo.refs = [lizard.core.Ref { kind: .Local,name: "local",id: "b" }]
+    a.act(.OpenSync)
+    assert a.pending is .Some(job) && job.task is .Exchange { name: "",selected: .Some(branch), .. } && branch.name == "local"
+    let route = lizard.core.SyncTarget { tracking: "refs/remotes/mirror/trunk",destination: "refs/heads/trunk",configured: true }
+    let x = lizard.core.Exchange { remote: "mirror",branch: "local",head: "b",tip: "c",route: route.clone(),checked_out: false }
+    a.accept(Reply { ticket: a.ticket,outcome: .Exchange(move x) })
+    assert a.exchange.is_some()
+    let before = a.ticket
+    a.act(.SyncAction(.Push))
+    assert a.ticket == before
+    a.scope_id = ""
+    a.act(.Sync(1))
+    assert a.pending is .Some(next) && next.task is .Exchange { name: "mirror",selected: .None, .. }
+    let current = lizard.core.Exchange { remote: "mirror",branch: "main",head: "a",tip: "c",route: route.clone() }
+    a.accept(Reply { ticket: a.ticket,outcome: .Exchange(move current) })
+    a.act(.SyncAction(.Push))
+    assert a.pending is .Some(p) && p.task is .Prepare { action: .Run(r), .. } && r.sync == .Some(route.clone()) && r.id == "c"
+}

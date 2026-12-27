@@ -1,0 +1,47 @@
+namespace lizard.git
+
+test "checking an unfetched remote reveals changed branch and tag tips without fetching" {
+    provide { std.sys.Host, Always } {
+        std.r#test.with_temp_dir("advertised") { dir =>
+            let root = "$dir/main"
+            let other = "$dir/other"
+            std.sys.Fs.create_dir(root)?
+            std.sys.Fs.create_dir(other)?
+            let _ = seed(root)?
+            let _ = seed(other)?
+            let tip = add_step(other,"outside")?
+            let _ = run(other,["tag","v2"])?
+            let _ = run(root,["remote","add","origin",other.clone()])?
+            let before = run(root,["show-ref"])?
+            let s = server(root,"origin")?
+            let status = advertised(root,s)?
+            assert status.checked && status.current == tip && status.count == 2
+            assert status.refs[0].known == "" && status.refs[1].tag
+            assert run(root,["show-ref"])? == before
+            assert !std.sys.Fs.exists("$root/.git/FETCH_HEAD")?
+            let _ = run(root,["remote","set-url","origin",dir.clone()])?
+            assert (try advertised(root,s)).is_err()
+        }?
+    }
+}
+
+test "sync compares an inspected local branch without switching or writing its tips" {
+    provide { std.sys.Host, Always } {
+        std.r#test.with_temp_dir("scope") { root =>
+            let base = seed(root)?
+            let _ = run(root,["branch","topic",base.clone()])?
+            let tip = add_step(root,"remote")?
+            let _ = run(root,["remote","add","mirror",root.clone()])?
+            let _ = run(root,["update-ref","refs/remotes/mirror/topic",tip.clone()])?
+            let before = run(root,["show-ref"])?
+            let ref = lizard.core.Ref { name: "topic", kind: .Local, id: base.clone() }
+            let x = exchange(root,"mirror",.Some(ref.clone()))?
+            assert !x.checked_out && x.head == base && x.base == base && x.tip == tip
+            assert x.behind == 1 && x.ahead == 0 && x.incoming[0].id == tip
+            ref.id = tip.clone()
+            assert (try exchange(root,"mirror",.Some(ref))).is_err()
+            assert line(root,["branch","--show-current"])? == "main"
+            assert run(root,["show-ref"])? == before
+        }?
+    }
+}

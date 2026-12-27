@@ -1,0 +1,114 @@
+namespace lizard.git
+
+// Alternate object stores let Git itself calculate trees and conflict
+// markers. No temporary refs, checkout, alternate index or user hooks.
+priv struct Scratch { objects: str, source: str }
+
+priv fn trial(root: str, space: Scratch, args: Vec<str>) -> str needs { std.sys.Env, std.sys.Process, Interest } fails { Problem } {
+    execute_git(root, args, args[0] == "merge-tree", "", .Some(space.clone()))?
+}
+
+priv fn simulate(root: str, head: str, other: str, rebase: bool, edits: Vec<lizard.core.ReplayStep>, summary: bool) -> (str, lizard.core.Projection, lizard.core.TrialFacts) needs { std.sys.Fs, std.sys.Env, std.sys.Process, Interest } fails { Problem } {
+    let source = checked_source(root)?
+    try {
+        std.r#test.with_temp_dir("lizard-trial") { objects =>
+            let space = Scratch { objects: objects.clone(), source: source.clone() }
+            preview_steps(root, space, head, other, rebase, edits,summary)?
+        }?
+    } catch {
+        std.sys.IoError { .. } => fail Problem { message: "Cannot create a temporary object store." }
+        _ => ?
+    }
+}
+
+priv fn preview_steps(root: str, space: Scratch, head: str, other: str, rebase: bool, edits: Vec<lizard.core.ReplayStep>, summary: bool) -> (str, lizard.core.Projection, lizard.core.TrialFacts) needs { std.sys.Env, std.sys.Process, Interest } fails { Problem } {
+    let local: Vec<lizard.core.ReplayStep> = if rebase { checked_order(replay_steps(root,head,lizard.core.Request { op: .Rebase,id: other.clone() })?,edits)? } else { [] }
+    let counts = line(root, ["rev-list", "--left-right", "--count", "$head...$other"])?
+    let sides = counts.split("\t")
+    if sides.len() != 2 { fail Problem { message: "Git did not return the expected divergence." } }
+    let projection = lizard.core.Projection { rebase, local: std.num.parse_u64(sides[0]) ?? 0, incoming: std.num.parse_u64(sides[1]) ?? 0 }
+    let text = "Local / incoming    $counts\nCurrent   $head\nTarget    $other\n"
+    let onto = if rebase { other.clone() } else { head.clone() }
+    let steps: u64 = if rebase { local.len() } else { 1 }
+    if steps > 60 { fail Problem { message: "Preview supports up to 60 local commits." } }
+    if rebase {
+        text.push("Replay in order\n")
+        for i in 0..steps {
+            let step = local[i]
+            text.push("${i+1}.   ${step.verb.word()}   ${lizard.core.short(step.id)}   ${step.subject}\n")
+            if step.verb == .Edit { text.push("     Stop to amend in Changes. Later steps assume no additional edits.\n") }
+            if step.pause_after { text.push("     Pause after this commit. Continue from Changes.\n") }
+            if step.verb == .Reword {
+                let oid = reword_id(root,step,false)?
+                text.push("     New subject   ${step.message}\n     Replay input   $oid\n")
+            }
+        }
+    } else { text.push("Merge result\n") }
+    let facts = lizard.core.TrialFacts {}
+    let tree = onto.clone()
+    for i in 0..steps {
+        let args: Vec<str> = ["merge-tree", "--write-tree", "--name-only", "--no-messages"]
+        let tip = other.clone()
+        if rebase {
+            let step = local[i]
+            if step.verb == .Drop { continue }
+            args.push("--merge-base=${step.parent}")
+            tip = step.id.clone()
+        }
+        args.push(onto.clone())
+        args.push(tip)
+        let output = trial(root, space, args)?.lines()
+        if output.is_empty() || !valid_oid(output[0]) { fail Problem { message: "Invalid simulated tree." } }
+        tree = output[0].clone()
+        if output.len() > 1 {
+            projection.conflict = true
+            for j in 1..output.len() { facts.conflicts.push(output[j].clone()) }
+            if rebase { text.push("Stopped at step ${i+1} of $steps. Later steps have not been simulated.\n") }
+            text.push("Conflicts expected. Applying will stop for resolution.\n")
+            for k in 1..output.len() { text.push("  ${output[k]}\n") }
+            break
+        }
+        if rebase && i+1 < steps {
+            onto = trial(root, space, ["commit-tree", tree.clone(), "-p", onto.clone(), "-m", "preview"])?.trim()
+            if !valid_oid(onto) { fail Problem { message: "Unable to build the next replay step." } }
+        }
+    }
+    if summary {
+        if !projection.conflict {
+            // Compare full tree IDs, not file counts or diff summaries. An
+            // empty replay still points to the upstream commit at this step.
+            facts.tree = if steps == 0 { trial(root,space,["rev-parse","$tree^{tree}"])?.trim() } else { tree.clone() }
+            let data = trial(root,space,["diff","--no-ext-diff","--no-textconv","--no-renames","--numstat","-z",head.clone(),tree,"--"])?
+            for entry in data.split("\x00") {
+                if entry == "" { continue }
+                let parts = entry.split("\t")
+                if parts.len() < 3 { fail Problem { message: "Unexpected trial statistics." } }
+                facts.files += 1
+                facts.added += std.num.parse_u64(parts[0]) ?? 0
+                facts.removed += std.num.parse_u64(parts[1]) ?? 0
+            }
+        }
+        return ("",projection,move facts)
+    }
+    let patch = trial(root, space, ["diff", "--no-ext-diff", "--no-textconv", "--binary", head.clone(), tree, "--"])?
+    projection.patch_bytes = patch.len()
+    text.push("Expected working changes\n$patch")
+    (move text, projection,move facts)
+}
+
+priv fn checked_source(root: str) -> str needs { std.sys.Env, std.sys.Process, Interest } fails { Problem } {
+    screen_filters(root)?
+    for name in run(root, ["config", "--includes", "--name-only", "--list"])?.lines() {
+        if name.starts_with("merge.") && name.ends_with(".driver") { fail Problem { message: "Configured merge drivers cannot run during preview." } }
+    }
+    let source = line(root, ["rev-parse", "--path-format=absolute", "--git-path", "objects"])?
+    let separator = if std.os.target_os() == 2 { ";" } else { ":" }
+    if source.contains(separator) || source.starts_with("\"") { fail Problem { message: "Cannot represent the repository object path safely." } }
+    source
+}
+
+pub fn trial_facts(root: str, head: str, other: str, rebase: bool) -> lizard.core.TrialFacts needs { std.sys.Fs,std.sys.Env,std.sys.Process,Interest } fails { Problem } {
+    if !valid_oid(head) || !valid_oid(other) { fail Problem { message: "Choose two commits." } }
+    let (_,_,facts) = simulate(root,head,other,rebase,[],true)?
+    move facts
+}

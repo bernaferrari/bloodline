@@ -1,0 +1,139 @@
+namespace lizard.core
+
+@derive(Eq, Copy) pub enum Side { Index, Work, New, Conflict }
+pub struct Change { side: Side, code: str, path: str }
+pub struct Commit {
+    id: str, parents: Vec<str>, author: str, email: str = "", date: str, subject: str, body: str = "", label: str = "", tag: bool = false
+    tip_count: u64 = 0, remote_tip: u64 = std.u64.MAX
+}
+@derive(Eq, Copy) pub enum Kind { Local, Remote, Tag, Stash, Reflog, Worktree }
+pub struct Ref { kind: Kind, name: str, id: str, detail: str = "", ahead: u64 = 0, behind: u64 = 0, gone: bool = false }
+@derive(Eq) pub struct Entry { path: str, oid: str, mode: str }
+pub struct PageQuery {
+    scope: str = "", query: str = "", cursor: str = "", skip: u64 = 0, limit: u64 = 400
+}
+pub struct Slice { commits: Vec<Commit>, more: bool, cursor: str, query: str }
+@derive(Copy, Eq) pub struct Arrivals { peer: u64, count: u64, linear: bool = false }
+pub struct RebaseProgress {
+    branch: str, onto: str, subject: str, step: u64, total: u64
+    upcoming: Vec<ReplayStep> = []
+}
+pub struct Snapshot {
+    rebase_progress: Option<RebaseProgress> = .None
+    arrivals: Option<Arrivals> = .None
+    remotes: Vec<str> = [], project: str = ""
+    stack: Vec<Layer> = [], stack_error: str = ""
+    observed: str = "", cursor: str = "", search: str = "", graph_state: Graph = Graph {}
+    // The year the snapshot was read, so dates in it can drop the year.
+    year: str = ""
+    root: str = "", git_dir: str = "", branch: str = "", head: str = "", tracking: str = "", session: str = "", paused: bool = false, editing_step: bool = false
+    commits: Vec<Commit> = [], refs: Vec<Ref> = [], changes: Vec<Change> = []
+    timeline: Timeline = Timeline {}, journal_error: str = ""
+    calendar: Calendar = Calendar {}, lanes: Vec<Row> = [], columns: u64 = 1, more: bool = false
+}
+
+// Git gives ISO dates. A table reads faster with "Dec 24", and older years
+// keep the year. Anything that is not an ISO date stays as it came.
+pub fn short_date(date: str, year: str, portuguese: bool) -> str {
+    if year == "" { return date.clone() }
+    let .Ok(d) = (try std.time.parse_date(date)) else { return date.clone() }
+    let names = ["Jan","Feb","Mar","Apr","May","Jun","Jul","Aug","Sep","Oct","Nov","Dec"]
+    let day = date[8..date.len()]
+    let plain = if day.starts_with("0") { day[1..day.len()].clone() } else { day.clone() }
+    let month = names[(d.month-1).to_u64()]
+    if portuguese {
+        let name = ["jan","fev","mar","abr","mai","jun","jul","ago","set","out","nov","dez"][(d.month-1).to_u64()]
+        return if date.starts_with(year) { "$plain $name" } else { "$plain $name ${date[0..4]}" }
+    }
+    if date.starts_with(year) { "$month $plain" } else { "$month $plain, ${date[0..4]}" }
+}
+
+test "dates drop the current year, keep older ones and leave unknown text alone" {
+    assert short_date("2026-12-04","2026",false) == "Dec 4" && short_date("2025-01-31","2026",false) == "Jan 31, 2025"
+    assert short_date("2026-12-04","",false) == "2026-12-04" && short_date("yesterday","2026",false) == "yesterday"
+    assert short_date("2026-12-04","2026",true) == "4 dez" && short_date("2025-02-28","2026",true) == "28 fev 2025"
+}
+
+pub fn short(id: str) -> str { id[0..id.floor_char_boundary(std.num.min(8u64, id.len()))].clone() }
+
+pub fn display(raw: str) -> str {
+    if raw.starts_with("//bytes:") {
+        let out = "Bytes   "
+        let bytes = std.enc.hex_decode_vec(raw[8..raw.len()]) ?? []
+        for b in bytes {
+            if b >= 32 && b < 127 && b != 92 { std.text.push_char(mut out,std.text.Char(b.to_u32())) }
+            else { out.push("\\x${std.enc.hex_str([b])}") }
+        }
+        return out
+    }
+    raw.replace("\n", "↵").replace("\t", "⇥").replace("\r", "␍")
+}
+
+pub fn Snapshot.count(s: Snapshot, side: Side) -> u64 {
+    let n: u64 = 0
+    for change in s.changes { if change.side == side { n += 1 } }
+    n
+}
+
+pub fn filter(commits: Vec<Commit>, query: str) -> Vec<u64> {
+    let q = std.text.lower(query.trim())
+    let ids: Vec<u64> = []
+    for i in 0..commits.len() {
+        let c = commits[i]
+        if q.starts_with("author:") {
+            let author = q[7..q.len()].trim()
+            if std.text.lower(c.author).contains(author) || std.text.lower(c.email).contains(author) { ids.push(i) }
+        } else if q.starts_with("date:") {
+            if c.date.starts_with(q[5..q.len()].trim()) { ids.push(i) }
+        } else if q == "" || c.id.starts_with(q) || c.date.contains(q) ||
+            std.text.lower(c.author).contains(q) || std.text.lower(c.subject).contains(q) ||
+            std.text.lower(c.body).contains(q) {
+            ids.push(i)
+        }
+    }
+    ids
+}
+
+@derive(Eq) pub enum Target {
+    Layer(u64, str, str), Staged, Blob(Entry), Commit(str), Pair { base: str, tip: str }, File { side: Side, path: str }, Stash(str), Working { path: str, line: u64 }
+}
+
+@derive(Eq) pub enum Action {
+    Lines { path: str, reverse: bool, parts: Vec<str>, picks: Vec<u64> }
+    Discard { path: str, part: str, old: u64, new: u64 }, Ignore(str), EditFile { path: str, original: str, changed: str }, ResolveAndStage { path: str, original: str, changed: str }, Batch { paths: Vec<str>, reverse: bool }, Record(Draft), CommitAll(Draft), Line { path: str, reverse: bool, part: str, old: u64, new: u64 }, Run(Request), Reconcile, Recover(bool), Stage(str), Unstage(str), Hunk { path: str, reverse: bool, part: str }, Commit(str), Branch { name: str, id: str }, Tag { name: str, id: str }
+}
+
+@derive(Copy, Eq) pub struct Projection { shared: bool = false, dropped: u64 = 0, patch_bytes: u64 = 0, dirty: bool = false, forced: bool = false, squash: bool = false, edited: bool = false, local: u64, incoming: u64, rebase: bool, conflict: bool = false }
+pub struct Plan { pick: Option<PickResult> = .None, working: str = "", landing: Option<Landing> = .None, exclusive: Vec<str> = [], ticket: Option<Ticket> = .None, projection: Option<Projection> = .None, arguments: Vec<str> = [], common: str = "", dir: str = "", root: str, head: str, branch: str, action: Action, index: str, preview: str, command: str }
+
+
+// Keep graph rendering O(visible rows), even when thousands of branches
+// coincide. Resolve the full set of names only when a user requests it.
+@derive(Copy) priv struct Tip { primary: u64, count: u64 }
+
+pub fn Ref.on_graph(r: Ref) -> bool {
+    r.kind == .Local || r.kind == .Tag || (r.kind == .Remote && !r.name.ends_with("/HEAD"))
+}
+
+pub fn decorate(mut commits: Vec<Commit>, refs: Vec<Ref>) {
+    let tips: Map<str, Tip> = Map.new()
+    for i in 0..refs.len() {
+        let r = refs[i]
+        if !r.on_graph() { continue }
+        let tip = Tip { primary: i,count: 1 }
+        if tips.lookup(r.id) is .Some(old) {
+            tip.count += old.count
+            if r.kind == .Remote || (r.kind == .Tag && refs[old.primary].kind == .Local) { tip.primary = old.primary }
+        }
+        tips.insert(r.id.clone(),tip)
+    }
+    for c in mut commits {
+        let .Some(tip) = tips.lookup(c.id) else { continue }
+        let r = refs[tip.primary]
+        c.tip_count = tip.count
+        if r.kind == .Remote { c.remote_tip = tip.primary }
+        else { c.label = r.name.clone(); c.tag = r.kind == .Tag }
+    }
+}
+
+pub enum Handoff { Edit(str), Compare { before: std.bytes.Bytes, after: std.bytes.Bytes } }

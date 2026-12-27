@@ -1,0 +1,258 @@
+namespace lizard
+
+priv fn branch_demo() -> App {
+    let a = orbit_demo()
+    a.repo.refs = [
+        lizard.core.Ref { kind:.Local,name:"main",id:"m" },
+        lizard.core.Ref { kind:.Local,name:"topic",id:"b" },
+        lizard.core.Ref { kind:.Remote,name:"origin/topic",id:"b" },
+        lizard.core.Ref { kind:.Local,name:"old",id:"earlier" }
+    ]
+    a.repo.head = "m"
+    a.repo.branch = "main"
+    a.repo.cursor = "original"
+    a.rebuild_nav()
+    move a
+}
+
+test "workspace navigation reveals exactly one shared tip and restores only graph data" {
+    let a = branch_demo()
+    a.act(.Ref(1))
+    assert a.oid()=="b" && a.scope_id=="" && a.overview() && !a.locked
+    assert a.focused(a.repo.refs[1]) && !a.focused(a.repo.refs[2])
+    assert a.pending is .Some(job) && job.task is .Review { target:.Commit("b"),.. }
+    a.pending = .None
+    a.accept(Reply { ticket:a.ticket,outcome:.Reviewed(lizard.core.patch("cached",true)) })
+    let scene = ui.Scene.open<Msg>(4096,1020.0,620.0)
+    let sh = ui.FakeShell {}
+    let _ = scene.step_with(a,mut sh,ui.OutlineText {},draw)
+    let i = for j in 0..a.nav.len() {
+        if a.nav[j] is .Item(1,_) { break j }
+    } else { a.nav.len() }
+    let path = ui.key("root").child("app").child("body").child("nav").child("refs").index(i).child("only")
+    let .Some(button) = scene.rect_of(path) else { assert false; return }
+    let x = button.x+button.w/2.0
+    let y = button.y+button.h/2.0
+    scene.input_with(mut a,.Down { x,y },draw,update)
+    scene.input_with(mut a,.Up { x,y },draw,update)
+    assert a.pending is .Some(next) && next.task is .Scope { .. }
+    a.pending = .None
+    let batch = lizard.core.Slice { commits:[a.repo.commits[3].clone(),a.repo.commits[4].clone()],more:false,cursor:"b",query:"" }
+    a.accept(Reply { ticket:a.ticket,outcome:.Scoped { branch:a.repo.refs[1].clone(),batch } })
+    assert a.scope_id=="b" && a.rows.len()==2 && a.oid()=="b"
+    a.repo.observed = "live"
+    a.act(.All)
+    assert a.rows.len()==5 && a.repo.cursor=="original" && a.repo.observed=="live"
+    assert a.oid()=="b" && a.scope_id=="" && a.pending.is_none() && !a.patch.lines.is_empty()
+}
+
+test "workspace navigation ignores a superseded history read" {
+    let a = branch_demo()
+    a.act(.Ref(3))
+    assert a.locked && a.navigation.request.is_some()
+    let obsolete = a.ticket
+    a.act(.Ref(2))
+    a.accept(Reply { ticket:obsolete,outcome:.Failed("late reply") })
+    assert a.oid()=="b" && !a.locked && a.focused(a.repo.refs[2]) && a.error==""
+    assert a.repo.head=="m" && a.repo.branch=="main"
+}
+
+test "workspace navigation remembers commit and staged side through tab switches and filters" {
+    let a = branch_demo()
+    a.repo.changes = [
+        lizard.core.Change { path:"README",side:.Work,code:"M" },
+        lizard.core.Change { path:"src/index",side:.Work,code:"M" },
+        lizard.core.Change { path:"docs/plan",side:.Index,code:"M" },
+        lizard.core.Change { path:"src/index",side:.Index,code:"M" }
+    ]
+    a.filter_paths()
+    a.act(.Select(3))
+    a.act(.Go(.Changes))
+    // Staged files come first: docs/plan, src/index, README, src/index.
+    a.act(.Select(1))
+    let ticket = a.ticket
+    a.act(.Paths("src"))
+    assert a.selected==0 && a.ticket==ticket
+    a.act(.Go(.History))
+    assert a.oid()=="b" && a.inspecting
+    a.act(.Go(.Changes))
+    assert a.selected==0 && a.target is .Some(.File { path:"src/index",side:.Index })
+    a.act(.Paths(""))
+    assert a.selected==1
+}
+
+test "workspace navigation anchors a deep row on opening and closing the inspector" {
+    let a = branch_demo()
+    a.height = 620.0
+    for i in 5..90u64 {
+        a.repo.commits.push(lizard.core.Commit { id:"row-$i",parents:[],author:"Joe",subject:"message",date:"2026-10-01" })
+        a.rows.push(i)
+    }
+    a.offset = 60*44-156
+    a.act(.Select(60))
+    assert a.inspecting && a.offset==60*48+51-156
+    let ticket = a.ticket
+    a.act(.Cancel)
+    assert a.overview() && a.offset==60*44-156 && a.ticket==ticket
+}
+
+test "workspace navigation keeps the visible line and file through split changes" {
+    let a = branch_demo()
+    a.act(.Select(1))
+    a.pending = .None
+    let diff = "diff --git a/a b/a\n@@ -1,2 +1,2 @@\n-old\n+new\n context\ndiff --git a/b b/b\n@@ -1 +1 @@\n-left\n+right\n"
+    a.accept(Reply { ticket:a.ticket,outcome:.Reviewed(lizard.core.patch(diff,false)) })
+    assert a.patch.files.len()==2
+    let scene = ui.Scene.open<Msg>(4096,1480.0,840.0)
+    let sh = ui.FakeShell {}
+    let _ = scene.step_with(a,mut sh,ui.OutlineText {},draw)
+    let path = ui.key("root").child("app").child("body").child("detail").child("stats").child("navigate")
+    let .Some(button) = scene.rect_of(path.child("next")) else { assert false; return }
+    let x = button.x+8.0
+    let y = button.y+12.0
+    scene.input_with(mut a,.Down { x,y },draw,update)
+    scene.input_with(mut a,.Up { x,y },draw,update)
+    assert a.file==1 && a.current_header(a.patch.files[1].start)
+    let _ = scene.step_with(a,mut sh,ui.OutlineText {},draw)
+    scene.input_with(mut a,.Key { key:.Down,mods:ui.Mods { opt:true } },draw,update)
+    assert a.file==0
+    scene.input_with(mut a,.Key { key:.Up,mods:ui.Mods { opt:true } },draw,update)
+    assert a.file==1
+    a.patch_offset += 7
+    let original = a.patch_offset
+    a.act(.Split)
+    a.follow_file()
+    assert a.patch_offset==original-21 && a.file==1
+    a.act(.Split)
+    assert a.patch_offset==original && a.file==1
+}
+
+test "workspace navigation resumes an interrupted read and leaves a finished diff alone on cancel" {
+    let a = branch_demo()
+    a.act(.Select(2))
+    a.act(.Ref(3))
+    a.act(.Cancel)
+    assert !a.locked && a.pending is .Some(job) && job.task is .Review { target:.Commit("a"),.. }
+    a.pending = .None
+    a.accept(Reply { ticket:a.ticket,outcome:.Reviewed(lizard.core.patch("finished",true)) })
+    a.patch_offset = 16
+    a.act(.Ref(3))
+    a.act(.Cancel)
+    assert !a.locked && a.pending.is_none() && a.patch_offset==16 && a.oid()=="a"
+}
+
+test "workspace navigation puts conflicts first and follows the same path through staging" {
+    let a = branch_demo()
+    a.repo.changes = [
+        lizard.core.Change { path:"one",side:.Work,code:"M" },
+        lizard.core.Change { path:"two",side:.Work,code:"M" },
+        lizard.core.Change { path:"z",side:.Conflict,code:"UU" }
+    ]
+    a.filter_paths()
+    a.act(.Go(.Changes))
+    assert a.target is .Some(.File { path:"z",side:.Conflict })
+    a.act(.Select(2))
+    let snapshot = a.repo.clone()
+    snapshot.changes = [
+        lizard.core.Change { path:"two",side:.Index,code:"M" },
+        lizard.core.Change { path:"one",side:.Work,code:"M" }
+    ]
+    a.pending = .None
+    a.accept(Reply { ticket:a.ticket,outcome:.Loaded { snapshot,id:"",label:"All branches",limit:200 } })
+    assert a.selected==0 && a.target is .Some(.File { path:"two",side:.Index })
+    assert a.pending is .Some(job) && job.task is .Review { target:.File { side:.Index,path:"two" },.. }
+}
+
+test "workspace navigation groups and filters paths without retargeting files" {
+    let a = branch_demo()
+    a.act(.Select(0))
+    a.pending = .None
+    let diff = "diff --git a/api/main b/api/main\ndiff --git a/root b/root\ndiff --git a/ui/main b/ui/main\ndiff --git a/api/test b/api/test\n"
+    a.accept(Reply { ticket:a.ticket,outcome:.Reviewed(lizard.core.patch(diff,false)) })
+    a.act(.Files)
+    a.act(.BrowsePatch(.Group))
+    assert a.browser_files.rows.len()==6 && a.browser_files.rows[0] is .Path(1)
+    a.act(.BrowsePatch(.Fold("api")))
+    assert a.browser_files.rows.len()==4 && a.browser_files.rows[1] is .Directory("api",2)
+    a.act(.BrowsePatch(.Filter("MAIN")))
+    assert a.browser_files.rows.len()==2 && a.browser_files.rows[1] is .Path(2)
+    a.act(.BrowsePatch(.Filter("")))
+    assert a.browser_files.rows.len()==4 && a.browser_files.folded.contains("api")
+    a.act(.BrowsePatch(.Filter("main")))
+    let scene = ui.Scene.open<Msg>(4096,1350.0,860.0)
+    let sh = ui.FakeShell {}
+    let _ = scene.step_with(a,mut sh,ui.OutlineText {},draw)
+    scene.input_with(mut a,.Key { key:.Down,mods:ui.Mods {} },draw,update)
+    scene.input_with(mut a,.Key { key:.Enter,mods:ui.Mods {} },draw,update)
+    assert !a.files && a.oid()=="m" && a.file==2 && a.patch_offset==42 && a.pending.is_none()
+}
+
+test "workspace navigation renders a small window of a large changed file list" {
+    let a = branch_demo()
+    a.act(.Select(0))
+    a.pending = .None
+    let patch = lizard.core.Patch {}
+    for i in 0..2400u64 { patch.files.push(lizard.core.File { name:"dir/file-$i",start:i }) }
+    a.accept(Reply { ticket:a.ticket,outcome:.Reviewed(move patch) })
+    a.file = 2200
+    a.act(.Files)
+    assert a.browser_files.cursor==2200
+    let scene = ui.Scene.open<Msg>(2048,1020.0,620.0)
+    let sh = ui.FakeShell {}
+    let _ = scene.step_with(a,mut sh,ui.OutlineText {},draw)
+    let path = ui.key("root").child("app").child("body").child("detail").child("files")
+    assert scene.rect_of(path.index(2200)).is_some() && scene.rect_of(path.index(0)).is_none()
+    a.act(.BrowsePatch(.Filter("nothing")))
+    a.act(.BrowsePatch(.Open))
+    assert a.files && a.browser_files.rows.is_empty() && a.file==2200
+}
+
+test "several files open in place with bounded drawing, arrows and a working wheel" {
+    let a = branch_demo()
+    a.act(.Select(0))
+    a.pending = .None
+    let diff = ""
+    for path in ["api/main","ui/main","root"] {
+        diff.push("diff --git a/$path b/$path\n@@ -1,0 +1,900 @@\n")
+        for i in 0..900u64 { diff.push("+line $i of $path\n") }
+    }
+    a.accept(Reply { ticket:a.ticket,outcome:.Reviewed(lizard.core.patch(diff,false)) })
+    a.act(.Files)
+    let scene = ui.Scene.open<Msg>(8192,1350.0,860.0)
+    let sh = ui.FakeShell {}
+    let list = ui.key("root").child("app").child("body").child("detail").child("files")
+    let _ = scene.step_with(a,mut sh,ui.OutlineText {},draw)
+    let .Some(r) = scene.rect_of(list.index(1).child("exp")) else { assert false; return }
+    scene.input_with(mut a,.Down { x: r.x+r.w*0.5,y: r.y+r.h*0.5 },draw,update)
+    scene.input_with(mut a,.Up { x: r.x+r.w*0.5,y: r.y+r.h*0.5 },draw,update)
+    // The arrow opens in place. It does not leave the list.
+    assert a.files && a.browser_files.expanded == [1] && a.browser_files.cursor == 1
+    let field = ui.key("root").child("app").child("body").child("detail").child("filebar").child("query")
+    let _ = scene.step_with(a,mut sh,ui.OutlineText {},draw)
+    let .Some(q) = scene.rect_of(field) else { assert false; return }
+    scene.input_with(mut a,.Down { x: q.x+40.0,y: q.y+q.h*0.5 },draw,update)
+    scene.input_with(mut a,.Up { x: q.x+40.0,y: q.y+q.h*0.5 },draw,update)
+    scene.input_with(mut a,.Key { key: .Up },draw,update)
+    scene.input_with(mut a,.Key { key: .Right },draw,update)
+    assert a.browser_files.expanded == [1,0] && a.browser_files.cursor == 0
+    let _ = scene.step_with(a,mut sh,ui.OutlineText {},draw)
+    // Rows far below are not drawn, however long the files are.
+    assert scene.rect_of(list.index(3)).is_some() && scene.rect_of(list.index(600)).is_none()
+    let items = a.browser_files.items()
+    assert items == 3+901*2
+    let .Some(p) = scene.rect_of(list) else { assert false; return }
+    scene.input_with(mut a,.Wheel { x: p.x+90.0,y: p.y+120.0,dy: 12000.0 },draw,update)
+    assert a.browser_files.offset == 12000
+    let at = a.browser_files.spot(12000)
+    assert at.row == 0 && at.line == (12000-34)/20+1
+    let _ = scene.step_with(a,mut sh,ui.OutlineText {},draw)
+    assert scene.rect_of(list.index(at.item+2)).is_some() && scene.rect_of(list.index(0)).is_none()
+    // Filtering and folders keep the same files open.
+    a.act(.BrowsePatch(.Filter("ui/")))
+    assert a.browser_files.rows.len() == 1 && a.browser_files.items() == 902
+    a.act(.BrowsePatch(.Filter("")))
+    a.act(.BrowsePatch(.Group))
+    assert a.browser_files.items() == 5+901*2
+    a.act(.BrowsePatch(.All(false)))
+    assert a.browser_files.items() == 5 && a.browser_files.expanded.is_empty()
+}

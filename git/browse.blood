@@ -1,0 +1,12 @@
+namespace lizard.git
+
+pub fn browse(root: str, log: bool) -> Vec<lizard.core.RefEntry> needs { std.sys.Env,std.sys.Process,Interest } fails { Problem } {
+    let count = lizard.core.BROWSE_LIMIT
+    if log {
+        let (_,head) = identity(root)?
+        if head == "" { return [] }
+        return lizard.core.log_entries(run(root,["reflog","show","-$count","--date=format:%Y-%m-%d %H:%M","--format=%H%x00%gd%x00%gs%x00%s%x1e","HEAD","--"])?)
+    }
+    let format = "--format=%(refname:strip=2)%00%(objectname)%00%(objecttype)%00%(*objectname)%00%(*objecttype)%00%(creatordate:short)%00%(taggername)%00%(contents:subject)%00%(contents:body)%1e"
+    lizard.core.tag_entries(run(root,["for-each-ref","--sort=-creatordate","--count=$count",format,"refs/tags"])?)
+}

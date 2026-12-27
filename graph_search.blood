@@ -1,0 +1,48 @@
+namespace lizard
+
+// A local filter only hides rows. An indexed Git query replaces the
+// snapshot and cannot be used to reconstruct missing graph edges.
+pub fn App.can_reveal(a: App) -> bool {
+    a.overview() && a.query.trim() != "" && a.repo.search == "" && a.repo.columns > 0 &&
+        a.selected < a.rows.len() && a.rows[a.selected] < a.repo.commits.len()
+}
+
+pub fn App.reveal_match(mut a: App, id: str) {
+    if !a.can_reveal() || a.oid() != id { return }
+    let index = a.rows[a.selected]
+    a.query = ""
+    a.filter_open = false
+    a.rows = lizard.core.filter(a.repo.commits,"")
+    // Keep the selected commit's pending read and any already loaded patch.
+    a.selected = index
+    a.center_selection()
+}
+
+pub fn App.center_selection(mut a: App) {
+    let index = a.selected
+    let row = a.row_height()
+    let height = a.list_height(a.height)
+    let center = (index.to_f32()+0.5)*row-height*0.5
+    a.offset = std.num.clamp(center,0.0f32,std.num.max(0.0f32,a.rows.len().to_f32()*row-height)).to_i64()
+}
+
+// Reuse the sidebar's transient ref finder. Exact tips differ from the
+// "containing" Git query, which also includes descendants of the commit.
+pub fn App.browse_tips(mut a: App, id: str) {
+    if !a.overview() || id == "" { return }
+    let refs: Vec<lizard.core.Ref> = []
+    for kind in [lizard.core.Kind.Local,.Remote,.Tag] {
+        for r in a.repo.refs {
+            if r.id != id || r.kind != kind || !r.on_graph() { continue }
+            refs.push(r.clone())
+            if kind == .Local && r.name == a.repo.branch { refs.swap(0,refs.len()-1) }
+        }
+    }
+    if refs.is_empty() { return }
+    a.notice = "Branches and tags at ${lizard.core.short(id)}   ·   Esc to return"
+    a.containing = .Some(move refs)
+    a.find_ref = true
+    a.ref_query = ""
+    a.nav_offset = 0
+    a.rebuild_nav()
+}

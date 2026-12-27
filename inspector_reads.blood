@@ -1,0 +1,46 @@
+namespace lizard
+
+// Active only for replaceable inspector jobs. The window supplies monotonic
+// time so a fast Git read never creates a transient status label.
+@derive(Copy, Eq) pub enum DiffRead { Idle, Queued, Waiting(u64), Slow }
+
+pub fn App.advance_diff_read(mut a: App, now: u64) -> bool {
+    match a.diff_read {
+        .Queued => a.diff_read = .Waiting(now)
+        .Waiting(start) => if now.saturating_sub(start) >= 450_000_000 {
+            a.diff_read = .Slow
+            return true
+        }
+        _ => {}
+    }
+    false
+}
+
+// Commit ids are immutable within a repository snapshot. Never cache file,
+// index or comparison reads, which can change beneath an open inspector.
+pub struct RecentDiff { id: str, patch: lizard.core.Patch }
+
+pub fn App.remember_diff(mut a: App) {
+    let .Some(.Commit(id)) = a.target else { return }
+    if a.stale || a.patch.limited || a.patch.lines.len() > 1500 { return }
+    let bytes = 0u64
+    for line in a.patch.lines {
+        bytes += line.text.len()
+        if bytes > 196608 { return }
+    }
+    if a.recent_diffs.len() >= 8 { let _ = a.recent_diffs.remove(0) ?? return }
+    a.recent_diffs.push(RecentDiff { id: id.clone(), patch: a.patch.clone() })
+}
+
+pub fn App.recall_diff(mut a: App, id: str) -> bool {
+    if a.stale { return false }
+    for i in 0..a.recent_diffs.len() {
+        if a.recent_diffs[i].id != id { continue }
+        let hit = a.recent_diffs.remove(i) ?? return false
+        a.patch = hit.patch.clone()
+        a.recent_diffs.push(move hit)
+        a.error = ""
+        return true
+    }
+    false
+}

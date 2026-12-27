@@ -1,0 +1,33 @@
+namespace lizard.git
+
+test "history index stores IDs only, survives reload and invalidates on a ref change" {
+    provide { std.sys.Host, Always } {
+        std.r#test.with_temp_dir("query-cache") { dir =>
+            let root = "$dir/repo"
+            std.sys.Fs.create_dir(root)?
+            let base = seed(root)?
+            let _ = add_step(root,"second")?
+            provide { std.sys.Env.Test } {
+                std.sys.Env.Test.set("HOME",dir)
+                let request = lizard.core.PageQuery { query: "author:Git Lizard",limit: 1 }
+                let first = indexed_page(root,request,false)?
+                assert first.more && first.commits[0].subject == "second"
+                request.cursor = first.cursor.clone()
+                request.skip = 1
+                let last = indexed_page(root,request,false)?
+                assert last.commits[0].id == base && !last.more
+                let folder = private_folder("history-v1",false)?
+                let entries = std.sys.Fs.list(folder)?
+                assert entries.len() == 1
+                let text = std.sys.Fs.read_text(std.path.join(folder,entries[0].name))?
+                assert text.contains(base) && !text.contains("Git Lizard") && !text.contains("second")
+                for q in ["code:second","path:second","path:missing"] {
+                    let query = lizard.core.PageQuery { query: q.clone() }
+                    assert indexed_page(root,query,false)?.commits.len() == page(root,query)?.commits.len()
+                }
+                let _ = run(root,["branch","changed"])?
+                assert (try indexed_page(root,request,false)).is_err()
+            }
+        }?
+    }
+}

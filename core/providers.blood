@@ -1,0 +1,118 @@
+namespace lizard.core
+
+// The origin supplies path segments only. Neither API hosts nor links
+// returned by the provider can redirect credentials or browser actions.
+pub struct Destination { label: str, host: str, path: str, endpoint: str, link: str }
+
+pub fn provider_key(url: str) -> str {
+    let github = github_project(url)
+    if github != "" { return github }
+    for host in ["gitlab.com", "bitbucket.org", "dev.azure.com"] {
+        for prefix in ["https://$host/", "git@$host:", "ssh://git@$host/"] {
+            if !url.starts_with(prefix) { continue }
+            let path = url[prefix.len()..url.len()].clone()
+            if path.ends_with(".git") { path = path[0..path.len()-4].clone() }
+            let parts = path.split("/")
+            if parts.len() < 2 || parts.len() > 12 || (host == "bitbucket.org" && parts.len() != 2) { return "" }
+            if host == "dev.azure.com" && (parts.len() != 4 || parts[2] != "_git") { return "" }
+            for part in parts { if github_project("https://github.com/a/$part") == "" { return "" } }
+            return "$host:$path"
+        }
+    }
+    ""
+}
+
+pub fn destination(key: str) -> Destination {
+    let p = key.split(":")
+    if p.len() == 2 && provider_key("https://${p[0]}/${p[1]}.git") == key {
+        let host = p[0].clone()
+        let path = p[1].clone()
+        if host == "gitlab.com" {
+            let encoded = path.replace("/", "%2F")
+            return Destination { label: "GitLab", host, path, endpoint: "https://gitlab.com/api/v4/projects/$encoded/merge_requests?state=opened&per_page=30",
+                link: "https://gitlab.com/$path/-/merge_requests/" }
+        }
+        if host == "bitbucket.org" {
+            return Destination { label: "Bitbucket", host, path, endpoint: "https://api.bitbucket.org/2.0/repositories/$path/pullrequests?state=OPEN&pagelen=30",
+                link: "https://bitbucket.org/$path/pull-requests/" }
+        }
+        let r = path.split("/")
+        return Destination { label: "Azure DevOps", host, path,
+            endpoint: "https://dev.azure.com/${r[0]}/${r[1]}/_apis/git/repositories/${r[3]}/pullrequests?searchCriteria.status=active&%24top=30&api-version=7.1",
+            link: "https://dev.azure.com/$path/pullrequest/" }
+    }
+    if key != "" && github_project("https://github.com/$key.git") == key {
+        return Destination { label: "GitHub", host: "github.com", path: key.clone(),
+            endpoint: "https://api.github.com/repos/$key/pulls?state=open&per_page=30", link: "https://github.com/$key/pull/" }
+    }
+    Destination { label: "", host: "", path: "", endpoint: "", link: "" }
+}
+
+priv fn pair(node: std.json.Cursor, host: str) -> PullRequest fails { std.json.Bad } {
+    let title = node.field("title")?.as_str()?
+    if host == "gitlab.com" {
+        let base = ""
+        let start = ""
+        if node.get_field("diff_refs")? is .Some(refs) && refs.kind()? != .Null {
+            base = refs.str_or("base_sha", "")?
+            start = refs.str_or("start_sha","")?
+        }
+        return PullRequest { title, number: node.field("iid")?.as_u64()?, author: node.field("author")?.str_or("username","unknown")?,
+            source: node.field("source_branch")?.as_str()?, destination: node.field("target_branch")?.as_str()?,
+            head: node.opt_str("sha")? ?? "", base, start, draft: node.bool_or("draft",false)?, decision: "",
+            mergeable: node.str_or("detailed_merge_status","unknown")? }
+    }
+    if host == "dev.azure.com" {
+        let head = ""
+        let base = ""
+        if node.get_field("lastMergeSourceCommit")? is .Some(src) && src.kind()? != .Null { head = src.str_or("commitId","")? }
+        if node.get_field("lastMergeTargetCommit")? is .Some(dst) && dst.kind()? != .Null { base = dst.str_or("commitId","")? }
+        return PullRequest { title, number: node.field("pullRequestId")?.as_u64()?, author: node.field("createdBy")?.str_or("displayName","unknown")?,
+            source: node.field("sourceRefName")?.as_str()?, destination: node.field("targetRefName")?.as_str()?,
+            head, base, draft: node.bool_or("isDraft",false)?, decision: "", mergeable: node.str_or("mergeStatus","unknown")? }
+    }
+    if host == "bitbucket.org" {
+        let src = node.field("source")?
+        let dst = node.field("destination")?
+        return PullRequest { title, number: node.field("id")?.as_u64()?, author: node.field("author")?.str_or("display_name","unknown")?,
+            source: src.field("branch")?.field("name")?.as_str()?, destination: dst.field("branch")?.field("name")?.as_str()?,
+            head: src.field("commit")?.str_or("hash","")?, base: dst.field("commit")?.str_or("hash","")?,
+            draft: node.bool_or("draft",false)?, decision: "", mergeable: "unknown" }
+    }
+    let src = node.field("head")?
+    let dst = node.field("base")?
+    PullRequest { title, number: node.field("number")?.as_u64()?, author: node.field("user")?.str_or("login","unknown")?,
+        source: src.field("ref")?.as_str()?, destination: dst.field("ref")?.as_str()?,
+        head: src.str_or("sha","")?, base: dst.str_or("sha","")?, draft: node.bool_or("draft",false)?, decision: "", mergeable: "unknown" }
+}
+
+pub fn rest_reviews(text: str, host: str) -> Vec<PullRequest> fails { std.json.Bad } {
+    let doc = std.json.Cursor.new(text)
+    let list = match host { "dev.azure.com" => doc.field("value")?, "bitbucket.org" => doc.field("values")?, _ => doc }
+    let out: Vec<PullRequest> = []
+    while list.next_elem()? is .Some(item) {
+        if out.len() == 30 { break }
+        out.push(pair(item, host)?)
+    }
+    out
+}
+
+test "API and web links derive only from canonical project paths" {
+    assert destination(provider_key("git@gitlab.com:org/sub/repo.git")).endpoint.contains("org%2Fsub%2Frepo/")
+    assert destination(provider_key("https://dev.azure.com/a/b/_git/c")).link == "https://dev.azure.com/a/b/_git/c/pullrequest/"
+    assert destination(provider_key("https://bitbucket.org/team/repo")).endpoint.starts_with("https://api.bitbucket.org/")
+    for url in ["https://gitlab.com.evil.org/user/x", "https://dev.azure.com/a/b", "https://gitlab.com/x/%2e", "https://bitbucket.org/a/b?c", "https://gitlab.com/a//b"] {
+        assert provider_key(url) == ""
+    }
+}
+
+test "REST lists retain review identity and never invent comparison bases" {
+    let list = rest_reviews("[{\"iid\":4,\"title\":\"New\",\"author\":{\"username\":\"ana\"},\"source_branch\":\"a\",\"target_branch\":\"b\"}]", "gitlab.com")?
+    assert list[0].base == "" && list[0].number == 4
+    let bit = rest_reviews("{\"values\":[{\"id\":1,\"title\":\"Test\",\"author\":{},\"source\":{\"branch\":{\"name\":\"a\"},\"commit\":{\"hash\":\"123\"}},\"destination\":{\"branch\":{\"name\":\"b\"},\"commit\":{\"hash\":\"456\"}}}]}", "bitbucket.org")?
+    assert bit[0].head == "123" && bit[0].destination == "b"
+    let az = rest_reviews("{\"value\":[{\"pullRequestId\":2,\"createdBy\":{\"displayName\":\"Ana\"},\"sourceRefName\":\"a\",\"targetRefName\":\"b\",\"title\":\"guide\"}]}", "dev.azure.com")?
+    assert az[0].author == "Ana" && az[0].head == ""
+    let gh = rest_reviews("[{\"number\":7,\"user\":{},\"title\":\"guide\",\"head\":{\"ref\":\"a\",\"sha\":\"111\"},\"base\":{\"ref\":\"b\",\"sha\":\"222\"}}]", "github.com")?
+    assert gh[0].number == 7 && gh[0].head == "111"
+}

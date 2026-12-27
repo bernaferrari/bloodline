@@ -1,0 +1,115 @@
+namespace lizard.git
+
+// Git writes its active list with full object IDs. Subject text is just a
+// comment, never an input to Git. Only the reviewed IDs and verbs are saved.
+priv fn pending_steps(root: str, raw: str) -> Vec<lizard.core.ReplayStep> needs { std.sys.Env,std.sys.Process,Interest } fails { Problem } {
+    let unsupported = Problem { message: "This list contains unsupported instructions. Review it in Git with git rebase --edit-todo." }
+    if raw.contains("\x00") || raw.contains("\r") { fail unsupported }
+    let steps: Vec<lizard.core.ReplayStep> = []
+    let args: Vec<str> = ["log","--no-walk=unsorted","--no-ext-diff","--no-textconv","-z","--format=%H%x00%P%x00%an%x00%as%x00%s%x00"]
+    let seen: Set<str> = Set.new()
+    for line in raw.lines() {
+        if line == "" { continue }
+        let n = steps.len()
+        if line == "break" {
+            if n == 0 || steps[n-1].pause_after || steps[n-1].verb == .Drop || steps[n-1].verb == .Edit { fail unsupported }
+            steps[n-1].pause_after = true
+            continue
+        }
+        if n >= 60 { fail Problem { message: "Edit up to 60 remaining commits in Bloodline." } }
+        let row = line.split(" ")
+        if row.len() < 2 || !valid_oid(row[1]) || seen.contains(row[1]) { fail unsupported }
+        let verb: lizard.core.ReplayVerb = match row[0] {
+            "pick" => .Pick, "edit" => .Edit, "fixup" => .Fixup, "squash" => .Squash, "drop" => .Drop
+            _ => fail unsupported
+        }
+        seen.insert(row[1].clone())
+        args.push(row[1].clone())
+        steps.push(lizard.core.ReplayStep { id: row[1].clone(),verb,parent: "",subject: "" })
+    }
+    if steps.is_empty() { fail Problem { message: "No commits remain. Continue to finish the rebase." } }
+    args.push("--")
+    let rows = history(run(root,args)?)?
+    if rows.len() != steps.len() { fail unsupported }
+    for i in 0..rows.len() {
+        if rows[i].id != steps[i].id || rows[i].parents.len() != 1 { fail unsupported }
+        steps[i].subject = rows[i].subject.clone()
+        steps[i].parent = rows[i].parents[0].clone()
+    }
+    move steps
+}
+
+// A pending edit belongs to a single worktree, pause and instruction list.
+// The stamp protects both the time spent editing and the approval window.
+pub fn remaining(root: str, head: str) -> lizard.core.Remaining needs { std.sys.Fs,std.sys.Env,std.sys.Process,Interest } fails { Problem } {
+    let (_,dir) = locations(root)?
+    if !paused_replay(dir)? || identity(root)? != ("",head.clone()) || !valid_oid(head) {
+        fail Problem { message: "The rebase moved. Refresh and inspect the current step." }
+    }
+    let name = rebase_file(dir,"head-name")?.trim()
+    let original = rebase_file(dir,"orig-head")?.trim()
+    let onto = rebase_file(dir,"onto")?.trim()
+    if !name.starts_with("refs/heads/") || !valid_oid(original) || !valid_oid(onto) || resolve_ref(root,name)? != original {
+        fail Problem { message: "The original branch changed. Inspect this rebase in Git." }
+    }
+    if is_edit_stop(dir)? { let _ = edit_guard(root,dir,head,false)? }
+    clean(root,false)?
+    let done = rebase_file(dir,"done")?
+    let raw = rebase_file(dir,"git-rebase-todo")?
+    let stamp = fingerprint(root,"$root\x00$dir\x00$head\x00$name\x00$original\x00$onto\x00$done\x00$raw")?
+    let steps = pending_steps(root,raw)?
+    lizard.core.Remaining { stamp,branch: name[11..name.len()].clone(),steps }
+}
+
+priv fn edit_remaining(root: str, head: str, r: lizard.core.Request) -> Invocation needs { std.sys.Fs,std.sys.Env,std.sys.Process,Interest } fails { Problem } {
+    let before = remaining(root,head)?
+    if r.todo_stamp != before.stamp { fail Problem { message: "The remaining instructions changed. Open them again before saving." } }
+    if r.steps.is_empty() || r.steps == before.steps { fail Problem { message: "Change a step before saving." } }
+    let originals = before.steps.clone()
+    for step in mut originals { step.verb = .Pick; step.pause_after = false }
+    let steps = checked_order(originals,r.steps)?
+    let text = "Update remaining commits on ${before.branch}.\nThe rebase stays paused. Continue separately from Changes.\n\nProposed order\n"
+    for step in steps {
+        text.push("${step.verb.word()}   ${lizard.core.short(step.id)}   ${step.subject}\n")
+        if step.verb == .Reword {
+            let oid = reword_id(root,step,false)?
+            text.push("     New subject   ${step.message}\n     Replay input   $oid\n")
+        }
+        if step.pause_after { text.push("     Pause here\n") }
+    }
+    text.push("\nCurrent order\n")
+    for step in before.steps {
+        text.push("${step.verb.word()}   ${lizard.core.short(step.id)}   ${step.subject}\n")
+        if step.pause_after { text.push("     Pause here\n") }
+    }
+    Invocation { args: ["rebase","--edit-todo"],evidence: move text }
+}
+
+// Git's end counter can lag behind an edited list. Count the live instructions
+// so a newly inserted pause is reflected immediately after saving.
+priv fn instruction_count(raw: str) -> u64 {
+    let count = 0u64
+    for row in raw.lines() {
+        let text = row.trim()
+        if text != "" && !text.starts_with("#") { count += 1 }
+    }
+    count
+}
+
+priv fn rebase_progress(s: lizard.core.Snapshot, dir: str) -> Option<lizard.core.RebaseProgress> needs { std.sys.Fs,std.sys.Env,std.sys.Process,Interest } fails { Problem } {
+    let name = rebase_file(dir,"head-name")?.trim()
+    let onto = rebase_file(dir,"onto")?.trim()
+    if !name.starts_with("refs/heads/") || !valid_oid(onto) { return .None }
+    let destination = lizard.core.short(onto)
+    for r in s.refs {
+        if (r.kind == .Local || r.kind == .Remote) && r.id == onto { destination = r.name.clone(); break }
+    }
+    let step = instruction_count(rebase_file(dir,"done")?)
+    let todo = rebase_file(dir,"git-rebase-todo")?
+    let total = step + instruction_count(todo)
+    let upcoming: Vec<lizard.core.ReplayStep> = if s.paused && total > step { pending_steps(s.root,todo) ?? [] } else { [] }
+    let id = if s.paused { s.head.clone() } else { line(s.root,["rev-parse","--revs-only","--end-of-options","REBASE_HEAD"])? }
+    if !valid_oid(id) || step == 0 { return .None }
+    let subject = line(s.root,["log","-1","--format=%s",id,"--"])?
+    .Some(lizard.core.RebaseProgress { branch: name[11..name.len()].clone(),onto: destination,subject,step,total,upcoming })
+}

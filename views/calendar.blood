@@ -1,0 +1,36 @@
+namespace lizard
+
+priv fn activity_grid(a: App, mut v: ui.View<Msg>, width: f32) {
+    let g = a.repo.calendar
+    if g.peak == 0 || v.height() < 690.0 { return }
+    if a.crimson_art() { ruby_calendar(a,mut v,width-32.0); return }
+    let side = (width - 77.0f32) / 16.0
+    v.col("calendar", ui.Box { gap: 9.0, pad: ui.Insets.xy(6.0, 8.0) }) { mut v =>
+        v.row("caption", ui.Box { align: .Center }) { mut v =>
+            txt(mut v, "title", "Commit activity", 12.0, SOFT)
+            v.space()
+            txt(mut v, "total", "${g.total}", 11.0, DIM)
+        }
+        v.row("weeks", ui.Box { gap: 3.0 }) { mut v =>
+            for week in 0..16u64 {
+                v.col_ix(week, ui.Box { w: .Fixed(side), gap: 3.0 }) { mut v =>
+                    for i in 0..7u64 {
+                        let day = g.days[week * 7 + i]
+                        let ink = if "date:${day.date}" == a.query { color(INK) } else if day.count == 0 { color(LINE) }
+                            else { ui.Color.from_rgb(0x64b2ff, 0.25 + 0.75 * std.f32.sqrt(day.count.to_f32()/g.peak.to_f32())) }
+                        let st = v.style(ui.Style { radius: 2.0, bg: .Some(ink), hover_bg: .Some(color(INK)) })
+                        v.rect("d$i", ui.Box { h: .Fixed(side), style: st })
+                        if day.count > 0 { v.on_click(.Day(day.date.clone())) }
+                    }
+                }
+            }
+        }
+        let from = g.days[0].date
+        let until = g.days[111].date
+        v.row("range", ui.Box { align: .Center }) { mut v =>
+            txt(mut v, "from", from, 10.0, DIM)
+            v.space()
+            txt(mut v, "until", until, 10.0, DIM)
+        }
+    }
+}

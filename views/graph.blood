@@ -1,0 +1,157 @@
+namespace lizard
+
+// The solid rail continues around the portrait. Exclude the translucent
+// edge highlight from the ink width, and keep the outside diameter fixed.
+priv const RAIL_STROKE: f32 = 2.0
+
+priv fn stroke(ink: u32, width: f32) -> ui.canvas.StrokeStyle {
+    ui.canvas.StrokeStyle { ink: color(ink), width }
+}
+priv fn pt(x: f32, y: f32) -> ui.canvas.Pt { ui.canvas.Pt.new(x, y) }
+priv fn dot(mut c: ui.canvas.Ctx, x: f32, y: f32, radius: f32, ink: u32) {
+    c.arc(pt(x, y), radius * 0.5, 0.0, 6.2831853, stroke(ink, radius))
+}
+priv fn dashes(mut c: ui.canvas.Ctx, x: f32, top: f32, bottom: f32, ink: u32) {
+    let y = top
+    while y < bottom {
+        c.line(pt(x,y),pt(x,std.num.min(bottom,y+3.0)),ui.canvas.StrokeStyle { ink: ui.Color.from_rgb(ink,0.65),width: 1.6 })
+        y += 5.5
+    }
+}
+priv fn mark(mut v: ui.View<Msg>, palette: Palette) {
+    v.canvas_static("mark", ui.Size { w: 38.0, h: 38.0 }) { mut c =>
+        let ruby = 0xff4262u32
+        c.line(pt(10.0,5.0),pt(10.0,33.0),stroke(ruby,5.0))
+        for y in [5.0f32,19.0f32] {
+            let x = if y == 5.0 { 28.0f32 } else { 31.0f32 }
+            c.line(pt(10.0,y),pt(20.0,y),stroke(ruby,5.0))
+            c.cubic_bezier(pt(20.0,y),pt(x+3.0,y),pt(x+3.0,y+14.0),pt(20.0,y+14.0),stroke(ruby,5.0))
+            c.line(pt(20.0,y+14.0),pt(10.0,y+14.0),stroke(ruby,5.0))
+        }
+        for y in [5.0f32,19.0f32,33.0f32] {
+            dot(mut c,10.0,y,5.0,palette.nav)
+            dot(mut c,10.0,y,4.6,ruby)
+            dot(mut c,10.0,y,2.65,0xffece8)
+        }
+    }
+}
+priv fn lane_ink(n: u64, palette: Palette) -> u32 {
+    if palette.light {
+        return match n % 6 { 0 => palette.accent, 1 => 0x2c8a4b, 2 => 0x0f7f92, 3 => 0xc25c10, 4 => 0xc03f7e, _ => 0x2b67c9 }
+    }
+    match n % 6 { 0 => palette.accent, 1 => 0x79db99, 2 => 0x67cbd9, 3 => 0xffaa68, 4 => 0xf38db9, _ => 0x7dacf9 }
+}
+
+// Git can list either tip first. Bind the two rail colors to the same
+// roles as the proposed histories without changing History's lane data.
+@derive(Copy) priv struct RailRoles { local: u64 = std.u64.MAX, incoming: u64 = std.u64.MAX }
+priv fn RailRoles.ink(r: RailRoles, n: u64, palette: Palette) -> u32 {
+    lane_ink(if n == r.local { 0u64 } else if n == r.incoming { 1u64 } else { n },palette)
+}
+
+// Adjacent virtual rows clip the same complete path. A stroke that ends
+// at the boundary leaves a wedge on either side of a shallow diagonal.
+priv fn draw_edge(mut c: ui.canvas.Ctx, e: lizard.core.Edge, m: lizard.core.RailMetrics, height: f32, incoming: bool, palette: Palette, roles: RailRoles) {
+    let x = m.x(e.from)
+    let other = m.x(e.to)
+    let y = if incoming { -height*0.5 } else { height*0.5 }
+    // Curve from center to center underneath the markers.
+    // The midpoint controls give the branch the entire row to change lanes.
+    let mid = y+height*0.5
+    let ink = roles.ink(e.color,palette)
+    for pass in 0..2u64 {
+        let st = if pass == 0 { ui.canvas.StrokeStyle { ink: ui.Color.from_rgb(ink,0.16), width: 4.0 } } else { stroke(ink,RAIL_STROKE) }
+        if x == other { c.line(pt(x,y),pt(x,y+height),st); continue }
+        c.cubic_bezier(pt(x,y),pt(x,mid),pt(other,mid),pt(other,y+height),st)
+    }
+}
+
+priv fn graph_row(mut v: ui.View<Msg>, a: App, i: u64, columns: u64, merge: bool, current: bool, filtered: bool, selected: bool, link: Option<u64> = .None, guest: Option<Perch> = .None) {
+    paint_commit(mut v,a,a.repo,i,columns,merge,current,filtered,selected,RailRoles {},link,guest)
+}
+
+priv fn paint_commit(mut v: ui.View<Msg>, a: App, s: lizard.core.Snapshot, i: u64, columns: u64, merge: bool, current: bool, filtered: bool, selected: bool,roles: RailRoles = RailRoles {}, link: Option<u64> = .None, guest: Option<Perch> = .None) {
+    let m = graph_metrics(a)
+    let row = s.lanes[i]
+    let height = a.row_height()
+    let palette = colors(a)
+    let paper = if selected { palette.selected } else if a.overview() { palette.panel } else { palette.bg }
+    // A projected merge has no author yet. Use the merge ring.
+    // The resting gecko takes the place of the portrait on its commit.
+    let taken = guest is .Some(g) && !g.moving && g.row == i.to_f32()
+    let avatars = !taken && a.workspace.preferences.graph_avatars && s.commits[i].author != "" && (filtered || row.lane < columns)
+    let width = m.x(columns-1)+m.gutter
+    let clip = v.style(ui.Style { clip_children: true })
+    v.stack("graph",ui.Box { w: .Fixed(width), h: .Fixed(height), style: clip }) { mut v =>
+        v.canvas_static("rail", ui.Size { w: m.x(columns-1)+m.gutter, h: height }) { mut c =>
+            let folded = !filtered && row.lane >= columns
+            let x = m.x(if filtered { 0 } else { std.num.min(row.lane, columns-1) })
+            let ink = roles.ink(row.color,palette)
+            if !filtered {
+                if link is .Some(at) && at < columns { dashes(mut c,m.x(at),0.0,if current { height*0.5 } else { height },palette.accent) }
+                if i > 0 {
+                    for edge in s.lanes[i-1].edges {
+                        if edge.from < columns && edge.to < columns { draw_edge(mut c, edge, m, height, true, palette, roles) }
+                    }
+                }
+                for edge in row.edges {
+                    if edge.from < columns && edge.to < columns { draw_edge(mut c, edge, m, height, false, palette, roles) }
+                }
+            }
+            if avatars || taken { return }
+            let y = height*0.5
+            let radius = if merge { 5.9f32 } else { 4.9f32 }
+            if folded {
+                // Keep hidden commits distinct from the last visible rail.
+                let at = x + m.pitch*0.55
+                c.line(pt(at-3.0,y-4.0),pt(at+1.0,y),stroke(ink,1.8))
+                c.line(pt(at+1.0,y),pt(at-3.0,y+4.0),stroke(ink,1.8))
+                return
+            }
+            dot(mut c, x, y, if current || selected { 10.0 } else { radius + 2.5 }, paper)
+            if current || selected { c.arc(pt(x, y), 8.3, 0.0, 6.2831853, stroke(ink, 1.45)) }
+            dot(mut c, x, y, radius, ink)
+            if merge { dot(mut c, x, y, 3.0, paper) }
+            else {
+                c.arc(pt(x, y), radius-0.7, 0.12, 3.04, ui.canvas.StrokeStyle { ink: ui.Color.from_rgb(0x000000, 0.24), width: 1.2 })
+                c.arc(pt(x, y), radius-1.0, 3.72, 5.1, ui.canvas.StrokeStyle { ink: ui.Color.from_rgb(0xffffff, 0.70), width: 1.1 })
+            }
+        }
+        if avatars {
+            let x = m.x(if filtered { 0 } else { row.lane })
+            let tint = roles.ink(row.color,palette)
+            let diameter = if a.workspace.compact { 24.0f32 } else { 26.0f32 }
+            let left = x-diameter*0.5
+            v.row("overlay",ui.Box { h: .Fixed(height), w: .Fixed(width), align: .Center, pad: ui.Insets { left } }) { mut v =>
+                let ring = v.style(ui.Style { radius: diameter*0.5, bg: .Some(color(tint)) })
+                v.row("ring",ui.Box { w: .Fixed(diameter), h: .Fixed(diameter), align: .Center, justify: .Center, style: ring }) { mut v =>
+                    author_avatar(a,mut v,s.commits[i],diameter-2.0*RAIL_STROKE)
+                }
+            }
+        }
+        if guest is .Some(g) && std.f32.abs(g.row-i.to_f32()) < (if g.moving { 1.1f32 } else { 0.5f32 }) {
+            climber(mut v,width,height,g.x,height*0.5+(g.row-i.to_f32())*height,g.swing,paper,palette,a.theme() == .Crimson)
+        }
+    }
+}
+
+priv fn graph_metrics(a: App) -> lizard.core.RailMetrics {
+    if !a.workspace.preferences.graph_avatars { return lizard.core.rails(a.workspace.compact) }
+    lizard.core.RailMetrics { pitch: 28.0, inset: 24.0, gutter: 25.0 }
+}
+
+priv fn author_avatar(a: App, mut v: ui.View<Msg>, c: lizard.core.Commit, size: f32) {
+    let swatches: [u32; 10] = [0x298033,0x137e63,0x057d82,0x07779e,0x2f70bf,0x5b67c2,0x7a5fbb,0x9358ac,0xa55095,0xb04c7d]
+    let bg = swatches[lizard.core.author_color(c.author,c.email)]
+    let st = v.style(ui.Style { radius: size*0.5, clip_children: true, bg: .Some(color(bg)) })
+    v.row("avatar",ui.Box { w: .Fixed(size), h: .Fixed(size), align: .Center, style: st }) { mut v =>
+        if a.media.avatar(c.email) is .Some(id) {
+            v.image("face",ui.Size { w: size,h: size },id)
+        } else {
+            let initials = lizard.core.initials(c.author,c.email)
+            let style = v.style(ui.Style { font: ui.Font.aligned(size*0.42,ui.FACE_SEMIBOLD,.Center), color: .Some(color(0xffffff)) })
+            v.text_box("initials",if initials == "" { "?" } else { initials },.Fill,.Hug,style)
+        }
+    }
+    v.describe(0,c.author)
+}

@@ -1,0 +1,52 @@
+namespace lizard
+
+pub fn App.commands(a: App) -> Vec<lizard.core.Operation> {
+    let ops: Vec<lizard.core.Operation> = []
+    if a.read_only { return ops }
+    for op in [lizard.core.Operation.Switch, .SwitchRemote, .CreateSwitch, .Rename, .DeleteBranch, .ForceDeleteBranch, .DeleteTag, .Link, .Agent, .Unlink, .PruneWorktrees,
+        .Save, .ApplyStash, .Pop, .Drop, .StashBranch, .DiscardFile, .DiscardAll, .Connect, .AddRemote, .SetRemoteUrl, .RemoveRemote, .SetUpstream, .Fetch, .Pull, .Push, .Track, .PublishTag, .DeleteRemote, .Merge, .FastForward, .Rebase, .Pick, .Revert,
+        .Bisect, .Good, .Bad, .Skip, .EndBisect, .Reword, .Squash, .Earlier, .Uncommit, .SoftReset, .MixedReset, .HardReset, .ContinueMerge, .AbortMerge, .AmendStep, .EditTodo, .ContinueRebase, .AbortRebase, .ContinuePick, .AbortPick,
+        .ContinueRevert, .AbortRevert, .Ours, .Theirs, .Resolved, .Maintenance(.Gc), .Maintenance(.Fsck), .Maintenance(.PruneRemotes), .Maintenance(.PruneWorktrees), .Maintenance(.CommitGraph)] {
+        if op == .AmendStep && !a.repo.editing_step { continue }
+        if op == .EditTodo && !a.repo.paused { continue }
+        if op == .Uncommit && (a.repo.branch == "" || a.repo.head == "") { continue }
+        if op == .DiscardFile && !(a.target is .Some(.File { side, .. }) && side != .Conflict && side != .Index) { continue }
+        if op.selected() && a.oid() == "" { continue }
+        if op.resolving() && !(a.target is .Some(.File { side: .Conflict, .. })) { continue }
+        if (op == .ApplyStash || op == .Pop || op == .Drop || op == .StashBranch) && !(a.target is .Some(.Stash(_))) { continue }
+        if op.marker() != "" && op.marker() != a.repo.session { continue }
+        ops.push(op)
+    }
+    ops
+}
+
+pub fn App.choose(mut a: App, op: lizard.core.Operation) {
+    if op == .EditTodo {
+        if a.repo.session == "rebase-merge" && a.repo.paused && a.repo.branch == "" {
+            a.queue(.Remaining { root: a.repo.root.clone(),head: a.repo.head.clone() })
+        }
+        return
+    }
+    if a.read_only || (op == .AmendStep && !a.repo.editing_step) { return }
+    a.form = .Operation
+    a.op = op
+    a.draft = if op == .Connect { "" } else if op == .Track || op == .DeleteRemote || op == .PublishTag { "origin/" } else if op.network() { "origin" } else if op == .Switch && a.scope_id != "" { a.label.clone() } else if op == .Switch && a.navigation.focus is .Some(r) && r.kind==.Local { r.name.clone() } else { "" }
+    if op == .Pick { a.picks = []; a.custom_picks = false; a.cherry_target = .None; a.cherry_staged = false; a.cherry_parent = 0; return }
+    if op == .AmendStep && a.repo.rebase_progress is .Some(p) { a.draft = p.subject.clone() }
+    if op is .Configure(key) && a.config is .Some(info) { a.draft = info.value(key) }
+    if op.hint() == "" { a.submit() }
+}
+
+pub fn App.submit(mut a: App) {
+    let op = a.op
+    if op == .Pick { a.preview_pick(); return }
+    let id = if op.selected() { a.oid() } else { "" }
+    let value = a.draft.trim()
+    if a.target is .Some(.Stash(hash)) { id = hash.clone() }
+    if a.target is .Some(.Layer(i, _, _)) && i < a.repo.stack.len() && (op == .Land || op == .Restack || op == .ReplayStack || op == .RollbackStack) {
+        id = a.repo.stack[i].tip.clone()
+        value = a.repo.stack[i].id.clone()
+    }
+    if op.resolving() && a.target is .Some(.File { path, .. }) { value = path.clone() }
+    a.prepare(.Run(lizard.core.Request { op, value, id }))
+}

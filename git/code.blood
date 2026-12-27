@@ -1,0 +1,47 @@
+namespace lizard.git
+
+
+
+pub fn search_code(root: str, query: lizard.core.CodeQuery) -> lizard.core.CodeResults needs { std.sys.Env,std.sys.Process,Interest } fails { Problem } {
+    if !query.ready() { fail Problem { message: "Enter at least two characters on one line." } }
+    if !query.history {
+        let args: Vec<str> = ["grep","-n","-I","-z","-F","--column","--untracked","--full-name","--no-textconv","--no-color","--no-recurse-submodules"]
+        if !query.exact_case { args.push("-i") }
+        if query.word { args.push("-w") }
+        args.push("-e")
+        args.push(query.text.clone())
+        args.push("--")
+        let (raw,cut) = capture_some(root,args,15)?
+        return query.in_files(raw,cut)
+    }
+    let (branch,head) = identity(root)?
+    let args: Vec<str> = ["log","--branches","--remotes","--tags","-G${query.escaped()}","-p","-U0","--find-renames","--no-textconv","--no-ext-diff","--no-color","--no-show-signature","--no-notes",
+        "--submodule=short","--src-prefix=a/","--dst-prefix=b/","--date=short","--encoding=UTF-8","--format=%x00%H%x00%an%x00%ad%x00%s"]
+    if !query.exact_case { args.push("--regexp-ignore-case") }
+    if branch == "" && head != "" { args.push(head.clone()) }
+    args.push("--")
+    let (raw,cut) = capture_some(root,args,30)?
+    query.in_history(raw,cut)
+}
+
+// A file as it is on disk now, read as text and never followed through a
+// link. Far into a long file only the part around `line` is loaded.
+pub fn working_file(root: str, path: str, line: u64) -> lizard.core.Patch needs { std.sys.Fs } fails { Problem } {
+    let gone = Problem { message: "This file changed or moved. Search again." }
+    if path == "" || path.starts_with("/") || path.split("/").contains("..") || path.contains("\x00") { fail gone }
+    let full = std.path.join(root,path)
+    let info = std.sys.Fs.lstat(full) ?? fail gone
+    if info.kind != .File || (std.sys.Fs.resolve(full) ?? "") != full { fail gone }
+    if info.len > 8388608 { fail Problem { message: "This file is larger than 8 MiB. Open it in your editor." } }
+    let data = std.bytes.Bytes.new()
+    std.sys.Fs.read_into(full,mut data) ?? fail gone
+    let text = decode_text(data) ?? std.bytes.Bytes.into_str_lossy(move data)
+    let first = if line > 4000 { line-2000 } else { 0u64 }
+    let at = 0u64
+    let left = first
+    while left > 0 && at < text.len() { if text.byte(at) == 10 { left -= 1 }; at += 1 }
+    let p = lizard.core.patch(text[at..text.len()],true)
+    p.first = first
+    if first > 0 { p.limited = true }
+    move p
+}

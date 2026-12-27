@@ -1,0 +1,200 @@
+namespace lizard
+
+test "cherry-pick chooser activates by pointer and keyboard and previews only" {
+    let a = orbit_demo()
+    a.read_only = false
+    a.repo.branch = "main"
+    a.repo.head = "m"
+    a.selected = 2
+    a.act(.Choose(.Pick))
+    assert a.form == .Operation && a.op == .Pick && !a.cherry_staged && a.pending.is_none()
+    let scene = ui.Scene.open<Msg>(4096,1020.0,620.0)
+    let sh = ui.FakeShell {}
+    let _ = scene.step_with(a,mut sh,ui.OutlineText {},draw)
+    let key = ui.key("root").child("app").child("body").child("detail").child("cherry").child("modes").child("index")
+    let .Some(rect) = scene.rect_of(key) else { assert false; return }
+    let x = rect.x+rect.w*0.5
+    let y = rect.y+rect.h*0.5
+    scene.input_with(mut a,.Down { x,y },draw,update)
+    scene.input_with(mut a,.Up { x,y },draw,update)
+    assert a.cherry_staged
+    let _ = scene.step_with(a,mut sh,ui.OutlineText {},draw)
+    scene.input_with(mut a,.Key { key: .Up,mods: ui.Mods {} },draw,update)
+    assert !a.cherry_staged
+    scene.input_with(mut a,.Key { key: .Down,mods: ui.Mods {} },draw,update)
+    scene.input_with(mut a,.Key { key: .Enter,mods: ui.Mods {} },draw,update)
+    assert a.pending is .Some(job) && job.task is .Prepare { action: .Run(r), .. } && r.op == .Pick && r.options == .NoCommit && r.id == "a"
+    assert !a.writing
+    a.act(.Cancel)
+    assert a.pending.is_none()
+    a.act(.Choose(.Pick))
+    a.act(.Prepare)
+    assert a.pending is .Some(job) && job.task is .Prepare { action: .Run(r), .. } && r.options == .Default && r.id == "a"
+}
+
+test "cherry-pick chooser requires a merge baseline and rejects a dirty checkout before planning" {
+    let a = orbit_demo()
+    a.read_only = false
+    a.repo.head = "x"
+    a.repo.branch = "main"
+    a.act(.Choose(.Pick))
+    a.act(.Prepare)
+    assert a.cherry_problem().contains("mainline") && a.pending.is_none()
+    a.selected = 2
+    a.repo.changes.push(lizard.core.Change { path: "work",side: .Work,code: "M" })
+    a.act(.Prepare)
+    assert a.cherry_problem().contains("stash") && a.pending.is_none()
+    a.repo.session = "CHERRY_PICK_HEAD"
+    a.page = .Changes
+    assert a.resuming() && !a.quick_commit()
+}
+
+test "cherry-pick mainline chooser pins parent number and ID by mouse and keyboard" {
+    let a = orbit_demo()
+    a.read_only = false
+    a.repo.branch = "main"
+    a.repo.head = "x"
+    a.act(.Choose(.Pick))
+    let scene = ui.Scene.open<Msg>(4096,1020.0,620.0)
+    let sh = ui.FakeShell {}
+    let _ = scene.step_with(a,mut sh,ui.OutlineText {},draw)
+    let key = ui.key("root").child("app").child("body").child("detail").child("cherry")
+    let .Some(rect) = scene.rect_of(key.child("mainline").child("parents").child("parent0")) else { assert false; return }
+    assert a.pick_mainline().is_none() && a.pending.is_none()
+    let x = rect.x+rect.w*0.5
+    let y = rect.y+rect.h*0.5
+    scene.input_with(mut a,.Down { x,y },draw,update)
+    scene.input_with(mut a,.Up { x,y },draw,update)
+    assert a.pick_mainline() is .Some(choice) && choice.number == 1 && choice.id == "a"
+    let _ = scene.step_with(a,mut sh,ui.OutlineText {},draw)
+    let .Some(btn) = scene.rect_of(key.child("review").child("preview")) else { assert false; return }
+    assert btn.y+btn.h<=620.0
+    scene.input_with(mut a,.Key { key: .Right,mods: ui.Mods {} },draw,update)
+    scene.input_with(mut a,.Key { key: .Enter,mods: ui.Mods {} },draw,update)
+    assert a.pending is .Some(job) && job.task is .Prepare { action: .Run(r), .. } && r.mainline is .Some(parent) && parent.id == "b" && parent.number == 2
+    assert !a.writing
+}
+
+test "cherry-pick destination switch returns to the pinned source with separate approval" {
+    let a = orbit_demo()
+    a.read_only = false
+    a.repo.branch = "main"
+    a.repo.head = "m"
+    a.repo.refs = [
+        lizard.core.Ref { kind: .Local,id: "m",name: "main" },
+        lizard.core.Ref { kind: .Remote,id: "b",name: "origin/upstream" },
+        lizard.core.Ref { kind: .Local,id: "x",name: "release" }
+    ]
+    a.act(.Choose(.Pick))
+    assert a.cherry_blocker().contains("tip")
+    let scene = ui.Scene.open<Msg>(4096,1020.0,620.0)
+    let sh = ui.FakeShell {}
+    let _ = scene.step_with(a,mut sh,ui.OutlineText {},draw)
+    scene.input_with(mut a,.Key { key: .Down,mods: ui.Mods { shift: true } },draw,update)
+    assert a.pick_destination().name == "release"
+    a.act(.Ref(0))
+    assert a.pick_destination().name == "main" && a.pending.is_none()
+    a.act(.Ref(2))
+    a.act(.CherryParent(2))
+    a.act(.Cherry(true))
+    a.act(.Prepare)
+    assert a.pending is .Some(job) && job.task is .Prepare { action: .Run(req),.. } && req.op == .Switch && req.value == "release" && req.id == "x"
+    a.pending = .None
+    let p = lizard.core.Plan { root: "/example",head: "m",branch: "main",dir: "/example/.git",index: "",preview: "",command: "git switch release",
+        action: .Run(lizard.core.Request { op: .Switch,id: "x",value: "release" }) }
+    a.accept(Reply { ticket: a.ticket,outcome: .Prepared { plan: p,patch: lizard.core.Patch {} } })
+    a.act(.Apply)
+    assert a.resume_pick.is_none() && !a.writing
+    a.act(.Trust)
+    a.act(.Apply)
+    assert a.writing && a.resume_pick.is_some()
+    a.pending = .None
+    a.accept(Reply { ticket: a.ticket,outcome: .Applied("git switch release") })
+    let next = a.repo.clone()
+    next.head = "x"
+    next.branch = "release"
+    next.commits.swap(0,2)
+    a.pending = .None
+    a.accept(Reply { ticket: a.ticket,outcome: .Loaded { snapshot: move next,id: "",label: "All branches",limit: 200 } })
+    assert a.choosing_pick() && a.oid() == "m" && a.cherry_parent == 2 && a.cherry_staged
+    assert !a.writing && a.resume_pick.is_none() && a.plan.is_none()
+    assert a.pending is .Some(job) && job.task is .Review { target: .Commit(id),.. } && id == "m"
+    a.act(.Prepare)
+    assert a.pending is .Some(job) && job.task is .Prepare { branch: "release",head: "x",action: .Run(req),.. } && req.op == .Pick && req.id == "m" && req.options == .NoCommit
+}
+
+test "cherry-pick destination refuses changed source or checkout on reload" {
+    for state in ["branch","head","source","parents","dirty","session","outside"] {
+        let a = orbit_demo()
+        a.read_only = false
+        a.repo.branch = "release"
+        a.repo.head = "x"
+        let next = ResumePick { root: "/example",branch: "release",head: "x",source: "m",parents: ["a","b"],staged: false,mainline: 1 }
+        if state == "branch" { a.repo.branch = "main" }
+        if state == "head" { a.repo.head = "other" }
+        if state == "source" { a.repo.commits[0].id = "new"; a.scope_id = "m" }
+        if state == "parents" { a.repo.commits[0].parents.swap(0,1) }
+        if state == "dirty" { a.repo.changes.push(lizard.core.Change { side: .New, code: "?",path: "tmp" }) }
+        if state == "session" { a.repo.session = "MERGE_HEAD" }
+        if state == "outside" { a.repo.root = "/other" }
+        a.restore_pick(next)
+        assert !a.choosing_pick() && a.pending.is_none() && !a.writing
+    }
+}
+
+test "cherry-pick destination can recover a source outside the first page" {
+    let a = orbit_demo()
+    a.read_only = false
+    a.repo.branch = "release"
+    a.repo.head = "x"
+    let next = ResumePick { root: "/example",branch: "release",head: "x",source: "m",parents: ["a","b"],staged: false,mainline: 1 }
+    let scoped = a.repo.clone()
+    a.repo.commits[0].id = "new"
+    a.restore_pick(next)
+    assert a.pending is .Some(job) && job.task is .Load { id: "m",.. } && !a.writing
+    a.pending = .None
+    a.accept(Reply { ticket: a.ticket,outcome: .Loaded { snapshot: move scoped,id: "m",label: "Cherry-pick source",limit: 200 } })
+    assert a.choosing_pick() && a.oid() == "m" && a.cherry_parent == 1 && a.resume_pick.is_none()
+}
+
+test "cherry-pick batch selects in topological order and preserves custom order across a switch" {
+    let a = orbit_demo()
+    a.read_only = false
+    a.repo.branch = "main"
+    a.repo.head = "m"
+    a.selected = 2
+    a.act(.Choose(.Pick))
+    let scene = ui.Scene.open<Msg>(4096,1020.0,620.0)
+    let sh = ui.FakeShell {}
+    let _ = scene.step_with(a,mut sh,ui.OutlineText {},draw)
+    let panel = ui.key("root").child("app").child("body").child("detail").child("cherry")
+    let .Some(rect) = scene.rect_of(panel.child("heading").child("batch")) else { assert false; return }
+    let x = rect.x+rect.w*0.5
+    let y = rect.y+rect.h*0.5
+    scene.input_with(mut a,.Down { x,y },draw,update)
+    scene.input_with(mut a,.Up { x,y },draw,update)
+    a.act(.Prepare)
+    assert a.picks.len() == 1 && a.pending.is_none()
+    a.act(.Select(0))
+    assert a.picks.len() == 1 && a.error.contains("merge")
+    a.act(.Select(3))
+    a.act(.Select(1))
+    a.act(.Select(4))
+    assert a.picks.len() == 4 && a.picks[0].id == "root" && a.picks[1].id == "b" && a.picks[2].id == "a" && a.picks[3].id == "x"
+    a.act(.Select(1))
+    a.act(.CherryRemove(0))
+    a.act(.CherryMove(1,false))
+    assert a.picks.len() == 2 && a.picks[0].id == "a" && a.picks[1].id == "b"
+    scene.invalidate()
+    let _ = scene.step_with(a,mut sh,ui.OutlineText {},draw)
+    let .Some(btn) = scene.rect_of(panel.child("review").child("preview")) else { assert false; return }
+    assert btn.y+btn.h<=620.0
+    a.remember_pick("/example",lizard.core.Request { op: .Switch,id: "x",value: "release" })
+    let .Some(held) = std.mem.replace(mut a.resume_pick,.None) else { assert false; return }
+    a.repo.branch = "release"
+    a.repo.head = "x"
+    a.restore_pick(held)
+    a.act(.Prepare)
+    assert a.pending is .Some(job) && job.task is .Prepare { action: .Run(r),branch: "release", .. } && r.picks.len() == 2 && r.picks[0].id == "a" && r.picks[1].id == "b" && r.options == .Default
+    assert !a.writing && a.custom_picks
+}

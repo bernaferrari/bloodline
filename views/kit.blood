@@ -1,0 +1,218 @@
+namespace lizard
+
+priv const INK: u32 = 0xeff0f6
+priv const SOFT: u32 = 0xbfc1cf
+priv const DIM: u32 = 0x9397ab
+priv const ACCENT: u32 = 0xa49dff
+priv const GREEN: u32 = 0x8eda9e
+priv const RED: u32 = 0xff918c
+priv const GOLD: u32 = 0xefbb79
+priv const BG: u32 = 0x161820
+priv const NAV: u32 = 0x10121a
+priv const PANEL: u32 = 0x1c1f29
+priv const LINE: u32 = 0x2b2e3a
+priv const HOVER: u32 = 0x242733
+priv const BUTTON: u32 = 0x272a36
+priv const BUTTON_HOVER: u32 = 0x323643
+priv const PRIMARY: u32 = 0xa39aff
+priv const PRIMARY_HOVER: u32 = 0xbcb6ff
+priv const ON_PRIMARY: u32 = 0x191635
+priv const ON_ACCENT: u32 = 0x17152a
+priv const SELECTED_HOVER: u32 = 0x353754
+priv const SELECTED: u32 = 0x2c2d48
+// Separators inside a panel. LINE is for its edge.
+priv const HAIR: u32 = 0x242732
+priv const HUNK: u32 = 0x1e212c
+priv const DIFF_ADD: u32 = 0x14291f
+priv const DIFF_DEL: u32 = 0x331d20
+priv const DIFF_ADD_MARK: u32 = 0x254d38
+priv const DIFF_DEL_MARK: u32 = 0x59292e
+priv const DIFF_HIT: u32 = 0x574520
+
+priv fn color(rgb: u32) -> ui.Color { ui.Color.from_rgb(rgb, 1.0) }
+priv fn surface(mut v: ui.View<Msg>, bg: u32) -> ui.StyleId {
+    v.style(ui.Style { bg: .Some(color(bg)), clip_children: true })
+}
+priv fn font(mut v: ui.View<Msg>, size: f32, ink: u32, face: u8) -> ui.StyleId {
+    v.style(ui.Style { color: .Some(color(ink)), font: ui.Font.sized(size, face) })
+}
+priv fn txt(mut v: ui.View<Msg>, key: str, text: str, size: f32, ink: u32) {
+    v.text(key, text, font(mut v, size, ink, ui.FACE_MEDIUM))
+}
+priv fn mono(mut v: ui.View<Msg>, key: str, text: str, size: f32, ink: u32) {
+    v.text(key, text, font(mut v, size, ink, ui.FACE_MONO))
+}
+priv fn fit(mut v: ui.View<Msg>, raw: str, width: f32, size: f32, face: u8) -> str {
+    let f = ui.Font.sized(size, face)
+    let text = lizard.core.display(raw)
+    if width < size { return "" }
+    if v.measure_text(text, f) <= width { return text }
+    let low: u64 = 0
+    let high = text.len()
+    while low < high {
+        let mid = (low + high + 1) / 2
+        if v.measure_text(text[0..text.floor_char_boundary(mid)], f) + size <= width { low = mid }
+        else { high = mid - 1 }
+    }
+    "${text[0..text.floor_char_boundary(low)]}…"
+}
+priv fn rule(mut v: ui.View<Msg>, key: str, vertical: bool) {
+    let st = surface(mut v, LINE)
+    if vertical { v.rect(key, ui.Box { w: .Fixed(1.0), h: .Fill, style: st }) }
+    else { v.rect(key, ui.Box { h: .Fixed(1.0), style: st }) }
+}
+priv fn clickable(mut v: ui.View<Msg>, active: bool, radius: f32) -> ui.StyleId {
+    v.style(ui.Style { radius, clip_children: true, bg: .Some(if active { color(SELECTED) } else { ui.Color.clear() }),
+        hover_bg: .Some(color(if active { SELECTED_HOVER } else { HOVER })), pressed_bg: .Some(color(LINE)) })
+}
+// Blood buttons default to a leading label and an 8-point text inset.
+// Let the layout engine measure the label with the same symmetric insets
+// used for painting so font fallback and fractional widths remain centered.
+priv fn label_button(mut v: ui.View<Msg>, key: str, label: str, style: ui.Style, pad: f32, h: f32, move msg: Msg) {
+    let centered = style
+    centered.pad = ui.Insets.xy(pad,4.0)
+    centered.text_align = .Some(.Center)
+    centered.text_trim = .Cap
+    v.button_box(key,label,.Hug,.Fixed(h),v.style(centered),move msg)
+}
+priv fn button(mut v: ui.View<Msg>, key: str, title: str, move msg: Msg, primary: bool) {
+    let st = ui.Style {
+        radius: 7.0, bg: .Some(color(if primary { PRIMARY } else { BUTTON })),
+        color: .Some(color(if primary { ON_PRIMARY } else { INK })), font: ui.Font.sized(12.5, ui.FACE_MEDIUM),
+        hover_bg: .Some(color(if primary { PRIMARY_HOVER } else { BUTTON_HOVER })), pressed_bg: .Some(color(SELECTED)),
+        border_w: 1.0, border: .Some(ui.Color.from_rgb(0xffffff, 0.075))
+    }
+    label_button(mut v,key,title,st,11.0,29.0,move msg)
+}
+// One choice in a set, or an option that is on. Only the next step in a view
+// uses the solid primary fill, so a selected choice is tinted instead.
+priv fn toggle(mut v: ui.View<Msg>, key: str, title: str, move msg: Msg, on: bool) {
+    let st = ui.Style {
+        radius: 7.0, bg: .Some(color(if on { SELECTED } else { BUTTON })),
+        color: .Some(color(if on { INK } else { SOFT })), font: ui.Font.sized(12.5, ui.FACE_MEDIUM),
+        hover_bg: .Some(color(if on { SELECTED_HOVER } else { BUTTON_HOVER })), pressed_bg: .Some(color(SELECTED)),
+        border_w: 1.0, border: .Some(if on { ui.Color.from_rgb(ACCENT,0.45) } else { ui.Color.from_rgb(0xffffff,0.075) })
+    }
+    label_button(mut v,key,title,st,11.0,29.0,move msg)
+    v.describe(if on { ui.SELECTED } else { 0u8 },title)
+}
+priv fn badge(mut v: ui.View<Msg>, key: str, title: str, ink: u32) {
+    let st = v.style(ui.Style { radius: 5.0, bg: .Some(ui.Color.from_rgb(ink, 0.12)) })
+    v.row(key, ui.Box { w: .Hug, h: .Fixed(20.0), align: .Center, pad: ui.Insets.xy(6.0, 0.0), style: st }) { mut v =>
+        txt(mut v, "name", title, 11.0, ink)
+    }
+}
+// Hints share the value's ink in Blood, so an empty field takes a quieter
+// one. Every text input uses this style to keep empty and filled distinct.
+priv fn input_style(mut v: ui.View<Msg>, empty: bool, bg: u32) -> ui.StyleId {
+    v.style(ui.Style { radius: 8.0, bg: .Some(color(bg)), border: .Some(color(LINE)), hover_border: .Some(color(BUTTON_HOVER)), border_w: 1.0,
+        color: .Some(color(if empty { DIM } else { INK })), caret_ink: .Some(color(ACCENT)),
+        font: ui.Font.sized(13.0, ui.FACE_REGULAR), pad: ui.Insets.xy(10.0, 5.0) })
+}
+priv fn input(mut v: ui.View<Msg>, key: str, hint: str, value: str, bg: u32, send: |move str| -> Msg) {
+    v.field(key, hint, value, ui.FieldSpec { w: .Fill, h: .Fixed(32.0), style: input_style(mut v, value == "", bg) }) { move text => send(move text) }
+}
+priv fn field(mut v: ui.View<Msg>, key: str, hint: str, value: str, search: bool) {
+    input(mut v,key,hint,value,BG) { move text => if search { .Search(move text) } else { .Edit(move text) } }
+}
+// A focused field on macOS claims the arrows before any window shortcut.
+// Call this right after the field to keep moving through its results.
+priv fn list_keys(mut v: ui.View<Msg>, move up: Msg, move down: Msg) {
+    v.on_key(.Up,ui.Mods {},move up)
+    v.on_key(.Down,ui.Mods {},move down)
+}
+// The glass is part of the control. The field inside keeps the caller's key.
+priv fn search_box(mut v: ui.View<Msg>, key: str, hint: str, value: str, active: bool, send: |move str| -> Msg) {
+    let frame = v.style(ui.Style { radius: 8.0, bg: .Some(color(BG)), border: .Some(color(if active { ACCENT } else { LINE })),
+        hover_border: .Some(color(if active { ACCENT } else { BUTTON_HOVER })), border_w: 1.0 })
+    let mac = std.os.target_os() == 1
+    v.row("box",ui.Box { w: .Fill, h: .Fixed(32.0), align: .Center, pad: ui.Insets { left: if mac { 10.0 } else { 0.0 } }, style: frame }) { mut v =>
+        icon(mut v,"glass","magnifyingglass",13.0,DIM)
+        let style = v.style(ui.Style { bg: .Some(ui.Color.clear()), color: .Some(color(if value == "" { DIM } else { INK })), caret_ink: .Some(color(ACCENT)),
+            font: ui.Font.sized(13.0,ui.FACE_REGULAR), pad: ui.Insets.xy(8.0,5.0), radius: 7.0, focus_for: v.scope_id() })
+        v.field(key,hint,value,ui.FieldSpec { w: .Fill,h: .Fixed(30.0),style }) { move text => send(move text) }
+        list_keys(mut v,.Step(false),.Step(true))
+    }
+}
+priv fn visible(count: u64, offset: i64, height: f32, row: f32) -> ui.ListAt {
+    let y = std.num.clamp(offset.to_f32(), 0.0, std.num.max(0.0f32, count.to_f32() * row - height))
+    let first = (y / row).to_u64()
+    ui.ListAt { first, anchor: first, end: std.num.min(count, first + (height / row).to_u64() + 2),
+        top: first.to_f32() * row - y, sticky: .None, count }
+}
+// Where a list is and how far it can go.
+@derive(Copy) priv struct Travel { list: List, offset: i64, max: f32 }
+priv fn main_travel(a: App, h: f32) -> Travel { Travel { list: .Main,offset: a.offset,max: a.list_total()-a.list_height(h) } }
+priv fn nav_travel(a: App, h: f32, w: f32) -> Travel { Travel { list: .Nav,offset: a.nav_offset,max: a.nav.len().to_f32()*31.0-a.nav_height(h,w) } }
+priv fn scrolled(t: Travel, e: ui.InputEvent) -> ui.Reply<Msg> {
+    let .Wheel { dy,.. } = e.kind else { return .Pass }
+    let step = if dy > 0.0 && dy < 1.0 { 1i64 } else if dy < 0.0 && dy > -1.0 { -1i64 } else { std.f32.round(dy).to_i64() }
+    if step == 0 { return .Pass }
+    .Send(.Scroll { list: t.list,dy: std.num.clamp(t.offset+step,0i64,std.num.max(0i64,t.max.to_i64()))-t.offset })
+}
+// Blood gives the wheel to the nearest input handler only and `.Pass` does
+// not reach the list. A row with its own handler must end in `scrolled`.
+priv fn wheel(mut v: ui.View<Msg>, list: List, offset: i64, max: f32) {
+    let t = Travel { list,offset,max }
+    v.on_input() { move e => scrolled(t,e) }
+}
+
+priv fn quiet(mut v: ui.View<Msg>, key: str, label: str, move msg: Msg) {
+    let st = ui.Style { radius: 6.0, bg: .Some(ui.Color.clear()), color: .Some(color(SOFT)), font: ui.Font.sized(12.0, ui.FACE_MEDIUM),
+        hover_bg: .Some(color(HOVER)), pressed_bg: .Some(color(SELECTED)) }
+    label_button(mut v,key,label,st,8.0,28.0,move msg)
+}
+
+// SF Symbols exist on macOS only. Elsewhere the adjacent label carries the
+// meaning, so an icon draws nothing and takes no room.
+priv fn icon(mut v: ui.View<Msg>, key: str, symbol: str, size: f32, ink: u32) {
+    if std.os.target_os() != 1 { return }
+    let side = size+3.0
+    v.icon_styled(key,symbol,ui.Size { w: side,h: side },ui.IconSpec {},font(mut v,size,ink,ui.FACE_MEDIUM))
+}
+priv fn chevron(mut v: ui.View<Msg>, key: str, open: bool) {
+    if std.os.target_os() != 1 { txt(mut v,key,if open { "⌄" } else { "›" },13.0,DIM); return }
+    icon(mut v,key,if open { "chevron.down" } else { "chevron.right" },8.5,DIM)
+}
+@derive(Copy, Eq) priv enum Emphasis { Quiet, Tinted, Primary }
+// An icon and its label as one target. The label is always announced.
+priv fn action(mut v: ui.View<Msg>, key: str, symbol: str, label: str, emphasis: Emphasis, hint: str, move msg: Msg) {
+    let (bg,over,ink) = match emphasis {
+        .Quiet => (ui.Color.clear(),HOVER,SOFT)
+        .Tinted => (color(SELECTED),SELECTED_HOVER,ACCENT)
+        .Primary => (color(PRIMARY),PRIMARY_HOVER,ON_PRIMARY)
+    }
+    let style = v.style(ui.Style { radius: 7.0, bg: .Some(bg), hover_bg: .Some(color(over)), pressed_bg: .Some(color(if emphasis == .Primary { PRIMARY_HOVER } else { SELECTED })) })
+    v.row(key,ui.Box { w: .Hug, h: .Fixed(30.0), align: .Center, gap: 6.0, pad: ui.Insets.xy(9.0,0.0), style }) { mut v =>
+        if symbol != "" { icon(mut v,"icon",symbol,12.5,ink) }
+        // Tinted fills keep the label in full ink so it stays readable in every theme.
+        txt(mut v,"label",label,12.5,if emphasis == .Tinted { INK } else { ink })
+        if hint != "" { txt(mut v,"hint",hint,11.5,DIM) }
+    }
+    v.on_click(move msg)
+    v.describe(0,label)
+}
+// Every pane of the workspace sits in one rounded card. Panes that touch
+// share the edge between them.
+priv fn pane(mut v: ui.View<Msg>, bg: u32, left: bool, right: bool) -> ui.StyleId {
+    let l = if left { 11.0f32 } else { 0.0f32 }
+    let r = if right { 11.0f32 } else { 0.0f32 }
+    v.style(ui.Style { bg: .Some(color(bg)), border: .Some(color(LINE)), border_w: 1.0, clip_children: true, radii: .Some(ui.CornerRadii { tl: l,tr: r,br: r,bl: l }) })
+}
+// Rows draw the separator below themselves without changing their layout.
+priv fn hairline(mut v: ui.View<Msg>, height: f32, width: f32) {
+    v.row("hair",ui.Box { w: .Fixed(0.0), h: .Fixed(height), align: .End }) { mut v =>
+        v.rect("line",ui.Box { w: .Fixed(width), h: .Fixed(1.0), style: surface(mut v,HAIR) })
+    }
+}
+
+priv fn headline(mut v: ui.View<Msg>, title: str) {
+    let mac = std.os.target_os() == 1
+    v.text("headline", title, font(mut v, if mac { 27.0 } else { 22.0 }, INK, if mac { ui.FACE_USER } else { ui.FACE_SEMIBOLD }))
+    v.describe_heading()
+}
+
+// A quiet seam that lights up where it can be dragged.
+priv fn divider(mut v: ui.View<Msg>) -> ui.StyleId {
+    v.style(ui.Style { bg: .Some(ui.Color.clear()),hover_bg: .Some(ui.Color.from_rgb(ACCENT,0.55)),pressed_bg: .Some(color(ACCENT)),overlay: true,radius: 2.0 })
+}

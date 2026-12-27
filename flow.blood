@@ -1,0 +1,164 @@
+namespace lizard
+
+@derive(Copy,Eq) pub enum FlowRole { Production, Development, Topic }
+@derive(Eq) pub enum FlowAction { Defaults, Edit(lizard.core.ConfigKey), Open, Kind(lizard.core.FlowKind), Name(str), Start, Develop, Finish(FlowRole), TagRelease, Cleanup }
+pub struct Flow {
+    in_production: bool = false, in_development: bool = false
+    defaults: bool = false, root: str = "", config: lizard.core.FlowConfig = lizard.core.FlowConfig {}
+    kind: lizard.core.FlowKind = .Feature, name: str = "", main: str = "", develop: str = "", topic: str = ""
+}
+
+pub fn Flow.base(f: Flow) -> str { if f.kind == .Hotfix { f.main.clone() } else { f.develop.clone() } }
+pub fn Flow.prefix(f: Flow) -> str { f.config.prefix(f.kind) }
+pub fn Flow.selected(f: Flow,role: FlowRole) -> str {
+    match role { .Production => f.main.clone(), .Development => f.develop.clone(), .Topic => f.topic.clone() }
+}
+pub fn Flow.accepts(f: Flow,role: FlowRole,r: lizard.core.Ref) -> bool {
+    if r.kind != .Local { return false }
+    match role {
+        .Production => r.name != f.develop && r.name != f.topic
+        .Development => r.name != f.main && r.name != f.topic
+        .Topic => r.name != f.main && r.name != f.develop && r.name.starts_with(f.prefix()) && r.name.len()>f.prefix().len()
+    }
+}
+pub fn App.local_flow_ref(a: App,name: str) -> Option<u64> {
+    for i in 0..a.repo.refs.len() {
+        if a.repo.refs[i].kind == .Local && a.repo.refs[i].name == name { return .Some(i) }
+    }
+    .None
+}
+priv fn App.flow_default(a: App,configured: str,names: Vec<str>) -> str {
+    if configured != "" { return if a.local_flow_ref(configured).is_some() { configured.clone() } else { "" } }
+    for name in names { if a.local_flow_ref(name).is_some() { return name.clone() } }
+    ""
+}
+priv fn App.flow_contains(a: App, name: str) -> bool {
+    let dest = a.local_flow_ref(name) ?? return false
+    let topic = a.local_flow_ref(a.flow.topic) ?? return false
+    a.repo.includes_tip(a.repo.refs[dest].id,a.repo.refs[topic].id)
+}
+
+priv fn App.flow_progress(mut a: App) {
+    a.flow.in_production = a.flow_contains(a.flow.main)
+    a.flow.in_development = a.flow_contains(a.flow.develop)
+}
+
+pub fn App.can_retire_topic(a: App) -> bool {
+    let f = a.flow
+    f.in_development && (f.kind == .Feature || f.in_production) &&
+        (a.repo.branch==f.develop || (f.kind != .Feature && a.repo.branch==f.main))
+}
+
+pub fn App.release_tag(a: App) -> str {
+    let f = a.flow
+    if f.kind==.Feature || !f.in_production || a.repo.branch!=f.main || f.topic.len()<=f.prefix().len() { return "" }
+    let tag = f.topic[f.prefix().len()..f.topic.len()]
+    if tag=="HEAD" || !lizard.core.flow_name(tag) { return "" }
+    for r in a.repo.refs { if r.kind==.Tag && r.name==tag { return "" } }
+    tag.clone()
+}
+
+priv fn App.flow_kind(mut a: App,k: lizard.core.FlowKind) {
+    a.flow.kind = k
+    a.flow.name = ""
+    a.flow.topic = ""
+    for r in a.repo.refs {
+        if !a.flow.accepts(.Topic,r) { continue }
+        if a.flow.topic == "" || r.name == a.repo.branch { a.flow.topic = r.name.clone() }
+        if r.name == a.repo.branch { break }
+    }
+    a.flow_progress()
+}
+pub fn App.open_flow(mut a: App,move config: lizard.core.FlowConfig) {
+    if a.form != .Sync || a.repo.session != "" || a.stale { return }
+    let main = a.flow_default(config.main,["main","master","trunk"])
+    let develop = a.flow_default(config.develop,["develop","development","dev"])
+    a.flow = Flow { root: a.repo.root.clone(),main,develop,config }
+    if a.flow.main == a.flow.develop { a.flow.develop = "" }
+    a.form = .Flow
+    for k in [lizard.core.FlowKind.Feature,.Release,.Hotfix] {
+        if a.repo.branch.starts_with(a.flow.config.prefix(k)) { a.flow_kind(k); return }
+    }
+    a.flow_kind(.Feature)
+}
+pub fn App.flow_select(mut a: App,role: FlowRole,r: lizard.core.Ref) {
+    if a.form != .Flow || a.stale || !a.flow.accepts(role,r) { return }
+    match role {
+        .Production => a.flow.main = r.name.clone()
+        .Development => a.flow.develop = r.name.clone()
+        .Topic => a.flow.topic = r.name.clone()
+    }
+    a.flow_progress()
+}
+pub fn App.flow_problem(a: App) -> str {
+    let f = a.flow
+    if f.base() == "" { return if f.kind == .Hotfix { "Choose a production branch." } else { "Choose a development branch." } }
+    if f.name == "" { return "" }
+    if !lizard.core.flow_name(f.name) || !lizard.core.flow_name("${f.prefix()}${f.name}") { return "Enter a valid branch name." }
+    if a.local_flow_ref("${f.prefix()}${f.name}").is_some() { return "That branch already exists." }
+    ""
+}
+pub fn App.flow_action(mut a: App,move action: FlowAction) {
+    if a.repo.session != "" || a.home || a.repo.root == "" || a.repo.head == "" || a.repo.branch == "" { return }
+    if a.stale { a.error = "Refresh the repository before using Gitflow."; return }
+    if action == .Open && a.form == .Sync { a.queue(.Flow(a.repo.root.clone())); return }
+    if a.form != .Flow || a.flow.root != a.repo.root { return }
+    a.error = ""
+    let setup = action == .Develop
+    match move action {
+        .Open => {}
+        .Defaults => a.flow.defaults = !a.flow.defaults
+        .Edit(key) => if !a.read_only {
+            let initial = match key {
+                .Production => a.flow.main.clone()
+                .Development => a.flow.develop.clone()
+                .Prefix(k) => a.flow.config.prefix(k)
+                _ => return
+            }
+            a.choose(.Configure(key))
+            a.draft = move initial
+        }
+        .Kind(k) => if k != a.flow.kind { a.flow_kind(k) }
+        .Name(name) => a.flow.name = move name
+        .Start | .Develop => {
+            if a.read_only { return }
+            if setup && a.flow.develop != "" { return }
+            if !setup && (a.flow.name == "" || a.flow_problem() != "") { return }
+            let base = if setup { a.flow.main.clone() } else { a.flow.base() }
+            let i = a.local_flow_ref(base) ?? return
+            let r = a.repo.refs[i]
+            let name = if setup { if a.flow.config.develop == "" { "develop" } else { a.flow.config.develop.clone() } }
+                else { "${a.flow.prefix()}${a.flow.name}" }
+            if a.local_flow_ref(name).is_some() { return }
+            a.prepare(.Run(lizard.core.Request { op: .CreateSwitch,value: name,id: r.id.clone(),reference: full_ref(r) }))
+        }
+        .TagRelease => {
+            if a.read_only { return }
+            let tag = a.release_tag()
+            if tag=="" { return }
+            a.prepare(.Tag { name:tag,id:a.repo.head.clone() })
+        }
+        .Cleanup => {
+            if a.read_only || !a.can_retire_topic() { return }
+            let i = a.local_flow_ref(a.flow.topic) ?? return
+            if !a.flow.accepts(.Topic,a.repo.refs[i]) { return }
+            let proof = lizard.core.FlowCleanup { development:a.flow.develop.clone(),production:if a.flow.kind==.Feature { "" } else { a.flow.main.clone() } }
+            a.prepare(.Run(lizard.core.Request { op:.DeleteBranch,value:a.flow.topic.clone(),id:a.repo.refs[i].id.clone(),cleanup:.Some(proof) }))
+        }
+        .Finish(role) => {
+            if role == .Topic || (role == .Production && a.flow.kind == .Feature) { return }
+            let source = a.local_flow_ref(a.flow.topic) ?? return
+            let target = a.local_flow_ref(a.flow.selected(role)) ?? return
+            if source == target || !a.flow.accepts(.Topic,a.repo.refs[source]) { return }
+            // The directed studio merges into the destination or rebases
+            // the topic onto it. A necessary switch is reviewed separately.
+            let peer = if a.repo.refs[source].name == a.repo.branch { target } else { source }
+            a.form = .Integration
+            a.join_action(.Branch(peer))
+            a.studio.source = source
+            a.studio.target = target
+            a.studio.choice = 3
+            if a.scope_id != "" || a.repo.search != "" { a.queue(.Live(a.repo.root.clone())) }
+        }
+    }
+}

@@ -1,0 +1,19 @@
+namespace lizard.git
+
+priv fn bisect(root: str, head: str, r: lizard.core.Request) -> Invocation needs { std.sys.Process, std.sys.Env, std.sys.Fs, Interest } fails { Problem } {
+    // Git can check out any intermediate tree. Refuse ignored paths as
+    // well, since they might collide with an older tracked version.
+    clean(root, true)?
+    if r.op == .Bisect {
+        if r.id == head { fail Problem { message: "Select an older known-good commit." } }
+        let _ = run(root, ["merge-base", "--is-ancestor", r.id.clone(), head.clone()])?
+        let count = line(root, ["rev-list", "--count", "${r.id}..$head"])?
+        return Invocation { args: ["bisect", "start", head.clone(), r.id.clone(), "--"],
+            evidence: "Test $count commits\nKnown bad    $head\nKnown good   ${r.id}\nGit will check out intermediate commits. Mark each good or bad in Commands." }
+    }
+    let (_, dir) = locations(root)?
+    if !(std.sys.Fs.exists(std.path.join(dir, "BISECT_START")) ?? false) { fail Problem { message: "No active bisection." } }
+    let log = run(root, ["bisect", "log"])?
+    let step = match r.op { .Good => "good", .Bad => "bad", .Skip => "skip", _ => "reset" }
+    Invocation { args: ["bisect", step], evidence: "Current checkout   $head\n$log" }
+}

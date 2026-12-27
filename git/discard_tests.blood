@@ -1,0 +1,54 @@
+namespace lizard.git
+
+test "discard one line or hunk leaves staged edits and adjacent working edits intact" {
+    provide { std.sys.Host, Always } {
+        std.r#test.with_temp_dir("discard") { root =>
+            let head = seed(root)?
+            let staged = "staged\nfirst\n1\n2\n3\n4\n5\n6\n7\n8\n9\nlast\n"
+            std.sys.write_text("$root/a",staged)?
+            let _ = run(root,["add","a"])?
+            let before = "staged\nfirst\nkeep\nremove\n1\n2\n3\n4\n5\n6\n7\n8\n9\nchanged\n"
+            std.sys.write_text("$root/a",before)?
+            let work = review(root,.File { side: .Work,path: "a" })?
+            assert work.hunks.len()==2
+            let p = plan(root,head,"main",.Discard { path: "a",part: work.hunks[0].clone(),old: 0,new: 4 })?
+            assert p.review_patch().removed == 1 && p.review_patch().added == 0
+            assert (try execute(p,true)).is_err()
+            std.sys.write_text("$root/a","${before}external\n")?
+            assert (try execute(p,false)).is_err()
+            std.sys.write_text("$root/a",before)?
+            let _ = execute(p,false)?
+            assert std.sys.Fs.read_text("$root/a")? == before.replace("remove\n","")
+            let next = review(root,.File { side: .Work,path: "a" })?
+            let hunk = lizard.core.Action.Discard { path: "a",part: next.hunks[1].clone(),old: 0,new: 0 }
+            apply_to(root,hunk)?
+            assert std.sys.Fs.read_text("$root/a")? == staged.replace("first\n","first\nkeep\n")
+            assert run(root,["show",":a"])? == staged
+            assert (try apply_to(root,hunk)).is_err()
+        }?
+    }
+}
+
+test "discard restores a deleted line and refuses a linked file or changed index" {
+    provide { std.sys.Host, Always } {
+        std.r#test.with_temp_dir("discard-file") { root =>
+            let head = seed(root)?
+            std.sys.write_text("$root/a","other\n")?
+            let work = review(root,.File { side: .Work,path: "a" })?
+            let change = lizard.core.Action.Discard { path: "a",part: work.hunks[0].clone(),old: 1,new: 0 }
+            let p = plan(root,head,"main",change)?
+            assert p.review_patch().added==1 && p.review_patch().removed==0
+            std.sys.write_text("$root/b","other\n")?
+            let _ = run(root,["add","b"])?
+            assert (try execute(p,false)).is_err()
+            apply_to(root,change)?
+            assert std.sys.Fs.read_text("$root/a")? == "first\nother\n"
+            if std.os.target_os()!=2 {
+                std.sys.Fs.remove("$root/a")?
+                std.sys.Fs.symlink("$root/b","$root/a")?
+                assert (try apply_to(root,change)).is_err()
+                assert std.sys.Fs.read_text("$root/b")? == "other\n"
+            }
+        }?
+    }
+}

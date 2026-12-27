@@ -1,0 +1,71 @@
+namespace lizard
+
+priv fn discussion_view(a: App,mut v: ui.View<Msg>,w: f32,data: lizard.core.Discussion,i: u64) {
+    let pr=data.review
+    v.col("discussion",ui.Box {h:.Fill,pad:ui.Insets.all(18.0),gap:12.0}) { mut v =>
+        v.row("header",ui.Box {align:.Center,gap:8.0}) { mut v =>
+            headline(mut v,"Discussion")
+            badge(mut v,"number","#${pr.number}",ACCENT)
+            v.space()
+            if !a.busy { quiet(mut v,"refresh","Refresh",.Discussion(i)) }
+            quiet(mut v,"back",if a.busy { "Cancel" } else { "Back" },.Cancel)
+        }
+        v.text_box("subject",pr.title,.Fixed(w-40.0),.Hug,font(mut v,15.0,INK,ui.FACE_SEMIBOLD))
+        txt(mut v,"branch",fit(mut v,"${pr.source}  →  ${pr.destination}",w-44.0,12.5,ui.FACE_MEDIUM),12.5,SOFT)
+        v.row("actions",ui.Box {gap:8.0,align:.Center}) { mut v =>
+            if !data.stale && !a.read_only { button(mut v,"review","Review…",.Publish(.Review(i)),true) }
+            if !data.stale { button(mut v,"compare","Compare locally",.ReviewPair(i),false) }
+            v.space()
+            quiet(mut v,"web","Open ↗",.OpenReview(i))
+        }
+        rule(mut v,"rule",false)
+        if data.stale {
+            v.text_box("stale","The branches changed. Refresh to review the new commits.",.Fill,.Hug,font(mut v,12.5,GOLD,ui.FACE_MEDIUM))
+        } else if data.limited {
+            v.text_box("limit","Showing a partial discussion. Open in your browser to continue.",.Fill,.Hug,font(mut v,12.5,GOLD,ui.FACE_MEDIUM))
+        }
+        if data.posts.is_empty() {
+            txt(mut v,"empty",if data.next.is_some() { "No comments on this page." } else { "No comments yet." },13.0,SOFT)
+        }
+        v.scroll("posts${data.offset}",ui.Box {h:.Fill,gap:9.0}) { mut v =>
+            for row in data.offset..data.end() {
+                let post=data.posts[row]
+                v.col_ix(row,ui.Box {gap:7.0,pad:ui.Insets.all(12.0),style:surface(mut v,PANEL)}) { mut v =>
+                    v.row("person",ui.Box {align:.Center,gap:7.0}) { mut v =>
+                        if post.nested { txt(mut v,"nested","↳",14.0,DIM) }
+                        txt(mut v,"author",fit(mut v,post.author,w-180.0,13.0,ui.FACE_MEDIUM),13.0,INK)
+                        v.space()
+                        if post.resolvable { badge(mut v,"status",if post.resolved { "Resolved" } else { "Open" },if post.resolved { GREEN } else { GOLD }) }
+                    }
+                    if post.path!="" {
+                        let location=if post.line==0 { post.path.clone() } else { "${post.path}:${post.line}" }
+                        mono(mut v,"file",fit(mut v,location,w-76.0,12.0,ui.FACE_MONO),12.0,ACCENT)
+                    }
+                    let text=if post.body.len()>4000 { "${post.body[0..post.body.floor_char_boundary(4000)]}…  Open in browser for more." } else { post.body.clone() }
+                    v.text_box("body",text,.Fixed(w-74.0),.Hug,font(mut v,13.0,SOFT,ui.FACE_REGULAR))
+                    if !data.stale && !a.read_only && (post.replyable || post.resolvable) {
+                        v.row("actions",ui.Box {gap:8.0}) { mut v =>
+                            if post.replyable { quiet(mut v,"reply","Reply…",.Publish(.Thread(row,false))) }
+                            if post.resolvable { quiet(mut v,"resolve",if post.resolved { "Reopen…" } else { "Resolve…" },.Publish(.Thread(row,true))) }
+                        }
+                    }
+                }
+            }
+        }
+        if a.busy { txt(mut v,"busy","Loading comments…",12.5,SOFT) }
+        else if data.posts.len()>lizard.core.DISCUSSION_ROWS || data.next.is_some() {
+            rule(mut v,"footer",false)
+            v.row("pagination",ui.Box {h:.Fixed(32.0),align:.Center,gap:7.0}) { mut v =>
+                if data.offset>0 { quiet(mut v,"previous","← Previous",.PageDiscussion(false)) }
+                v.space()
+                let suffix=if data.next.is_some() || data.limited { "+" } else { "" }
+                if !data.posts.is_empty() {
+                    mono(mut v,"range","${data.offset+1}–${data.end()} of ${data.posts.len()}$suffix",11.5,SOFT)
+                }
+                v.space()
+                if data.end()<data.posts.len() { quiet(mut v,"next","Next →",.PageDiscussion(true)) }
+                else if data.next.is_some() && !data.stale && !data.limited { button(mut v,"load","Load more",.PageDiscussion(true),false) }
+            }
+        }
+    }
+}

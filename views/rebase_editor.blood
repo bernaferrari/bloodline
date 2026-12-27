@@ -1,0 +1,121 @@
+namespace lizard
+
+// Keep row height constant during a drag. A committed move is one
+// permutation at release, so cancelling cannot touch the draft.
+priv fn replay_grip(mut v: ui.View<Msg>, i: u64, first: u64, end: u64) {
+    v.canvas_static("grip",ui.Size { w: 22.0,h: 34.0 }) { mut c =>
+        for j in 0..3u64 {
+            let y = 11.0+j.to_f32()*6.0
+            dot(mut c,8.0,y,1.35,DIM)
+            dot(mut c,14.0,y,1.35,DIM)
+        }
+    }
+    v.on_drag() { e =>
+        let dy = std.f32.round((e.y-e.start_y)/47.0).to_i64()
+        let target = std.num.clamp(i.to_i64()+dy,first.to_i64(),end.to_i64()-1)
+        match e.kind {
+            .Start | .Move => .Some(.RebaseDrag(target.to_u64()))
+            .End => .Some(.Join(.Move(i,target-i.to_i64())))
+            .Cancel => .Some(.RebaseDrag(std.u64.MAX))
+        }
+    }
+    v.describe(0,"Drag to reorder commit ${i+1}")
+}
+
+priv fn edit_steps(a: App, mut v: ui.View<Msg>, width: f32) {
+    let s = a.studio
+    if s.folds is .Some(review) { fold_review(a,mut v,width,review); return }
+    let n = s.steps.len()
+    if n == 0 { txt(mut v,"empty","No local commits to replay. Go back to preview the branch update.",13.0,SOFT); return }
+    let room = std.num.max(2i64,((a.body_height(v.height())-328.0)/47.0).to_i64()).to_u64()
+    let start = std.num.min(s.cursor.saturating_sub(room/2),n.saturating_sub(room))
+    let end = std.num.min(n,start+room)
+    v.row("order",ui.Box { align: .Center,gap: 12.0 }) { mut v =>
+        let markers = lizard.core.marker_count(s.steps)
+        if markers>0 {
+            button(mut v,"autosquash","Autosquash $markers…",.Join(.FoldReview),false)
+            v.describe(0,"Review autosquash suggestions (A)")
+        }
+        txt(mut v,"hint","Oldest first   ·   Drag or Shift ↑ ↓ to reorder",12.5,DIM)
+        v.space()
+        txt(mut v,"number","${s.cursor+1} of $n",12.0,SOFT)
+    }
+    v.col("steps",ui.Box { gap: 3.0 }) { mut v =>
+        for i in start..end {
+            let item = s.steps[i]
+            let style = if a.drag_target == i {
+                v.style(ui.Style { radius: 7.0,bg: .Some(color(SELECTED)),border: .Some(color(ACCENT)),border_w: 1.5 })
+            } else { clickable(mut v,i==s.cursor,7.0) }
+            v.row_ix(i,ui.Box { h: .Fixed(44.0),align: .Center,gap: 6.0,pad: ui.Insets.xy(6.0,0.0),style }) { mut v =>
+                v.on_click(.Join(.Focus(i)))
+                replay_grip(mut v,i,start,end)
+                mono(mut v,"hash",lizard.core.short(item.id),12.0,if item.verb == .Drop { RED } else { ACCENT })
+                if i!=s.cursor {
+                    let tint = match item.verb { .Drop => RED,.Edit => GOLD,.Squash => GOLD,.Fixup => 0x61cfc4u32,.Reword => GREEN,.Pick => SOFT }
+                    let subject = if item.verb==.Reword { item.message.clone() } else { item.subject.clone() }
+                    v.text_box("name",fit(mut v,subject,width-292.0,13.0,ui.FACE_MEDIUM),.Fill,.Hug,font(mut v,13.0,if item.verb == .Drop { DIM } else { INK },ui.FACE_MEDIUM))
+                    if item.pause_after { badge(mut v,"stop","Pause",GOLD) }
+                    if item.verb==.Pick { txt(mut v,"action","pick",12.0,DIM) }
+                    else { badge(mut v,"action",item.verb.word(),tint) }
+                    v.spacer("end",.Fixed(7.0),.Hug)
+                    return
+                }
+                if item.verb == .Reword {
+                    let st = v.style(ui.Style { radius: 6.0,bg: .Some(color(NAV)),border_w: 1.0,
+                        border: .Some(color(if item.message.trim()=="" { RED } else { ACCENT })),
+                        color: .Some(color(if item.message == "" { DIM } else { INK })),font: ui.Font.sized(13.0,ui.FACE_MEDIUM),pad: ui.Insets.xy(8.0,5.0) })
+                    v.field("message","New subject",item.message,ui.FieldSpec { w: .Fill,h: .Fixed(31.0),style: st }) { move value => .Reword(i,move value) }
+                } else {
+                    v.text_box("name",fit(mut v,item.subject,width-594.0,13.0,ui.FACE_MEDIUM),.Fill,.Hug,font(mut v,13.0,if item.verb == .Drop { DIM } else { INK },ui.FACE_MEDIUM))
+                }
+                for verb in [lizard.core.ReplayVerb.Pick,.Edit,.Reword,.Squash,.Fixup,.Drop] {
+                    let name = verb.word()
+                    let active = match verb { .Drop => RED,.Edit => GOLD,.Squash => GOLD,.Fixup => 0x61cfc4u32,.Reword => GREEN,.Pick => ACCENT }
+                    let selected = item.verb == verb
+                    let st = ui.Style { radius: 6.0,bg: .Some(color(if selected { active } else { PANEL })),hover_bg: .Some(color(if selected { active } else { BUTTON_HOVER })),
+                        color: .Some(color(if selected { ON_ACCENT } else { SOFT })),font: ui.Font.sized(12.0,ui.FACE_MEDIUM) }
+                    label_button(mut v,name,name,st,7.0,27.0,.Join(.Verb(i,verb)))
+                    v.describe(if selected { ui.SELECTED } else { 0u8 },"$name ${lizard.core.short(item.id)}")
+                }
+                if item.verb != .Drop && item.verb != .Edit {
+                    let pause = ui.Style { radius: 6.0,bg: .Some(color(if item.pause_after { GOLD } else { NAV })),hover_bg: .Some(color(if item.pause_after { GOLD } else { BUTTON_HOVER })),
+                        color: .Some(color(if item.pause_after { ON_ACCENT } else { SOFT })),font: ui.Font.sized(12.0,ui.FACE_MEDIUM) }
+                    label_button(mut v,"pause","pause",pause,7.0,27.0,.Join(.Pause(i)))
+                    v.describe(if item.pause_after { ui.SELECTED } else { 0u8 },"Pause after ${lizard.core.short(item.id)}")
+                } else { v.spacer("no-pause",.Fixed(48.0),.Hug) }
+                if i > 0 {
+                    quiet(mut v,"up","↑",.Join(.Move(i,-1)))
+                    v.describe(0,"Move earlier")
+                } else { v.spacer("top",.Fixed(26.0),.Hug) }
+                if i+1 < n {
+                    quiet(mut v,"down","↓",.Join(.Move(i,1)))
+                    v.describe(0,"Move later")
+                } else { v.spacer("bottom",.Fixed(26.0),.Hug) }
+            }
+        }
+    }
+    rule(mut v,"divider",false)
+    let problem = lizard.core.replay_error(s.steps)
+    v.row("footer",ui.Box { align: .Center,gap: 10.0 }) { mut v =>
+        if n > room {
+            button(mut v,"prev","↑",.Join(.Focus(s.cursor.saturating_sub(1))),false)
+            button(mut v,"next","↓",.Join(.Focus(std.num.min(n-1,s.cursor+1))),false)
+        }
+        if problem != "" { txt(mut v,"problem",problem,13.0,GOLD) }
+        else {
+            let hint = if s.steps[s.cursor].pause_after { "Pause after this step. Continue or abort from Changes." }
+                else { match s.steps[s.cursor].verb {
+                .Edit => "Stop here to amend the message or stage changes."
+                .Reword => "Changes the subject and keeps the original body."
+                .Drop => "This commit will be left out of the new history."
+                .Squash | .Fixup => fold_hint(s.steps,s.cursor)
+                .Pick => "Replay this commit with its original message."
+            } }
+            txt(mut v,"hint",fit(mut v,hint,width-270.0,12.5,ui.FACE_MEDIUM),12.5,SOFT)
+        }
+        v.space()
+        if problem == "" && s.todo_stamp != "" {
+            if s.steps != s.original && !a.stale { button(mut v,"review","Review edits  ↵",.Join(.Preview),true) }
+        } else if problem == "" { button(mut v,"review","Preview rebase  ↵",.Join(.Preview),true) }
+    }
+}

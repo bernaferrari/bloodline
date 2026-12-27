@@ -1,0 +1,13 @@
+namespace lizard.git
+
+// Runs exactly the arguments that were reviewed, with the person's own Git
+// settings and aliases. That is why the window asks for trust first.
+pub fn run_custom(root: str, args: Vec<str>, read_only: bool) -> lizard.core.CommandRun needs { std.sys.Env,std.sys.Process,std.sys.Fs,Interest } fails { Problem } {
+    if read_only { fail Problem { message: "This session is read-only." } }
+    if args.is_empty() || args.len() > 256 { fail Problem { message: "Enter a Git subcommand to run." } }
+    for arg in args { if arg.contains("\x00") { fail Problem { message: "A command cannot contain a null byte." } } }
+    let (common,_) = locations(root)?
+    let guard = acquire(common)?
+    defer (move guard).release()
+    capture_custom(root,args)?
+}

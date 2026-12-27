@@ -1,0 +1,601 @@
+namespace lizard
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, Materials, ui.WindowHost, ui.desktop.DesktopSys, ui.desktop.Host.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let args = std.os.args()
+        let path = ""
+        let png = ""
+        let read_only = false
+        let changes = false
+        let view = ""
+        // How far a rendered replay has played, in steps of 50 ms.
+        let frames: u64 = 68
+        let i: u64 = 0
+        while i < args.len() {
+            let arg = args[i]
+            if arg == "--read-only" { read_only = true }
+            else if arg == "--view" && i+1 < args.len() { i += 1; view = args[i].clone() }
+            else if arg == "--frame" && i+1 < args.len() { i += 1; frames = std.num.min(std.num.parse_u64(args[i]) ?? 68,2000) }
+            else if arg == "--changes" { changes = true }
+            else if arg == "--render" && i+1 < args.len() { i += 1; png = args[i].clone() }
+            else if arg.starts_with("-") {
+                std.sys.Stdio.eprintln("usage: lizard [--read-only] [--changes] [--render OUT.png] [repository]")
+                return 2
+            } else { path = arg.clone() }
+            i += 1
+        }
+        let a = App { read_only }
+        if png == "" && !read_only { a.workspace = lizard.storage.read(); a.split = a.workspace.preferences.split }
+        if path != "" { a.open(path) }
+        let jobs = std.sync.Channel.unbounded<Job>()
+        defer (move jobs).release()
+        let replies = std.sync.Channel.unbounded<Reply>()
+        defer (move replies).release()
+        let saves = std.sync.Channel.unbounded<lizard.core.Workspace>()
+        defer (move saves).release()
+        let asks = std.sync.Channel.unbounded<lizard.core.ShellAsk>()
+        defer (move asks).release()
+        let news = std.sync.Channel.unbounded<lizard.core.ShellNews>()
+        defer (move news).release()
+        let blocked = std.sync.Atomic.new(false)
+        let initial = a.workspace.clone()
+        let epoch = std.sync.Atomic.new(0u64)
+        let code: u8 = 0
+        scope {
+            let background = fork {
+                provide { std.sys.Env.Snapshot } { worker(epoch, jobs, replies, read_only || png != "") }
+            }
+            let shell = fork {
+                provide { std.sys.Env.Snapshot } { lizard.git.shell_loop(asks,news) }
+            }
+            let writer = fork {
+                provide { std.sys.Env.Snapshot } { lizard.storage.writer(initial, saves, blocked) }
+            }
+            if png == "" { code = window(move a, epoch, jobs, replies, changes, saves, blocked, asks, news) }
+            else {
+                drain(mut a, epoch, jobs, replies)
+                if changes { a.act(.Go(.Changes)); drain(mut a, epoch, jobs, replies) }
+                if view != "" {
+                    match view {
+                        "branch-reveal" | "branch-only" => {
+                            for j in 0..a.repo.refs.len() {
+                                let r = a.repo.refs[j].clone()
+                                if r.kind!=.Local || r.name==a.repo.branch { continue }
+                                a.act(.Ref(j))
+                                if view=="branch-only" { a.act(.OnlyRef(j)) }
+                                drain(mut a,epoch,jobs,replies)
+                                if !a.focused(r) || a.oid()!=r.id || (view=="branch-only")!=(a.scope_id!="") { a.error = "Expected the selected branch tip." }
+                                break
+                            }
+                            if a.navigation.focus.is_none() && a.scope_id=="" { a.error = "Expected another local branch." }
+                        }
+                        "selected-lines" | "selected-split" => {
+                            a.act(.Go(.Changes))
+                            drain(mut a,epoch,jobs,replies)
+                            for i in 0..a.visible_changes.len() {
+                                let item = a.repo.changes[a.visible_changes[i]]
+                                if item.side!=.Work || leaf(item.path)!="irrigation.ts" { continue }
+                                a.act(.Select(i))
+                                drain(mut a,epoch,jobs,replies)
+                                a.act(.SelectLines)
+                                for j in 0..a.patch.lines.len() {
+                                    if a.patch.lines[j].tone==.Added { a.act(.Line(j)) }
+                                }
+                                if view=="selected-split" { a.act(.Split) }
+                                break
+                            }
+                            if a.partial.count<2 { a.error="Expected two selected fixture lines." }
+                        }
+                        "autosquash" => {
+                            a.act(.Join(.Open))
+                            a.act(.Join(.Edit))
+                            drain(mut a,epoch,jobs,replies)
+                            a.act(.Join(.FoldReview))
+                            if a.studio.folds.is_none() { a.error="Expected autosquash suggestions." }
+                        }
+                        "branch-dialog" => {
+                            a.act(.Join(.Open))
+                            for _ in 0..3u64 { a.compare_branches(); drain(mut a,epoch,jobs,replies) }
+                            a.act(.BranchPicker(.Open))
+                        }
+                        "integrate" | "integrate-small" | "integrate-replay" | "studio" | "rebase" | "integration-review" => {
+                            a.act(.Join(.Open))
+                            if view.starts_with("integrate") {
+                                if view == "integrate-small" { a.height = 620.0 }
+                                if view == "integrate-replay" { a.act(.Join(.Choice(1))) }
+                                for _ in 0..3u64 {
+                                    a.compare_branches()
+                                    drain(mut a,epoch,jobs,replies)
+                                }
+                            }
+                            if view == "studio" || view == "rebase" {
+                                a.act(.Join(.Edit))
+                                drain(mut a,epoch,jobs,replies)
+                                if a.studio.steps.len() > 1 { a.act(.Join(.Verb(1,.Fixup))) }
+                                if view == "studio" && a.studio.steps.len() > 2 { a.act(.Join(.Pause(2))) }
+                            }
+                            if view == "rebase" || view == "integration-review" { a.act(.Join(.Preview)) }
+                        }
+                        "merge" => {
+                            for r in a.repo.refs {
+                                if r.kind == .Local && r.id != a.repo.head {
+                                    a.prepare(.Run(lizard.core.Request { op: .Merge, id: r.id.clone() }))
+                                    break
+                                }
+                            }
+                        }
+                        "inbox" | "request" | "approval" => {
+                            a.act(.Go(.Activity))
+                            a.act(.Inbox)
+                            drain(mut a,epoch,jobs,replies)
+                            if view != "inbox" {
+                                if a.requests.is_empty() { a.error = "No fixture request." }
+                                else {
+                                    a.act(.InspectRequest(0))
+                                    if view == "approval" { a.act(.Decide(true)) }
+                                }
+                            }
+                        }
+                        "cherry-merge" => {
+                            for index in 0..a.rows.len() {
+                                let row = a.repo.commits[a.rows[index]]
+                                if row.parents.len()<2 || row.id == a.repo.head { continue }
+                                a.act(.Select(index))
+                                drain(mut a,epoch,jobs,replies)
+                                a.act(.Choose(.Pick))
+                                a.act(.CherryParent(1))
+                                break
+                            }
+                        }
+                        "cherry-result" | "cherry-stage" => {
+                            for i in 0..a.rows.len() {
+                                let row = a.repo.commits[a.rows[i]]
+                                if row.id == a.repo.head || row.label=="" || row.parents.len()!=1 { continue }
+                                a.act(.Select(i))
+                                drain(mut a,epoch,jobs,replies)
+                                a.act(.Choose(.Pick))
+                                if view=="cherry-stage" { a.act(.Cherry(true)) }
+                                a.act(.Prepare)
+                                break
+                            }
+                        }
+                        "cherry" => if a.rows.len()>1 {
+                            let from = if a.repo.commits[a.rows[0]].id == a.repo.head { 1u64 } else { 0u64 }
+                            a.act(.Select(from))
+                            drain(mut a,epoch,jobs,replies)
+                            a.act(.Choose(.Pick))
+                        }
+                        "selection" => if a.rows.len() > 4 {
+                            for i in [1u64,3u64,4u64] { a.mark(i,a.repo.commits[a.rows[i]].id.clone(),false) }
+                        }
+                        "review-note" => {
+                            for r in a.repo.refs {
+                                if r.kind == .Local && r.id != a.repo.head {
+                                    let base = Endpoint { id: a.repo.head.clone(),title: a.repo.branch.clone() }
+                                    let tip = Endpoint { id: r.id.clone(),title: r.name.clone() }
+                                    a.load_pair(Endpoints { base,tip,since: true },false)
+                                    break
+                                }
+                            }
+                            drain(mut a,epoch,jobs,replies)
+                            for i in 0..a.patch.lines.len() {
+                                if a.patch.lines[i].tone == .Added {
+                                    a.act(.Expand(i))
+                                    a.act(.ReviewNoteText("What happens if the sensor stops reporting?"))
+                                    break
+                                }
+                            }
+                        }
+                        "review-draft" | "publish" => {
+                            a.act(.Reviews)
+                            a.act(.NewReview)
+                            if view=="publish" {
+                                drain(mut a,epoch,jobs,replies)
+                                a.act(.ReviewTitle("Water when the soil is dry"))
+                                a.act(.Publish(.Create))
+                                a.act(.Publish(.Draft))
+                                a.act(.Publish(.Body("Use sensor readings to adjust the watering schedule.")))
+                                a.act(.Publish(.Preview))
+                            }
+                        }
+                        "repository-settings" => { a.act(.Settings); a.act(.Configuration) }
+                        "account" => a.act(.Account)
+                        "bloodline" | "bloodline-trace" | "bloodline-highlight" | "bloodline-no-faces" | "bloodline-orbit" | "bloodline-flat" | "bloodline-replay" => {
+                            a.act(.Orbit(.Enter))
+                            if view == "bloodline-trace" {
+                                for i in 0..a.rows.len() {
+                                    if a.repo.commits[a.rows[i]].parents.len()>1 {
+                                        a.act(.Orbit(.Pick(i)))
+                                        a.act(.Orbit(.Trace))
+                                        break
+                                    }
+                                }
+                            }
+                            if view == "bloodline-highlight" { a.act(.Orbit(.Highlight)) }
+                            if view == "bloodline-no-faces" { a.act(.Orbit(.Faces)) }
+                            if view == "bloodline-orbit" {
+                                a.height = 620.0
+                                a.act(.Orbit(.Pick(3)))
+                                a.act(.Orbit(.Turn(-121,55)))
+                                a.act(.Orbit(.Trace))
+                            }
+                            if view == "bloodline-replay" {
+                                a.act(.Orbit(.Replay))
+                                for _ in 0..frames { a.sky.advance(0.05) }
+                            }
+                            if view == "bloodline-flat" { a.sky.registered = true }
+                        }
+                        "crimson" => a.act(.Theme(.Crimson))
+                        "crimson-day" => {
+                            a.act(.Theme(.Crimson))
+                            if a.repo.calendar.days.len() == 112 { a.act(.Day(a.repo.calendar.days[111].date.clone())) }
+                        }
+                        "crimson-welcome" => { a.act(.Theme(.Crimson)); a.act(.Start(.Open)) }
+                        "crimson-settings" => { a.act(.Theme(.Crimson)); a.act(.Settings) }
+                        "crimson-changes" => { a.act(.Theme(.Crimson)); a.act(.Go(.Changes)) }
+                        "light" => a.act(.Theme(.Light))
+                        "changes" => a.act(.Go(.Changes))
+                        "light-changes" => { a.act(.Theme(.Light)); a.act(.Go(.Changes)) }
+                        "light-detail" => { a.act(.Theme(.Light)); a.act(.Select(0)) }
+                        "light-settings" => { a.act(.Theme(.Light)); a.act(.Settings) }
+                        "settings" => a.act(.Settings)
+                        "terminal" | "terminal-ended" => {
+                            a.act(.Terminal(.Toggle))
+                            let _ = a.fit_terminal(1200.0,240.0,7.2)
+                            let text = "orchard % git status -sb\r\n## \x1b[32mmain\x1b[0m...\x1b[31morigin/main\x1b[0m\r\n \x1b[31mM\x1b[0m README.md\r\n\x1b[1;34msrc\x1b[0m  \x1b[7m reversed \x1b[0m \x1b[48;5;24m\x1b[38;2;255;220;120m exact colors \x1b[0m 日本 é\r\norchard % "
+                            let data: Vec<u8> = []
+                            for b in std.bytes.of_str(text) { data.push(b) }
+                            a.shell_news(.Text { run: a.terminal.run,data: move data })
+                            if view == "terminal-ended" { a.shell_news(.Ended { run: a.terminal.run }) }
+                        }
+                        "gecko" => a.act(.Select(1))
+                        "files-open" => { a.act(.Files); a.act(.BrowsePatch(.All(true))) }
+                        "stats" => a.act(.Stats(.Open))
+                        "stats-time" => { a.act(.Stats(.Open)); a.act(.Stats(.Show(.Time))) }
+                        "stats-people" => { a.act(.Stats(.Open)); a.act(.Stats(.Show(.People))) }
+                        "assist-setup" => { a.act(.Assist(.Setup)); a.act(.Assist(.Key("not-a-real-key-000"))) }
+                        "assist-brief" | "assist-message" | "assist-review" => {
+                            a.workspace.provider = lizard.core.provider(true,"http://localhost:11434","example-model")
+                            a.workspace.provider.allowed = a.workspace.provider.identity()
+                            if view == "assist-review" { a.act(.Assist(.ReviewCommit(a.repo.head.clone()))) } else { a.act(.Go(.Changes)); a.act(.Assist(.Message)) }
+                            if view == "assist-message" { a.accept_advice(lizard.core.Advice { messages: ["Add a frost guide and link it from the index","Document frost protection\n\nGrowers asked for the exact temperatures.","Explain when to cover young trees"] }) }
+                            if view == "assist-review" { a.accept_advice(lizard.core.Advice { summary: "Skips irrigation when more than 20 mm of rain fell. The rule is clear, but the missing reading case is not covered.",risks: ["schedule.txt: a missing rain reading counts as zero."],suggestions: ["Name the threshold once and reuse it."],tests: ["A day with exactly 20 mm.","A day with no reading."] }) }
+                        }
+                        "issues" => {
+                            a.repo.commits[0].subject = "Skip irrigation after heavy rain (#12, FARM-34)"
+                            a.act(.Issue(.Open(a.repo.commits[0].id.clone())))
+                            a.act(.Issue(.Type("https://linear.app/farm/issue/ENG-4/rain")))
+                            a.act(.Issue(.Add))
+                        }
+                        "tags" => a.act(.Browse(.Open(false)))
+                        "reflog" => { a.act(.Browse(.Open(true))); drain(mut a,epoch,jobs,replies); a.act(.Step(true)) }
+                        "drop" | "drop-marks" => {
+                            if view == "drop-marks" { a.act(.Mark(1,a.repo.commits[a.rows[1]].id.clone(),false)) }
+                            a.act(.Mark(0,a.repo.commits[a.rows[0]].id.clone(),false))
+                            if view == "drop" { a.act(.Selection(.Drop)) }
+                        }
+                        "custom" => a.act(.Custom(.Open))
+                        "custom-edit" => { a.act(.Custom(.Edit(0))); a.act(.Custom(.Line("log --oneline {branch}"))) }
+                        "custom-review" => a.act(.Custom(.Review(2)))
+                        "custom-output" => {
+                            a.act(.Custom(.Review(0)))
+                            a.act(.Custom(.Trust))
+                            a.custom.run = .Some(lizard.core.CommandRun { output: "notes.md\nsensors/rain-gauge.ts\n" })
+                        }
+                        "configuration" => { a.act(.Settings); a.act(.Configuration) }
+                        "contrast" => { a.act(.Option(5)); a.act(.Option(6)) }
+                        "branches" => a.act(.Containing)
+                        "sync" => a.act(.OpenSync)
+                        "toast" => a.notice = "Completed   git switch feature/rainfall"
+                        "toast-offer" => { a.notice = "Completed   git stash drop stash@{0}"; a.dropped_stash_id = "abc" }
+                        "toast-error" => a.error = "Your edits to forecast.ts would be overwritten by switching to feature/forecast. Commit them or set them aside first."
+                        "ask-branch" => { a.act(.Compose(.Branch)); a.act(.Edit("feature/rain-sensor")) }
+                        "confirm-branch" => { a.act(.Compose(.Branch)); a.act(.Edit("feature/rain-sensor")); a.act(.Prepare) }
+                        "confirm-discard" => {
+                            a.act(.Go(.Changes))
+                            drain(mut a,epoch,jobs,replies)
+                            for n in 0..a.visible_changes.len() { if a.repo.changes[a.visible_changes[n]].side == .Work { a.act(.Select(n)); break } }
+                            drain(mut a,epoch,jobs,replies)
+                            a.act(.DiscardWholeFile)
+                        }
+                        "shortcuts" => a.act(.KeyboardHelp)
+                        "scroll" => {}
+                        "narrow" => a.height = 620.0
+                        "avatars" | "portrait" => {}
+                        "dots" => a.act(.Option(7))
+                        "detail" => a.act(.Select(0))
+                        "patch-files" => {
+                            a.act(.Select(0))
+                            if a.patch.files.len()<2 { a.error = "Expected a multi-file commit." }
+                            a.act(.Files)
+                        }
+                        "compact" => a.act(.Density)
+                        "split" => { a.act(.Split); a.act(.Wide) }
+                        "maintenance" => { a.act(.Settings); a.act(.Configuration) }
+                        "palette-branch" => { a.act(.Compose(.Palette)); a.act(.Edit("feature")) }
+                        "photo-swipe" | "photo-blend" => {
+                            a.act(.Go(.Changes))
+                            drain(mut a,epoch,jobs,replies)
+                            for n in 0..a.visible_changes.len() { if raster(a.repo.changes[a.visible_changes[n]].path) { a.act(.Select(n)); break } }
+                            a.act(.PhotoMode(if view == "photo-swipe" { .Swipe } else { .Blend }))
+                            a.act(.PhotoShare(0.42))
+                        }
+                        "wrapped" => { a.act(.ToggleWrap); a.act(.Select(0)) }
+                        "diff-options" => { a.act(.Select(0)); a.act(.OpenContextMenu(ContextMenu { target: .DiffOptions,x: 1170.0,y: 150.0 })) }
+                        "code-search" | "code-history" | "code-open" => {
+                            a.act(.Code(.Open))
+                            if view == "code-history" { a.act(.Code(.History(true))) }
+                            a.act(.Code(.Query("rain")))
+                            drain(mut a,epoch,jobs,replies)
+                            if view == "code-open" { a.act(.Code(.Move(true))); a.act(.Code(.Pick(a.code.cursor))) }
+                        }
+                        "commands" => a.act(.Compose(.Palette))
+                        "tree" => a.act(.Tree)
+                        "resolve" => {
+                            a.act(.Go(.Changes))
+                            drain(mut a,epoch,jobs,replies)
+                            for n in 0..a.visible_changes.len() {
+                                if a.repo.changes[a.visible_changes[n]].side == .Conflict { a.act(.Select(n)); break }
+                            }
+                            drain(mut a,epoch,jobs,replies)
+                            a.act(.EditConflict)
+                        }
+                        "comparison" => {
+                            a.act(.Go(.Changes))
+                            drain(mut a,epoch,jobs,replies)
+                            for n in 0..a.visible_changes.len() {
+                                if raster(a.repo.changes[a.visible_changes[n]].path) { a.act(.Select(n)); break }
+                            }
+                        }
+                        "image" => {
+                            a.act(.Tree)
+                            drain(mut a, epoch, jobs, replies)
+                            for n in 0..a.tree.len() {
+                                if raster(a.tree[n].path) { a.act(.Blob(n)); break }
+                            }
+                        }
+                        "commit" => { a.act(.Go(.Changes)); drain(mut a, epoch, jobs, replies); a.act(.Compose(.Commit)) }
+                        "welcome" => a.act(.Start(.Open))
+                        _ => a.error = "Unknown capture view."
+                    }
+                    drain(mut a, epoch, jobs, replies)
+                }
+                if a.error != "" { std.sys.Stdio.eprintln(a.error) }
+                if a.sky.open { a.measure_visible(); drain(mut a,epoch,jobs,replies) }
+                code = render(mut a, png, view == "scroll")
+                if view == "portrait" && a.media.avatars.is_empty() { std.sys.Stdio.eprintln("Local author portrait missing."); code = 1 }
+                if view == "comparison" && (a.media.before.is_none() || a.media.picture.is_none()) { std.sys.Stdio.eprintln("Image comparison missing."); code = 1 }
+                if view == "image" && a.media.picture.is_none() { std.sys.Stdio.eprintln("Image preview missing."); code = 1 }
+                if a.error != "" { code = 1 }
+            }
+            epoch.store(std.u64.MAX, .Release)
+            jobs.close()
+            asks.close()
+            shell.join_ok()
+            saves.close()
+            writer.join_ok()
+            background.join_ok()
+        }
+        code
+    }
+}
+
+priv fn Observatory.attach(mut o: Observatory, win: ui.Window) needs { Materials,std.sys.Process } {
+    if !o.open || o.registered { return }
+    o.registered = true
+    if std.os.target_os() == 1 {
+        o.glass = Materials.material(win.host_handle(),1,GLASS_SHADER,"bloodline_fs") == 1
+        o.system_reduced = lizard.git.reduced_motion()
+    }
+    o.system_reduced = o.system_reduced || win.has_cap(ui.CAP_REDUCE_MOTION)
+    o.reduced = o.reduced || o.system_reduced
+}
+
+priv fn render(mut a: App, path: str, benchmark: bool) -> u8 needs { Materials, ui.WindowHost, std.sys.Stdio,std.sys.Process } {
+    let width = if a.height == 620.0 { 1020.0f32 } else { 1440.0f32 }
+    let win = ui.Window.open(width, a.height, "Bloodline", ui.tokens.Theme.Dark, .Headless)
+    if !win.is_open() { return 2 }
+    defer win.close()
+    if std.os.target_os() == 1 { let _ = win.font(ui.FACE_USER, "/System/Library/Fonts/NewYork.ttf", 2) }
+    let scene = ui.Scene.open<Msg>(4096, width, a.height)
+    a.upload_media(mut win)
+    a.sky.attach(win)
+    let kind = scene.step_host_with(a, mut win, draw)
+    let _ = win.present_offscreen(mut scene, kind, true)
+    if benchmark {
+        if a.rows.len() < 100 { return 1 }
+        let samples: Vec<u64> = []
+        let steps: Vec<u64> = []
+        for frame in 0..128u64 {
+            let start = std.perf.now_ns()
+            a.act(.Scroll { list: .Main, dy: 24 })
+            scene.invalidate()
+            let next = scene.step_host_with(a,mut win,draw)
+            let stepped = (std.perf.now_ns()-start)/1000
+            let _ = win.present_offscreen(mut scene,next,true)
+            let elapsed = (std.perf.now_ns()-start)/1000
+            if frame >= 8 { samples.push(elapsed); steps.push(stepped) }
+        }
+        samples.sort()
+        steps.sort()
+        let count = scene.a11y_count()
+        std.sys.Stdio.eprintln("Offscreen scroll   120 frames   median ${samples[59]} us   layout ${steps[59]} us   p95 ${samples[113]} us   max ${samples[119]} us   accessibility nodes $count")
+    }
+    if win.screenshot(path) { 0 } else { 3 }
+}
+
+priv fn window(move a: App, epoch: std.sync.Atomic<u64>, jobs: std.sync.Channel<Job>, replies: std.sync.Channel<Reply>, changes: bool, saves: std.sync.Channel<lizard.core.Workspace>, blocked: std.sync.Atomic<bool>, asks: std.sync.Channel<lizard.core.ShellAsk>, news: std.sync.Channel<lizard.core.ShellNews>) -> u8 needs { Materials, ui.WindowHost, ui.desktop.Host,std.sys.Env,std.sys.Fs,std.sys.Process,std.sys.Random } {
+    let win = ui.Window.open(1440.0, 860.0, "Bloodline", ui.tokens.Theme.Dark,
+        .Standard { unified_toolbar: true, min_w_pt: 1020.0, min_h_pt: 620.0 })
+    if !win.is_open() { return 2 }
+    defer win.close()
+    if std.os.target_os() == 1 { let _ = win.font(ui.FACE_USER, "/System/Library/Fonts/NewYork.ttf", 2) }
+    let scene = ui.Scene.open<Msg>(4096, 1440.0, 860.0)
+    let events = std.buf.filled<ui.engine.HostEvent>(32, ui.engine.HostEvent { kind: 0, mods: 0, a: 0, b: 0, t_ns: 0 })
+    let inflight = false
+    let show_changes = changes
+    let last_save = std.perf.now_ns()
+    let last_probe = std.perf.now_ns()
+    let last_flow = last_probe
+    let last_look = 0u64
+    let announced = ""
+    let toasted = ""
+    let toast_at: u64 = 0
+    let titled = ""
+    let applied_light = false
+    let comparison: Option<lizard.git.FileComparison> = .None
+    loop {
+        let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut events, 0, 32)
+        let wait: u64 = if scene.wants_frame() { 1 } else if a.sky.moving() { 16 } else if inflight || a.terminal.open { 12 } else { 120 }
+        if !win.poll_inputs_with(wait, mut into, mut scene, mut a, ui.OutlineText {}, draw, update) { break }
+        a.height = scene.vp().h
+        if a.desktop_request.is_some() {
+            a.dispatch_desktop()
+            scene.invalidate()
+        }
+        if std.mem.replace(mut a.new_window,false) {
+            if !lizard.git.new_window(a.read_only) { a.error = "Could not open a new window." }
+            scene.invalidate()
+        }
+        if comparison.is_some() { comparison = lizard.git.reap_comparison(move comparison) }
+        if std.mem.replace(mut a.handoff,.None) is .Some(tool) && !a.read_only {
+            match tool {
+                .Edit(path) => if !lizard.git.open_text(path,a.workspace.preferences.editor) { a.error = "Could not open the working file in an editor." }
+                .Compare { before, after } => {
+                    if comparison.is_some() { a.error = "Close the current FileMerge comparison first." }
+                    else {
+                        comparison = lizard.git.file_compare(move comparison,before.view_of(),after.view_of())
+                        if comparison.is_none() { a.error = "FileMerge requires Xcode in Applications." }
+                    }
+                }
+            }
+            scene.invalidate()
+        }
+        if std.mem.replace(mut a.lfs.picking,false) && !a.read_only {
+            a.choose_lfs_export()
+            scene.invalidate()
+        }
+        if std.mem.replace(mut a.template, false) {
+            try {
+                let options = ui.desktop.OpenFileOptions { can_choose_files: true, can_choose_directories: false, title: .Some("Import a commit message template") }
+                if ui.desktop.open_files(options)? is .Some(paths) && !paths.is_empty() { a.queue(.Template(paths[0].clone())) }
+            } catch { ui.desktop.Error.Failed { .. } | ui.desktop.Error.InvalidInput { .. } | ui.desktop.Error.InvalidUrl { .. } | ui.desktop.Error.Unsupported => a.error = "Template picker unavailable." }
+            scene.invalidate()
+        }
+        if std.mem.replace(mut a.picking, false) {
+            try {
+                let options = ui.desktop.OpenFileOptions { can_choose_files: false, can_choose_directories: true, title: .Some("Open a trusted Git repository") }
+                if ui.desktop.open_files(options)? is .Some(paths) && !paths.is_empty() { a.open(paths[0]) }
+            } catch { ui.desktop.Error.Failed { .. } | ui.desktop.Error.InvalidInput { .. } | ui.desktop.Error.InvalidUrl { .. } | ui.desktop.Error.Unsupported => a.error = "Folder picker unavailable. Pass the repository path at launch." }
+            scene.invalidate()
+        }
+        if a.browser != "" {
+            if (try ui.desktop.open_url(a.browser)).is_err() { a.error = "Could not open the browser." }
+            a.browser = ""
+            scene.invalidate()
+        }
+        if a.copy != "" {
+            if win.clipboard_write(a.copy) { a.notice = "Copied to clipboard" }
+            else { a.error = "Clipboard unavailable." }
+            a.copy = ""
+        }
+        if std.mem.replace(mut a.terminal.pasting,false) {
+            if win.clipboard_read() is .Some(text) { a.type_shell(a.terminal.screen.paste(text)) }
+        }
+        while !a.terminal.asks.is_empty() { let _ = asks.try_send(a.terminal.asks.remove(0) ?? break) }
+        // Loud programs are read in pieces so the window stays responsive.
+        for _ in 0..64u64 {
+            let .Ok(item) = news.try_recv() else { break }
+            a.shell_news(move item)
+            scene.invalidate()
+        }
+        epoch.store(if a.stopping { std.u64.MAX } else { a.ticket }, .Release)
+        if replies.try_recv() is .Ok(reply) {
+            inflight = reply.outcome is .DeviceCode(_)
+            if reply.outcome is .Arrived(info) { a.arrived(info,std.perf.now_ns()) }
+            a.accept(move reply)
+            if show_changes && a.repo.root != "" { a.act(.Go(.Changes)); show_changes = false }
+            scene.invalidate()
+        }
+        if !inflight { a.measure_visible(); a.compare_branches() }
+        if !inflight && a.pending.is_none() && a.workspace.preferences.watch && !a.stale && !a.home && a.repo.root != "" && !a.busy && std.perf.now_ns() - last_probe > (if a.form == .Integration { 2_000_000_000u64 } else { 10_000_000_000u64 }) {
+            last_probe = std.perf.now_ns()
+            a.pending = .Some(Job { ticket: a.ticket, task: .Probe(a.repo.root.clone()) })
+        }
+        // Off the UI thread, like every other child process.
+        if !inflight && a.pending.is_none() && !a.busy && a.workspace.preferences.system && (last_look == 0 || std.perf.now_ns()-last_look > 4_000_000_000) {
+            last_look = std.perf.now_ns()
+            a.pending = .Some(Job { ticket: a.ticket,task: .Appearance })
+        }
+        if !inflight && a.fetch_due(std.perf.now_ns()) { a.pending = .Some(Job { ticket: a.ticket,task: .Arrive(a.repo.root.clone()) }) }
+        // One request in flight, one replaceable request in state. Rapid
+        // navigation can never enqueue an unbounded sequence of git shows.
+        if !inflight && std.mem.replace(mut a.pending, .None) is .Some(job) {
+            epoch.store(if a.stopping { std.u64.MAX } else { job.ticket }, .Release)
+            let _ = jobs.try_send(move job)
+            inflight = true
+        }
+        if blocked.load(.Acquire) && a.error == "" {
+            a.error = "Workspace saving paused. Another window changed the session or storage is unavailable."
+            scene.invalidate()
+        }
+        if !a.read_only && a.dirty && std.perf.now_ns() - last_save > 900_000_000 {
+            a.checkpoint()
+            let _ = saves.try_send(a.workspace.clone())
+            last_save = std.perf.now_ns()
+            a.dirty = false
+        }
+        scene.prefer(if a.workspace.preferences.reduce_motion || win.has_cap(ui.CAP_REDUCE_MOTION) { .Reduced } else { .Full })
+        let want_light = a.theme() == .Light && !a.sky.open
+        if want_light != applied_light {
+            applied_light = want_light
+            let _ = win.set_theme(if want_light { ui.tokens.Theme.Light } else { ui.tokens.Theme.Dark })
+            scene.invalidate()
+        }
+        if titled != a.repo.root {
+            titled = a.repo.root.clone()
+            let _ = win.set_title(if titled == "" { "Bloodline" } else { lizard.core.display(leaf(titled)) })
+        }
+        let keyboard = a.keyboard_status()
+        let status = if a.error != "" { a.error.clone() } else if keyboard != "" { move keyboard } else if a.notice != "" { a.notice.clone() }
+            else if a.stale { "This checkout changed. Refresh to update." } else { "" }
+        if announced != status {
+            if status != "" { let _ = win.a11y_announce(status, a.error == "") }
+            announced = move status
+        }
+        if a.diff_read != .Idle && a.advance_diff_read(std.perf.now_ns()) { scene.invalidate() }
+        if a.notice != toasted { toasted = a.notice.clone(); toast_at = std.perf.now_ns() }
+        else if a.toast_expires() && a.age_toast((std.perf.now_ns()-toast_at)/1_000_000_000) { scene.invalidate() }
+        a.sky.attach(win)
+        if a.sky.moving() {
+            let now = std.perf.now_ns()
+            if now-last_flow >= 16000000 {
+                a.sky.advance(std.num.min(0.05f32,(now-last_flow).to_f32()*0.000000001))
+                last_flow = now
+                scene.invalidate()
+            }
+        }
+        a.upload_media(mut win)
+        let seam = scene.hovered()
+        let body = ui.key("root").child("app").child("body")
+        let _ = win.set_cursor(if seam == body.child("side-drag") || seam == body.child("middle-drag") { ui.PointerCursor.ResizeEW } else { ui.PointerCursor.Default })
+        let kind = scene.step_host_with(a, mut win, draw)
+        if !(kind is .Idle) { let _ = win.present(mut scene, kind, scene.wants_frame()) }
+        if a.terminal.open && a.measure_terminal(scene) { scene.invalidate() }
+    }
+    lizard.git.close_comparison(move comparison)
+    if !a.read_only {
+        a.checkpoint()
+        let _ = saves.try_send(a.workspace.clone())
+    }
+    0
+}
+
+priv fn drain(mut a: App, epoch: std.sync.Atomic<u64>, jobs: std.sync.Channel<Job>, replies: std.sync.Channel<Reply>) {
+    while std.mem.replace(mut a.pending, .None) is .Some(job) {
+        epoch.store(job.ticket, .Release)
+        let _ = jobs.try_send(move job)
+        let reply = try { replies.recv()? } catch { std.sync.ChannelClosed {} => return }
+        a.accept(move reply)
+    }
+}

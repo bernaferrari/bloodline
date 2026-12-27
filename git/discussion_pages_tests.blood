@@ -1,0 +1,68 @@
+namespace lizard.git
+
+priv layer DiscussionFixture: ReviewWire {
+    fn get(url: str) -> str fails { Problem } {
+        let gh="https://api.github.com/repos/a/b"
+        if url=="$gh/pulls/3/comments?per_page=100" {
+            let text="["
+            for i in 1..101u64 {
+                if i!=1 { text.push(",") }
+                text.push("{\"id\":$i,\"body\":\"message\",\"user\":{}}")
+            }
+            text.push("]")
+            return move text
+        }
+        if url=="$gh/issues/3/comments?per_page=100" { return "[{\"id\":8,\"body\":\"general\",\"user\":{}}]" }
+        if url=="$gh/pulls/3/comments?per_page=100&page=2" { return "[{\"id\":101,\"body\":\"review\",\"user\":{}}]" }
+        if url=="https://gitlab.com/api/v4/projects/a%2Fb/merge_requests/3/discussions?per_page=100" {
+            let text="["
+            for i in 0..100u64 {
+                if i!=0 { text.push(",") }
+                text.push("{\"id\":\"$i\",\"notes\":[{\"system\":true}]}")
+            }
+            text.push("]")
+            return move text
+        }
+        let bb="https://api.bitbucket.org/2.0/repositories/a/b/pullrequests/3/comments"
+        if url=="$bb?pagelen=100" { return "{\"values\":[{\"deleted\":true,\"id\":7}],\"next\":\"$bb?page=cursor%2Bz&pagelen=100\"}" }
+        if url=="$bb?pagelen=100&page=cursor%2Bz" { return "{\"values\":[{\"id\":9,\"user\":{},\"content\":{\"raw\":\"Later\"}}]}" }
+        fail Problem {message:"Unexpected page or feed."}
+    }
+    fn send(d: lizard.core.Destination,request: lizard.core.Publication,body: str) -> str fails { Problem } {
+        fail Problem {message:"Discussion reads cannot submit comments."}
+    }
+}
+
+test "hosted discussion pagination counts unfiltered rows and never contacts an exhausted feed" {
+    provide { DiscussionFixture } {
+        let gh=lizard.core.destination("a/b")
+        let first=fetch_posts(gh,3,lizard.core.DiscussionCursor {})?
+        assert first.posts.len()==101 && first.posts[100].general
+        let .Some(cursor)=first.next else { assert false;return }
+        assert cursor.page==2 && cursor.primary && !cursor.general
+        let last=fetch_posts(gh,3,cursor)?
+        assert last.posts.len()==1 && last.posts[0].page==2 && last.next.is_none()
+        let gl=fetch_posts(lizard.core.destination("gitlab.com:a/b"),3,lizard.core.DiscussionCursor {})?
+        assert gl.posts.is_empty() && gl.next.is_some()
+        let bb=lizard.core.destination("bitbucket.org:a/b")
+        let early=fetch_posts(bb,3,lizard.core.DiscussionCursor {})?
+        let .Some(next)=early.next else { assert false;return }
+        let later=fetch_posts(bb,3,next)?
+        assert later.next.is_none() && later.posts[0].token=="cursor%2Bz" && later.posts[0].id==9
+        for bad in ["https://malicious.invalid/comments?page=2","${bb.requests()}/4/comments?page=2","${bb.requests()}/3/comments?page=2&url=other","${bb.requests()}/3/comments?page=2#url","${bb.requests()}/3/comments?page=2&page=3"] {
+            assert bb.next_token(3,bad)==""
+        }
+        assert (try fetch_posts(bb,3,lizard.core.DiscussionCursor {page:2,token:"2&other=1"})).is_err()
+    }
+}
+
+test "hosted discussion keeps every nested Azure comment beyond the old 200 post limit" {
+    let text="{\"value\":[{\"id\":5,\"status\":\"active\",\"comments\":["
+    for i in 1..251u64 {
+        if i>1 { text.push(",") }
+        text.push("{\"id\":$i,\"author\":{},\"content\":\"test\"}")
+    }
+    text.push("]}]}")
+    let batch=lizard.core.read_posts(text,"dev.azure.com",false)?
+    assert batch.records==1 && batch.posts.len()==250 && batch.posts[249].nested
+}

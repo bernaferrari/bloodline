@@ -1,0 +1,55 @@
+namespace lizard.git
+
+test "file origins page across 100 duplicate subjects and blame line ranges by exact ID" {
+    provide { std.sys.Host, Always } {
+        std.r#test.with_temp_dir("file-origin") { root =>
+            fixture(root)?
+            let script = ""
+            let content = ""
+            for i in 0..103u64 {
+                content.push("line $i\n")
+                script.push("commit refs/heads/main\ncommitter Ada <test@example.org> ${1600000000u64+i} +0000\ndata 5\nalike\nM 100644 inline text\ndata ${content.len()}\n$content\n")
+            }
+            script.push("done\n")
+            let _ = invoke(root,["fast-import","--quiet"],false,script)?
+            let head = line(root,["rev-parse","HEAD"])?
+            let query = lizard.core.OriginQuery { id: head.clone(),path: "text",blame: false }
+            let top = origins(root,query)?
+            assert top.more && top.rows.len()==100 && top.rows[0].id==head
+            assert top.rows[0].subject=="alike" && top.rows[1].subject=="alike" && top.rows[1].id!=head
+            query.skip = 100
+            let older = origins(root,query)?
+            assert older.rows.len()==3 && !older.more && older.rows[0].id==line(root,["rev-parse","HEAD~100"])?
+            query.blame = true
+            let last = origins(root,query)?
+            assert last.rows.len()==3 && last.rows[2].id==head && last.rows[2].line==103 && last.rows[2].code=="line 102"
+            query.skip = 0
+            let first = origins(root,query)?
+            assert first.more && first.rows.len()==100 && first.rows[0].id==older.rows[2].id
+            assert first.rows[0].matches("ada") && !first.rows[0].matches("line 102")
+        }?
+    }
+}
+
+test "file origins preserve non UTF8 paths separately from a replacement character" {
+    if std.os.target_os()==2 { return }
+    provide { std.sys.Host, Always } {
+        std.r#test.with_temp_dir("raw-origin") { root =>
+            let base = seed(root)?
+            let blob = invoke(root,["hash-object","-w","--stdin"],false,"unique raw filename\n")?.trim()
+            let data = std.bytes.Bytes.new()
+            data.push_str("100644 $blob\todd-")
+            data.push_byte(255)
+            data.push_byte(0)
+            let _ = collect(command(root,["update-index","-z","--index-info"],.None),"test",data.view_of(),false,false,false)?
+            let _ = run(root,["commit","--quiet","-m","byte file"])?
+            let id = line(root,["rev-parse","HEAD"])?
+            let _ = add_step(root,"odd-�")?
+            let tip = line(root,["rev-parse","HEAD"])?
+            for blame in [false,true] {
+                let page = origins(root,lizard.core.OriginQuery { id: tip.clone(),path: "//bytes:6f64642dff",blame })?
+                assert page.rows.len()==1 && page.rows[0].id==id && page.rows[0].id!=base
+            }
+        }?
+    }
+}

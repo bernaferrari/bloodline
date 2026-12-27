@@ -1,0 +1,168 @@
+namespace lizard.core
+
+// A key in a message, or one a person attached to a commit. Links are kept on
+// this computer. They never change the commit.
+@derive(std.Json, Eq) pub struct IssueLink { root: str, id: str, key: str, url: str }
+// Where keys such as ABC-12 live for one repository. {key} marks the place.
+@derive(std.Json, Eq) pub struct Tracker { root: str, address: str }
+pub struct IssueHit { key: str, title: str, url: str, open: bool }
+pub const ISSUE_LIMIT: u64 = 2000
+
+priv fn capital(b: u8) -> bool { b >= 'A' && b <= 'Z' }
+priv fn key_part(b: u8) -> bool { capital(b) || digit(b) || (b >= 'a' && b <= 'z') || b == '_' }
+
+// Names that look like keys and never are.
+priv const NOT_KEYS: [str; 12] = ["UTF","SHA","ISO","RFC","CVE","AES","RSA","MD","HTTP","TLS","GPL","CC"]
+priv fn never_key(name: str) -> bool { for other in NOT_KEYS { if other == name { return true } }; false }
+
+pub fn issue_keys(text: str) -> Vec<str> {
+    let keys: Vec<str> = []
+    let i: u64 = 0
+    let n = text.len()
+    while i < n && keys.len() < 12 {
+        let b = text.byte(i)
+        let free = i == 0 || (!key_part(text.byte(i-1)) && text.byte(i-1) != '&' && text.byte(i-1) != '/' && text.byte(i-1) != '-')
+        if !free || !(b == '#' || capital(b)) { i += 1; continue }
+        let at = i+1
+        if b != '#' {
+            while at < n && (capital(text.byte(at)) || digit(text.byte(at))) { at += 1 }
+            if at-i < 2 || at-i > 10 || at >= n || text.byte(at) != '-' { i = at; continue }
+            let name = text[i..at].clone()
+            if never_key(name) { i = at; continue }
+            at += 1
+        }
+        let first = at
+        while at < n && digit(text.byte(at)) { at += 1 }
+        if at == first || at-first > 9 || text.byte(first) == '0' || (at < n && (key_part(text.byte(at)) || (b != '#' && text.byte(at) == '-'))) { i = std.num.max(at,i+1); continue }
+        let key = text[i..at].clone()
+        if !keys.contains(key) { keys.push(key) }
+        i = at
+    }
+    keys
+}
+
+pub fn safe_link(url: str) -> bool {
+    if !url.starts_with("https://") || url.len() > 1000 { return false }
+    for i in 0..url.len() { let b = url.byte(i); if b <= 32 || b >= 127 || b == '"' || b == '<' || b == '>' || b == '\\' { return false } }
+    let rest = url[8..url.len()]
+    let host = rest[0..rest.find("/") ?? rest.len()]
+    host.contains(".") && !host.contains("@") && !host.starts_with(".") && !host.contains("{")
+}
+pub fn tracker_address(value: str) -> bool { safe_link(value) && value.split("{key}").len() == 2 }
+
+pub fn issue_url(key: str, address: str, project: str) -> str {
+    if key.starts_with("#") {
+        let d = destination(project)
+        let n = key[1..key.len()]
+        return match d.host {
+            "github.com" => "https://github.com/${d.path}/issues/$n"
+            "gitlab.com" => "https://gitlab.com/${d.path}/-/issues/$n"
+            "bitbucket.org" => "https://bitbucket.org/${d.path}/issues/$n"
+            "dev.azure.com" => { let r = d.path.split("/"); "https://dev.azure.com/${r[0]}/${r[1]}/_workitems/edit/$n" }
+            _ => ""
+        }
+    }
+    if tracker_address(address) { address.replace("{key}",key) } else { "" }
+}
+
+// A person can type a key or paste the page of an issue.
+pub fn read_issue(raw: str, address: str, project: str) -> Option<(str,str)> {
+    let text = raw.trim()
+    if safe_link(text) {
+        let path = text.split("?")[0].split("#")[0].clone()
+        let place = path[8..path.len()].clone()
+        let parts = place.split("/")
+        for i in 1..parts.len() {
+            let keys = issue_keys(parts[i])
+            if keys.len() == 1 && keys[0] == parts[i] { return .Some((keys[0].clone(),text)) }
+        }
+        let last = parts[parts.len()-1].clone()
+        if issue_keys("#$last") == ["#$last"] { return .Some(("#$last",text)) }
+        return .Some((if place.len() > 48 { "${place[0..47]}…" } else { place.clone() },text))
+    }
+    let key = if issue_keys("#$text") == ["#$text"] { "#$text" } else { std.text.upper(text) }
+    if issue_keys(key) != [key.clone()] { return .None }
+    let url = issue_url(key,address,project)
+    .Some((key,url))
+}
+
+pub fn Workspace.tracker(ws: Workspace, root: str) -> str {
+    for t in ws.trackers { if t.root == root { return t.address.clone() } }
+    ""
+}
+pub fn Workspace.set_tracker(mut ws: Workspace, root: str, address: str) {
+    let keep: Vec<Tracker> = []
+    for t in ws.trackers { if t.root != root { keep.push(t.clone()) } }
+    if address != "" { keep.push(Tracker { root: root.clone(),address: address.clone() }) }
+    ws.trackers = move keep
+}
+pub fn Workspace.linked(ws: Workspace, root: str, id: str) -> Vec<IssueLink> {
+    let out: Vec<IssueLink> = []
+    for item in ws.issues { if item.root == root && item.id == id { out.push(item.clone()) } }
+    out
+}
+pub fn Workspace.link_issue(mut ws: Workspace, move item: IssueLink) -> bool {
+    for old in ws.issues { if old.root == item.root && old.id == item.id && old.key == item.key { return false } }
+    if ws.issues.len() >= ISSUE_LIMIT { return false }
+    ws.issues.push(move item)
+    true
+}
+pub fn Workspace.unlink_issue(mut ws: Workspace, root: str, id: str, key: str) {
+    let keep: Vec<IssueLink> = []
+    for item in ws.issues { if item.root != root || item.id != id || item.key != key { keep.push(item.clone()) } }
+    ws.issues = move keep
+}
+// Another window may have added or removed links since this one started.
+pub fn Workspace.merge_issues(local: Workspace, base: Workspace, disk: Workspace) -> Vec<IssueLink> {
+    let out: Vec<IssueLink> = []
+    for item in disk.issues { if !base.issues.contains(item) || local.issues.contains(item) { out.push(item.clone()) } }
+    for item in local.issues { if !base.issues.contains(item) && !out.contains(item) && out.len() < ISSUE_LIMIT { out.push(item.clone()) } }
+    out
+}
+
+// Only the number, title and state are used. The link is built here.
+pub fn issue_hits(raw: str, project: str) -> Vec<IssueHit> fails { std.json.Bad } {
+    let out: Vec<IssueHit> = []
+    let items = std.json.Cursor.new(raw).field("items")?
+    while items.next_elem()? is .Some(item) {
+        if out.len() >= 20 { break }
+        let n = item.field("number")?.as_u64()?
+        out.push(IssueHit { key: "#$n",title: item.str_or("title","")?,url: issue_url("#$n","",project),open: item.str_or("state","")? == "open" })
+    }
+    out
+}
+
+test "issue keys are found in ordinary messages and not in look-alikes" {
+    assert issue_keys("Fix #12, ABC-34 and ABC-34 (#7)") == ["#12","ABC-34","#7"]
+    assert issue_keys("UTF-8 SHA-256 a#1 &#39; x/ABC-1 abc-12 #012 #12a ABC-0 v1-2 A-1").is_empty()
+    assert issue_keys("ONB2-9: é #3") == ["ONB2-9","#3"]
+    assert issue_keys("2026-01-02 ABC-12-13 #").is_empty()
+}
+test "issue links stay on known hosts and safe addresses" {
+    assert issue_url("#12","","owner/project") == "https://github.com/owner/project/issues/12"
+    assert issue_url("#12","","") == "" && issue_url("AB-1","","owner/project") == ""
+    let place = "https://example.atlassian.net/browse/{key}"
+    assert issue_url("AB-1",place,"") == "https://example.atlassian.net/browse/AB-1"
+    for bad in ["http://x.y/{key}","https://x.y/","https://user@x.y/{key}","https://x.y/{key} b","javascript:{key}","https://{key}.x.y/","https://x.y/{key}/{key}"] { assert !tracker_address(bad) }
+    assert read_issue("12","","owner/project") is .Some(("#12","https://github.com/owner/project/issues/12"))
+    assert read_issue("ab-9",place,"") is .Some(("AB-9","https://example.atlassian.net/browse/AB-9"))
+    assert read_issue("https://linear.app/team/issue/ENG-4/a-title","","") is .Some(("ENG-4","https://linear.app/team/issue/ENG-4/a-title"))
+    assert read_issue("https://gitlab.com/a/b/-/issues/8","","") is .Some(("#8",_))
+    assert read_issue("not a key","","").is_none() && read_issue("","","").is_none()
+}
+test "issue links merge across windows and search results build their own links" {
+    let base = Workspace {}
+    assert base.link_issue(IssueLink { root: "/a",id: "1",key: "#1",url: "" })
+    assert !base.link_issue(IssueLink { root: "/a",id: "1",key: "#1",url: "" })
+    let mine = base.clone()
+    let other = base.clone()
+    mine.unlink_issue("/a","1","#1")
+    let _ = mine.link_issue(IssueLink { root: "/a",id: "2",key: "#2",url: "" })
+    let _ = other.link_issue(IssueLink { root: "/a",id: "3",key: "#3",url: "" })
+    let .Some(all) = mine.merge(base,other) else { assert false; return }
+    assert all.issues.len() == 2 && all.linked("/a","1").is_empty() && all.linked("/a","3").len() == 1
+    mine.set_tracker("/a","https://x.y/{key}")
+    assert mine.tracker("/a") != "" && mine.tracker("/b") == ""
+    let hits = issue_hits("{\"items\":[{\"number\":5,\"title\":\"T\",\"state\":\"closed\",\"html_url\":\"https://evil.invalid\"}]}","o/p")?
+    assert hits.len() == 1 && hits[0].url == "https://github.com/o/p/issues/5" && !hits[0].open
+}

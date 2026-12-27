@@ -1,0 +1,51 @@
+namespace lizard
+
+priv fn account_view(a: App, mut v: ui.View<Msg>, w: f32) {
+    v.col("account", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v =>
+        v.col("panel", ui.Box { w: .Fixed(std.num.min(410.0f32,w)), gap: 14.0, pad: ui.Insets.all(22.0) }) { mut v =>
+            headline(mut v, "GitHub sign-in")
+            if a.login_code != "" {
+                txt(mut v, "step", "Enter this code at github.com/login/device.", 13.0, SOFT)
+                mono(mut v, "code", a.login_code, 24.0, ACCENT)
+                button(mut v, "open", "Open GitHub", .DevicePage, true)
+            } else if a.busy { txt(mut v, "busy", "Contacting the sign-in service…", 13.0, SOFT) }
+            else if a.removing {
+                v.text_box("note","Remove the saved HTTPS credential for ${a.account} from Git on this computer? This affects other Git clients. Revoke app access separately on GitHub.",.Fill,.Hug,font(mut v,13.0,GOLD,ui.FACE_REGULAR))
+                button(mut v, "remove", "Remove saved sign-in", .ConfirmForget, false)
+                quiet(mut v, "keep", "Keep account", .Forget)
+            } else if a.account != "" {
+                txt(mut v, "login", "Signed in as ${a.account}", 14.0, GREEN)
+                txt(mut v, "note", "Retry the Git operation when ready.", 13.0, SOFT)
+                quiet(mut v, "forget", "Remove saved sign-in…", .Forget)
+            } else {
+                v.text_box("note","Use a native Git credential helper such as Keychain, Git Credential Manager or libsecret. GitHub will request repository and workflow access. Other Git clients can use the saved sign-in.",.Fill,.Hug,font(mut v,13.0,SOFT,ui.FACE_REGULAR))
+                button(mut v, "sign", "Request a device code", .Login, true)
+                quiet(mut v, "inspect", "Check saved account", .CheckLogin)
+            }
+            quiet(mut v, "close", if a.busy { "Cancel" } else { "Back" }, .Cancel)
+        }
+    }
+}
+
+// The same sign-in as the start page, framed as a dialog.
+priv fn account_dialog(a: App, mut v: ui.View<Msg>, w: f32) {
+    let note = if a.login_code != "" { "Enter this code at github.com/login/device." }
+        else if a.busy { "Contacting the sign-in service…" }
+        else if a.removing { "Remove the saved sign-in for ${a.account} from this computer? Other Git apps here use it too. Revoke access itself on GitHub." }
+        else if a.account != "" { "Signed in as ${a.account}." }
+        else { "Clone, fetch and push private repositories. The sign-in is kept in your system’s credential store, where other Git apps can use it." }
+    v.col("account",ui.Box { h: .Hug,gap: 16.0,pad: ui.Insets.all(22.0) }) { mut v =>
+        dialog_head(mut v,if a.removing { "exclamationmark.triangle" } else { "person.crop.circle" },if a.removing { RED } else { ACCENT },if a.removing { "Remove sign-in?" } else { "GitHub" },note,w)
+        if a.login_code != "" { mono(mut v,"code",a.login_code,24.0,ACCENT) }
+        v.row("controls",ui.Box { gap: 8.0,align: .Center }) { mut v =>
+            if a.login_code == "" && !a.busy && !a.removing {
+                if a.account != "" { quiet(mut v,"forget","Remove sign-in…",.Forget) } else { quiet(mut v,"inspect","Check saved account",.CheckLogin) }
+            }
+            v.space()
+            button(mut v,"close",if a.account != "" && !a.removing && !a.busy { "Done" } else { "Cancel" },if a.removing { .Forget } else { .Cancel },false)
+            if a.login_code != "" { button(mut v,"open","Open GitHub",.DevicePage,true) }
+            else if a.removing { danger_button(mut v,"remove","Remove sign-in",.ConfirmForget) }
+            else if a.account == "" && !a.busy { button(mut v,"sign","Sign in",.Login,true) }
+        }
+    }
+}

@@ -1,0 +1,321 @@
+namespace lizard.git
+
+// Both preview and execution use this closed set of argv builders. A displayed
+// command is never parsed as input. Every operation is local and non-forcing.
+priv fn argv(action: lizard.core.Action, unborn: bool) -> Vec<str> {
+    match action {
+        .Discard { .. } => ["apply","--reverse","--recount","--whitespace=nowarn"]
+        .Ignore(_) | .EditFile { .. } | .ResolveAndStage { .. } => ["apply", "--whitespace=nowarn"]
+        .Run(_) | .Recover(_) | .Reconcile => []
+        .Batch { paths, reverse } => {
+            let args: Vec<str> = if !reverse { ["add", "--"] } else if unborn { ["rm", "--cached", "--"] } else { ["restore", "--staged", "--"] }
+            for path in paths { args.push(path.clone()) }
+            args
+        }
+        .Lines { .. } => ["apply", "--cached", "--whitespace=nowarn"]
+        .Line { reverse, .. } => if reverse { ["apply", "--cached", "--reverse", "--recount", "--whitespace=nowarn"] } else { ["apply", "--cached", "--recount", "--whitespace=nowarn"] }
+        .Hunk { reverse, .. } => if reverse { ["apply", "--cached", "--reverse", "--whitespace=nowarn"] } else { ["apply", "--cached", "--whitespace=nowarn"] }
+        .Stage(path) => ["add", "--", path.clone()]
+        .Unstage(path) => if unborn { ["rm", "--cached", "--", path.clone()] } else { ["restore", "--staged", "--", path.clone()] }
+        .Record(d) | .CommitAll(d) => {
+            let args: Vec<str> = ["commit"]
+            if d.amend { args.push("--amend") }
+            if d.sign { args.push("-S") }
+            if d.signoff { args.push("--signoff") }
+            if d.author.trim() != "" { args.push("--author=${d.author.trim()}") }
+            args.push("-m")
+            args.push(d.message())
+            args
+        }
+        .Commit(message) => ["commit", "-m", message.clone()]
+        .Branch { name, id } => ["branch", "--", name.clone(), id.clone()]
+        .Tag { name, id } => ["tag", "--", name.clone(), id.clone()]
+    }
+}
+
+priv fn explain(args: Vec<str>) -> str {
+    let text = "git"
+    for arg in args {
+        text.push(" ")
+        if arg.starts_with("//bytes:") { text.push(lizard.core.display(arg)) }
+        else if arg.contains(" ") || arg.contains("'") || arg.contains("\n") || arg.contains("\t") {
+            text.push(std.json.encode(arg))
+        } else { text.push(arg) }
+    }
+    text
+}
+
+priv fn check_idle(root: str, edit_stage: bool = false) needs { std.sys.Env, Interest, std.sys.Process, std.sys.Fs } fails { Problem } {
+    let dir = line(root, ["rev-parse", "--absolute-git-dir"])?
+    for marker in ["MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "rebase-merge", "rebase-apply", "sequencer", "BISECT_START", "index.lock"] {
+        if edit_stage && marker == "rebase-merge" { continue }
+        if std.sys.Fs.exists(std.path.join(dir, marker)) ?? true {
+            fail Problem { message: "Finish the active Git operation first ($marker)." }
+        }
+    }
+}
+
+pub fn plan(root: str, head: str, branch: str, action: lizard.core.Action) -> lizard.core.Plan needs { std.sys.Env, Interest, std.sys.Process, std.sys.Fs } fails { Problem } {
+    let (common, dir) = locations(root)?
+    let (now, oid) = identity(root)?
+    if oid != head || now != branch || line(root, ["rev-parse", "--show-toplevel"])? != root {
+        fail Problem { message: "The checkout changed. Refresh and review again." }
+    }
+    for name in ["index", "HEAD", "lizard-blood-v1.json"] { regular_or_missing(std.path.join(dir, name))? }
+    let edit_stage = branch == "" && (action is .Stage(_) || action is .Unstage(_)) && (is_edit_stop(dir) ?? false)
+    if !(action is .EditFile { .. } || action is .ResolveAndStage { .. }) && !(action is .Run(r) && (r.op.marker() != "" || r.op.resolving() || r.op == .DiscardFile || r.op == .DiscardAll)) { check_idle(root,edit_stage)? }
+    let index = run(root, ["ls-files", "--stage", "-z"])?
+    let projection: Option<lizard.core.Projection> = .None
+    let landing: Option<lizard.core.Landing> = .None
+    let exclusive: Vec<str> = []
+    let arguments = argv(action, head == "")
+    let command = explain(arguments)
+    let pick: Option<lizard.core.PickResult> = .None
+    let working = if edit_stage { edit_guard(root,dir,head,true)? } else { "" }
+    let preview = match action {
+        .Discard { .. } => {
+            let (patch,digest) = discard_patch(root,action)?
+            working = move digest
+            move patch
+        }
+        .Ignore(path) => ignore_patch(root,path)?
+        .EditFile { .. } | .ResolveAndStage { .. } => edit_patch(root, action)?
+        .Run(r) => {
+            let call = operation(root, branch, head, r)?
+            if call.module_stamp!="" { working = call.module_stamp.clone() }
+            projection = call.projection
+            pick = call.pick
+            if r.op == .FastForward && r.reference.starts_with("refs/remotes/") && projection is .Some(shape) && shape.incoming>0 && !shape.dirty {
+                landing = landing_for(root,dir,branch,lizard.core.Landing { tracking: r.reference.clone(),count: shape.incoming,checkout: "" })?
+            }
+            if r.op == .Pull && r.sync is .Some(route) && valid_oid(r.id) && head != r.id {
+                let count = std.num.parse_u64(line(root,["rev-list","--count","$head..${r.id}","--"])?) ?? 0
+                if count>0 { landing = landing_for(root,dir,branch,lizard.core.Landing { tracking: route.tracking.clone(),count,checkout: "" })? }
+            }
+            if r.op == .Rebase && r.reference != "" {
+                exclusive = run(root,["rev-list","--topo-order","--max-count=61","${r.id}..$head","--"])?.lines()
+            }
+            command = if r.op is .Lfs(_) || r.op.module_transfer() { "${r.op.title()}   ·   ${r.value}" } else if r.op.is_hook() { "${r.op.title()} · ${r.value}" } else if r.op is .SyncModule(_) { "${r.op.title()} · reviewed HTTPS URL" } else if r.op is .Configure(k) { "git config --local ${k.key()} <reviewed value>" } else if r.op == .Connect { "git remote add origin <reviewed endpoint>" } else { explain(call.args) }
+            arguments = call.args.clone()
+            if landing.is_some() { "Fast-forward from the tracking branch. Review undo in History while the checkout stays clean.\n${call.evidence}" }
+            else if r.op is .Rules(_) || r.op.rewrites() || r.op == .ReplayStack || r.op == .RollbackStack { call.evidence.clone() } else { "Manual recovery only\n${call.evidence}" }
+        }
+        .Reconcile => {
+            command = "Keep current state"
+            let (text, _) = inspect_pending(root, index, timeline(dir)?)?
+            text
+        }
+        .Recover(redo) => {
+            let (args, text) = recovery(root, dir, index, redo)?
+            command = explain(args)
+            arguments = move args
+            text
+        }
+        .Branch { name, id } | .Tag { name, id } => {
+            if name == "" || name.starts_with("-") || name == "HEAD" { fail Problem { message: "Choose a valid reference name." } }
+            let prefix = if action is .Branch { .. } { "heads" } else { "tags" }
+            let _ = run(root, ["check-ref-format", "refs/$prefix/$name"])?
+            if !valid_oid(id) || resolve_ref(root, "refs/$prefix/$name")? != "" { fail Problem { message: "Invalid target or name already in use." } }
+            "Create $name at $id. The checkout stays on $branch."
+        }
+        .Record(d) | .CommitAll(d) => {
+            if d.subject.trim() == "" || branch == "" { fail Problem { message: "Write a subject and select a branch." } }
+            if d.amend && head == "" { fail Problem { message: "No commit to amend." } }
+            if d.author != "" && (!d.author.contains(" <") || !d.author.ends_with(">") || !d.author.contains("@") || d.author.contains("\n")) {
+                fail Problem { message: "Use Name <email> for the author." }
+            }
+            if d.author.trim() == "" { check_commit_identity(root)? }
+            if action is .CommitAll(_) {
+                let st = run(root, ["status", "--porcelain=v1", "-z", "-uall"])?
+                if st == "" && !d.amend { fail Problem { message: "Nothing to commit." } }
+                let s = lizard.core.Snapshot {}
+                status(st, mut s)?
+                if s.count(.Conflict) > 0 { fail Problem { message: "Resolve conflicts before committing." } }
+                let note = if d.amend { "Stage all changes and amend $head" } else { "Stage all ${s.changes.len()} changes and commit" }
+                let summary = ""
+                for ch in s.changes {
+                    if summary.len() < 131072 { summary.push("${ch.code} ${lizard.core.display(ch.path)}\n") }
+                }
+                "$note\n${d.message()}\n\n$summary"
+            } else {
+                let changed = run(root, ["diff", "--cached", "--name-status", "--no-ext-diff", "--no-textconv", "--"])?
+                if changed == "" && !d.amend { fail Problem { message: "Stage changes before committing." } }
+                let note = if d.amend { "Replace $head with a new commit" } else { "Commit staged changes" }
+                let summary = if changed.len() > 262144 { "${changed[0..changed.floor_char_boundary(262144)]}\n… (preview truncated)" } else { changed }
+                "$note\n${d.message()}\n\n$summary"
+            }
+        }
+        .Commit(message) => {
+            if message.trim() == "" || branch == "" { fail Problem { message: "Select a branch and write a commit summary." } }
+            check_commit_identity(root)?
+            let changed = run(root, ["diff", "--cached", "--name-status", "--no-ext-diff", "--no-textconv", "--"])?
+            if changed == "" { fail Problem { message: "Stage changes before committing." } }
+            if changed.len() > 262144 { "${changed[0..changed.floor_char_boundary(262144)]}\n… (preview truncated)" } else { changed }
+        }
+        .Lines { path,reverse,parts,picks } => {
+            let side: lizard.core.Side = if reverse { .Index } else { .Work }
+            if path.starts_with("//bytes:") || !current_hunks(root,side,path,parts,true)? {
+                fail Problem { message:"The file changed. Refresh and select lines again." }
+            }
+            let portion = lizard.core.partial_patch(parts,reverse,picks)
+            if portion=="" { fail Problem { message:"Select changed lines from this file." } }
+            let check = argv(action,head=="")
+            check.push("--check")
+            let _ = invoke(root,check,false,portion)?
+            portion
+        }
+        .Line { path, reverse, part, .. } | .Hunk { path, reverse, part } => {
+            let side: lizard.core.Side = if reverse { .Index } else { .Work }
+            if !current_hunks(root,side,path,[part.clone()],false)? {
+                fail Problem { message: "This hunk changed. Refresh and review it again." }
+            }
+            let portion = if action is .Line { old, new, .. } { lizard.core.isolate(part, reverse, old, new) } else { part.clone() }
+            if portion == "" { fail Problem { message: "The selected line is not applicable." } }
+            let check = argv(action, head == "")
+            check.push("--check")
+            let _ = invoke(root, check, false, portion)?
+            portion
+        }
+        .Stage(path) | .Unstage(path) => {
+            file_preview(root, path, action is .Unstage(_))?
+        }
+        .Batch { paths, reverse } => {
+            if paths.is_empty() { fail Problem { message: "Select at least one file." } }
+            let stamp_src = ""
+            let verb = if reverse { "Unstage" } else { "Stage" }
+            let text = if paths.len() == 1 { "$verb 1 file\n" } else { "$verb ${paths.len()} files\n" }
+            let limit = std.num.min(paths.len(), 200u64)
+            let hash_args: Vec<str> = ["hash-object", "--no-filters", "--"]
+            for i in 0..limit {
+                if text.len() > 262144 { text.push("… (preview truncated)\n"); break }
+                text.push("${lizard.core.display(paths[i])}\n")
+                if !reverse { hash_args.push(paths[i].clone()) }
+            }
+            if paths.len() > 200 { text.push("… and ${paths.len() - 200} more files\n") }
+            if !reverse && hash_args.len() > 2 {
+                stamp_src = (try run(root, hash_args)).ok() ?? ""
+            }
+            working = stamp_src
+            text
+        }
+    }
+    lizard.core.Plan { pick, working, landing, exclusive, projection, arguments, common, dir, root: root.clone(), head: head.clone(), branch: branch.clone(), action: action.clone(), index, preview, command }
+}
+
+pub fn execute(p: lizard.core.Plan, read_only: bool) -> str needs { std.sys.Env, Interest, std.sys.Process, std.sys.Fs } fails { Problem } {
+    if read_only || p.ticket.is_some() { fail Problem { message: "This operation requires a writable desktop session and review." } }
+    let (common, dir) = locations(p.root)?
+    if common != p.common || dir != p.dir { fail Problem { message: "The checkout was replaced. Refresh first." } }
+    let guard = acquire(common)?
+    defer (move guard).release()
+    execute_locked(p)?
+}
+
+priv fn execute_locked(p: lizard.core.Plan) -> str needs { std.sys.Env, Interest, std.sys.Process, std.sys.Fs } fails { Problem } {
+    let dir = p.dir
+    if p.projection is .Some(shape) && shape.dirty { fail Problem { message: "Commit or stash local changes and preview again." } }
+    let current = plan(p.root, p.head, p.branch, p.action)?
+    if p.pick != current.pick || p.working != current.working || p.landing != current.landing || p.exclusive != current.exclusive || p.projection != current.projection || p.arguments != current.arguments || p.command != current.command || p.common != current.common || p.dir != current.dir || p.index != current.index || p.preview != current.preview {
+        fail Problem { message: "Files changed after preview. Review the latest changes before applying." }
+    }
+    let t = timeline(dir)?
+    if p.action is .Reconcile { reconcile(p, mut t)?; return p.command.clone() }
+    if t.pending { fail Problem { message: "An interrupted operation needs review in Activity." } }
+    if p.action is .Recover(redo) {
+        restore(p, mut t, redo)?
+        return p.command.clone()
+    }
+    if p.action is .Run(r) && r.op.rewrites() { return publish_rewrite(p, r, mut t)? }
+    if p.action is .Run(_) || p.action is .Discard { .. } || p.action is .Ignore(_) || p.action is .EditFile { .. } || p.action is .ResolveAndStage { .. } { return run_boundary(p, mut t, current.arguments)? }
+    begin(p, mut t)?
+    let result: Result<str, Problem> = if p.action is .Batch { paths, reverse } {
+        batch_execute(p.root, paths, reverse, p.head == "")
+    } else if p.action is .CommitAll(_) {
+        commit_all_execute(p)
+    } else {
+        let input = if p.action is .Lines { .. } || p.action is .Hunk { .. } || p.action is .Line { .. } { p.preview.clone() } else { "" }
+        try invoke(p.root, argv(p.action, p.head == ""), false, input)
+    }
+    complete(p, mut t, result.is_ok())?
+    if result is .Err(problem) { fail problem.clone() }
+    p.command.clone()
+}
+
+priv fn check_commit_identity(root: str) needs { std.sys.Env, std.sys.Process, Interest } fails { Problem } {
+    let name = (try line(root, ["config", "--get", "user.name"])).ok() ?? ""
+    let email = (try line(root, ["config", "--get", "user.email"])).ok() ?? ""
+    if name.trim() == "" || email.trim() == "" {
+        fail Problem { message: "MISSING_IDENTITY:${name.trim()}\x00${email.trim()}" }
+    }
+}
+
+priv fn batch_execute(root: str, paths: Vec<str>, reverse: bool, unborn: bool) -> Result<str, Problem> needs { std.sys.Env, std.sys.Process, Interest } {
+    let chunk: u64 = 128
+    let i: u64 = 0
+    while i < paths.len() {
+        let end = std.num.min(i + chunk, paths.len())
+        let args: Vec<str> = if !reverse { ["add", "--"] } else if unborn { ["rm", "--cached", "--"] } else { ["restore", "--staged", "--"] }
+        for j in i..end { args.push(paths[j].clone()) }
+        let res = try invoke(root, args, false, "")
+        if res is .Err(err) { return .Err(err.clone()) }
+        i = end
+    }
+    .Ok("")
+}
+
+priv fn commit_all_execute(p: lizard.core.Plan) -> Result<str, Problem> needs { std.sys.Env, std.sys.Process, Interest } {
+    let saved_tree = (try line(p.root, ["write-tree"])).ok() ?? ""
+    let staged = try invoke(p.root, ["add", "-A"], false, "")
+    if staged is .Err(err) { return .Err(err.clone()) }
+    let committed = try invoke(p.root, argv(p.action, p.head == ""), false, "")
+    if committed is .Err(err) {
+        if saved_tree != "" {
+            try { let _ = invoke(p.root, ["read-tree", saved_tree], false, "")? }
+            catch { Problem { message } => return .Err(Problem { message: "${err.message} (index restore failed: $message)" }) }
+        }
+        return .Err(err.clone())
+    }
+    committed
+}
+
+pub fn quick_apply(root: str, head: str, branch: str, action: lizard.core.Action, read_only: bool) -> str needs { std.sys.Env, Interest, std.sys.Process, std.sys.Fs } fails { Problem } {
+    if read_only { fail Problem { message: "This session is read-only." } }
+    let p = plan(root, head, branch, action)?
+    execute(p, read_only)?
+}
+
+pub fn save_identity(root: str, name: str, email: str, read_only: bool) needs { std.sys.Env, Interest, std.sys.Process, std.sys.Fs } fails { Problem } {
+    if read_only { fail Problem { message: "This session is read-only." } }
+    let clean_name = name.trim()
+    let clean_email = email.trim()
+    if !lizard.core.ConfigKey.Name.valid(clean_name) { fail Problem { message: "Enter a valid author name." } }
+    if !lizard.core.ConfigKey.Email.valid(clean_email) { fail Problem { message: "Enter a valid author email." } }
+    let (common, _) = locations(root)?
+    let guard = acquire(common)?
+    defer (move guard).release()
+    let _ = run(root, ["config", "--local", "--", "user.name", clean_name.clone()])?
+    let _ = run(root, ["config", "--local", "--", "user.email", clean_email.clone()])?
+}
+
+
+priv fn file_preview(root: str, path: str, reverse: bool) -> str needs { std.sys.Env, std.sys.Process, Interest } fails { Problem } {
+    let s = lizard.core.Snapshot {}
+    status(run(root, ["status", "--porcelain=v1", "-z", "--no-renames", "-uall", "--", path.clone()])?, mut s)?
+    let found = false
+    for file in s.changes {
+        if file.side == .Conflict || file.path != path || path.ends_with("/") {
+            fail Problem { message: "Only individual non-conflicting files can be staged." }
+        }
+        if (file.side == .Index) == reverse { found = true }
+    }
+    if !found { fail Problem { message: "This file changed. Refresh and review again." } }
+    if s.count(.New) > 0 {
+        run_diff(root, ["diff", "--no-index", "--binary", "--no-ext-diff", "--no-textconv", "--", "/dev/null", path.clone()], true)?
+    } else {
+        let args: Vec<str> = ["diff", "--binary", "--no-ext-diff", "--no-textconv"]
+        if reverse { args.push("--cached") }
+        args.push("--")
+        args.push(path.clone())
+        run(root, args)?
+    }
+}

@@ -1,0 +1,144 @@
+namespace lizard
+
+pub fn App.cherry_blocker(a: App) -> str {
+    if a.oid() == "" { return "Select a commit in History first." }
+    if a.repo.branch == "" { return "Check out a local branch first." }
+    if a.repo.session != "" { return "Finish the current Git operation first." }
+    if a.oid() == a.pick_destination().id { return "This commit is already the tip. Choose another branch." }
+    if !a.repo.changes.is_empty() { return "Commit or stash local changes before cherry-picking." }
+    ""
+}
+
+pub fn App.cherry_problem(a: App) -> str {
+    let problem = a.cherry_blocker()
+    if problem != "" { return problem }
+    if a.picks.len() == 1 { return "Select another commit in History." }
+    for step in a.picks {
+        if step.id == a.pick_destination().id { return "The destination tip is in this group." }
+    }
+    if a.parent_count()>1 && a.pick_mainline().is_none() { return "Choose a mainline parent to preview the changes." }
+    ""
+}
+
+pub fn App.parent_count(a: App) -> u64 {
+    if a.oid() == "" { 0 } else { a.repo.commits[a.rows[a.selected]].parents.len() }
+}
+
+pub fn App.pick_mainline(a: App) -> Option<lizard.core.Mainline> {
+    let n = a.cherry_parent
+    if n == 0 || a.parent_count()<2 || n>a.parent_count() { return .None }
+    .Some(lizard.core.Mainline { number: n,id: a.repo.commits[a.rows[a.selected]].parents[n-1].clone() })
+}
+
+priv fn cherry_keys(a: App, mut v: ui.View<Msg>) {
+    let none = ui.Mods {}
+    let count = a.parent_count()
+    if count>1 {
+        let n = a.cherry_parent
+        v.key(.Left,none,.CherryParent(if n==0 { 1 } else if n==1 { count } else { n-1 }))
+        v.key(.Right,none,.CherryParent(if n==0 { 2 } else if n==count { 1 } else { n+1 }))
+    }
+    v.key(.Up,ui.Mods { shift: true },.CherryCycle(false))
+    v.key(.Down,ui.Mods { shift: true },.CherryCycle(true))
+    if !a.picks.is_empty() { v.key(.Enter,none,.Prepare); return }
+    v.key(.Up,none,.Cherry(false))
+    v.key(.Down,none,.Cherry(true))
+    v.key(.Char { ch: '1' },none,.Cherry(false))
+    v.key(.Char { ch: '2' },none,.Cherry(true))
+    v.key(.Enter,none,.Prepare)
+}
+
+// A pick onto another local branch needs two individually reviewed writes.
+// Keep commit identity across the checkout reload, never a row index.
+pub struct ResumePick {
+    root: str, branch: str, head: str, source: str, parents: Vec<str>
+    staged: bool, mainline: u64, picks: Vec<lizard.core.PickSource> = [], custom: bool = false
+}
+
+pub fn App.choosing_pick(a: App) -> bool {
+    a.form == .Operation && a.op == .Pick && !a.read_only
+}
+
+pub fn App.pick_destination(a: App) -> lizard.core.Ref {
+    if a.cherry_target is .Some(target) { return target.clone() }
+    lizard.core.Ref { kind: .Local,name: a.repo.branch.clone(),id: a.repo.head.clone() }
+}
+
+pub fn App.destination_branch(mut a: App, r: lizard.core.Ref) {
+    if r.kind != .Local {
+        a.error = "Choose a local branch for the cherry-pick."
+        return
+    }
+    a.cherry_target = .Some(r.clone())
+    a.error = ""
+}
+
+pub fn App.cycle_destination(mut a: App, next: bool) {
+    let target = a.pick_destination()
+    let n = a.repo.refs.len()
+    if n == 0 { return }
+    let at = if next { n-1 } else { 0u64 }
+    for i in 0..n {
+        let r = a.repo.refs[i]
+        if r.kind == .Local && r.name == target.name { at = i; break }
+    }
+    for i in 1..=n {
+        let j = (at+(if next { i } else { n-i }))%n
+        if a.repo.refs[j].kind == .Local { a.destination_branch(a.repo.refs[j].clone()); return }
+    }
+}
+
+pub fn App.preview_pick(mut a: App) {
+    if !a.choosing_pick() || a.cherry_problem() != "" { return }
+    let target = a.pick_destination()
+    if target.name != a.repo.branch {
+        a.prepare(.Run(lizard.core.Request { op: .Switch,value: target.name.clone(),id: target.id.clone() }))
+        return
+    }
+    if target.id != a.repo.head { a.error = "This branch moved. Choose it again."; return }
+    let options: lizard.core.Options = if a.cherry_staged { .NoCommit } else { .Default }
+    a.prepare(.Run(lizard.core.Request { op: .Pick,id: a.oid(),picks: a.picks.clone(),options,mainline: a.pick_mainline() }))
+}
+
+pub fn App.remember_pick(mut a: App, root: str, r: lizard.core.Request) {
+    if a.oid() == "" { return }
+    let c = a.repo.commits[a.rows[a.selected]]
+    a.resume_pick = .Some(ResumePick { root: root.clone(),branch: r.value.clone(),head: r.id.clone(),
+        source: c.id.clone(),parents: c.parents.clone(),staged: a.cherry_staged,mainline: a.cherry_parent,picks: a.picks.clone(),custom: a.custom_picks })
+}
+
+pub fn App.restore_pick(mut a: App, pick: ResumePick) {
+    if a.repo.root != pick.root || a.read_only { return }
+    if a.repo.branch != pick.branch || a.repo.head != pick.head || a.repo.session != "" || !a.repo.changes.is_empty() {
+        a.error = "Checkout changed after the switch. Select the commit again."
+        return
+    }
+    for i in 0..a.rows.len() {
+        let c = a.repo.commits[a.rows[i]]
+        if c.id != pick.source { continue }
+        if c.parents != pick.parents {
+            a.error = "The selected commit’s parents changed. Select it again."
+            return
+        }
+        a.page = .History
+        a.inspecting = true
+        a.base = ""
+        a.select(i)
+        a.choose(.Pick)
+        a.picks = pick.picks.clone()
+        a.custom_picks = pick.custom
+        a.cherry_staged = pick.staged
+        a.cherry_parent = pick.mainline
+        a.offset = std.num.max(0i64,i.to_i64()*a.row_height().to_i64() - (a.list_height(a.height)*0.45).to_i64())
+        a.notice = ""
+        return
+    }
+    // Global searches and later pages can return a commit beyond the
+    // refreshed window. Fetch the exact object once, never a nearby row.
+    if a.scope_id != pick.source {
+        a.resume_pick = .Some(pick.clone())
+        a.queue(.Load { root: pick.root.clone(),id: pick.source.clone(),label: "Cherry-pick source",limit: 200 })
+        return
+    }
+    a.error = "Could not verify the selected commit after switching. Find ${lizard.core.short(pick.source)} in History."
+}

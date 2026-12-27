@@ -1,0 +1,171 @@
+namespace lizard.core
+
+@derive(Copy, Eq) pub enum Tone { Code, Added, Removed, Hunk, File, Note }
+pub struct Line { text: str, tone: Tone, old: u64 = 0, new: u64 = 0, part: u64 = 0 }
+pub struct File { name: str, start: u64, added: u64 = 0, removed: u64 = 0, readable: bool = false, moved: str = "" }
+pub struct Patch {
+    gitlink: bool = false
+    pairs: Vec<Pair> = [], mates: Vec<u64> = [], lines: Vec<Line> = [], added: u64 = 0, removed: u64 = 0, files: Vec<File> = []
+    hunks: Vec<str> = [], plain: bool = false, limited: bool = false
+    // Lines of the file before the first one here.
+    first: u64 = 0
+}
+
+priv fn coordinate(token: str) -> u64 {
+    if token.len() < 2 { return 0 }
+    let values = token[1..token.len()].clone().split(",")
+    std.num.parse_u64(values[0]) ?? 0
+}
+
+priv fn file_name(header: str) -> str {
+    if header.starts_with("diff --git a/") {
+        let paths = header[13..header.len()]
+        if (try paths.find(" b/")) is .Ok(i) { return paths[0..i].clone() }
+    }
+    header[11..header.len()].clone()
+}
+
+// File headers are metadata only outside hunks. A line of source can begin
+// with "+++ " or "--- " and still count as an edit.
+pub fn patch(text: str, plain: bool) -> Patch {
+    let p = Patch { plain }
+    let old: u64 = 0
+    let new: u64 = 0
+    let hunk = false
+    let moved = ""
+    let part: u64 = 0
+    for raw in text.lines() {
+        if p.lines.len() >= 5000 { p.limited = true; break }
+        if plain {
+            p.lines.push(Line { text: raw.clone(), tone: .Code })
+            continue
+        }
+        if raw.starts_with("diff --git ") {
+            hunk = false
+            let name = file_name(raw)
+            p.files.push(File { name: name.clone(), start: p.lines.len() })
+            p.lines.push(Line { text: name, tone: .File })
+            continue
+        }
+        if raw.starts_with("@@ ") {
+            let fields = raw.split(" ")
+            if fields.len() >= 3 { old = coordinate(fields[1]); new = coordinate(fields[2]); hunk = true }
+            p.lines.push(Line { text: raw.clone(), tone: .Hunk, part })
+            part += 1
+            continue
+        }
+        if !hunk {
+            if raw.starts_with("+++ b/") && !p.files.is_empty() {
+                let i = p.files.len()-1
+                let end = if raw.ends_with("\t") { raw.len()-1 } else { raw.len() }
+                let name = raw[6..end].clone()
+                p.files[i].name = name.clone()
+                p.files[i].readable = true
+                let start = p.files[i].start
+                if p.files[i].moved == "" { p.lines[start].text = name.clone() }
+                continue
+            }
+            if raw.starts_with("--- ") || raw.starts_with("index ") || raw.starts_with("similarity index ") { continue }
+            if raw.starts_with("rename from ") && !p.files.is_empty() { moved = raw[12..raw.len()].clone(); continue }
+            if raw.starts_with("rename to ") && moved != "" && !p.files.is_empty() {
+                let i = p.files.len()-1
+                p.files[i].name = raw[10..raw.len()].clone()
+                p.files[i].readable = true
+                p.files[i].moved = move moved
+                moved = ""
+                let start = p.files[i].start
+                p.lines[start].text = "${p.files[i].moved}  →  ${p.files[i].name}"
+                continue
+            }
+            p.lines.push(Line { text: raw.clone(), tone: .Note })
+            continue
+        }
+        if raw.starts_with("+") {
+            if !p.files.is_empty() { let i = p.files.len()-1; p.files[i].added += 1 }
+            p.added += 1
+            p.lines.push(Line { text: raw.clone(), tone: .Added, part: part.saturating_sub(1), new })
+            new += 1
+        } else if raw.starts_with("-") {
+            if !p.files.is_empty() { let i = p.files.len()-1; p.files[i].removed += 1 }
+            p.removed += 1
+            p.lines.push(Line { text: raw.clone(), tone: .Removed, part: part.saturating_sub(1), old })
+            old += 1
+        } else if raw.starts_with(" ") {
+            p.lines.push(Line { text: raw.clone(), tone: .Code, old, new })
+            old += 1
+            new += 1
+        } else { p.lines.push(Line { text: raw.clone(), tone: .Note }) }
+    }
+    if !plain { p.pairs = align(p.lines); p.mates = mates(p.pairs,p.lines.len()) }
+    p
+}
+
+test "hunk coordinates and file boundaries are independent of patch headers" {
+    let p = patch("diff --git a/a b/a\n--- a/a\n+++ b/a\n@@ -8,2 +42,2 @@ fn\n--- old\n+++ new\n same\ndiff --git a/b b/b\ndeleted file mode 100644\n", false)
+    assert p.added == 1 && p.removed == 1 && p.files.len() == 2
+    assert p.lines[2].old == 8 && p.lines[3].new == 42
+    assert p.lines[4].old == 9 && p.lines[4].new == 43
+    assert p.files[1].start == 5 && !p.files[1].readable
+}
+
+test "a renamed file keeps both names in its heading and the new one as its path" {
+    let p = patch("diff --git a/old.md b/new.md\nsimilarity index 90%\nrename from old.md\nrename to new.md\nindex 1..2 100644\n--- a/old.md\n+++ b/new.md\n@@ -1 +1 @@\n-a\n+b\ndiff --git a/x b/y\nsimilarity index 100%\nrename from x\nrename to y\n",false)
+    assert p.files.len() == 2 && p.files[0].name == "new.md" && p.files[1].name == "y" && p.files[1].readable
+    assert p.lines[0].text == "old.md  →  new.md" && p.added == 1 && p.lines[1].tone == .Hunk
+}
+
+// Keep the replay instructions and warnings available to inspect. The
+// diff boundary comes from the Git trial, never from user-supplied text.
+// Recount the selected edits as Git does for apply --reverse --recount.
+// Show their effect on the working copy in the direction of the write.
+priv fn discard_view(raw: str) -> Patch {
+    let start = raw.find("\n@@ ") ?? return patch(raw,true)
+    let end = raw.find_from("\n",start+1) ?? return patch(raw,true)
+    let coords = raw[start+1..end].clone().split(" ")
+    if coords.len()<3 { return patch(raw,true) }
+    let line = coordinate(coords[2])
+    let before = 0u64
+    let after = 0u64
+    let body = ""
+    for row in raw[end+1..raw.len()].clone().split("\n") {
+        if row == "" { continue }
+        if row.starts_with("+") { before += 1; body.push("-${row[1..row.len()]}\n") }
+        else if row.starts_with("-") { after += 1; body.push("+${row[1..row.len()]}\n") }
+        else {
+            if row.starts_with(" ") { before += 1; after += 1 }
+            body.push("$row\n")
+        }
+    }
+    let result = if before == 0 { line+1 } else if after == 0 { line.saturating_sub(1) } else { line }
+    patch("${raw[0..start]}\n@@ -$line,$before +$result,$after @@\n$body",false)
+}
+
+pub fn Plan.review_patch(p: Plan) -> Patch {
+    if p.action is .Discard { .. } { return discard_view(p.preview) }
+    if p.pick is .Some(result) && result.patch_bytes>0 && result.patch_bytes<=p.preview.len() {
+        let at = p.preview.len()-result.patch_bytes
+        if p.preview[at..p.preview.len()].starts_with("diff --git ") { return patch(p.preview[at..p.preview.len()],false) }
+    }
+    if p.action is .Run(r) && (r.op == .EditTodo || r.op.is_hook() || r.op is .Lfs(_)) { return patch(p.preview,true) }
+    if p.projection is .Some(shape) && !shape.conflict && shape.patch_bytes > 0 && shape.patch_bytes <= p.preview.len() {
+        let start = p.preview.len()-shape.patch_bytes
+        let diff = patch(p.preview[start..p.preview.len()],false)
+        if p.preview[start..p.preview.len()].starts_with("diff --git ") && !diff.limited {
+            if p.preview[0..start].lines().len()+diff.lines.len() > 5000 { diff.limited = true }
+            return move diff
+        }
+    }
+    patch(p.preview,false)
+}
+
+pub fn Plan.review_details(p: Plan) -> str {
+    if p.pick is .Some(result) && result.patch_bytes<=p.preview.len() {
+        let instructions = p.preview[0..p.preview.len()-result.patch_bytes].trim()
+        return "${p.command}\n\n$instructions"
+    }
+    if p.projection is .Some(shape) && shape.patch_bytes<=p.preview.len() {
+        let instructions = p.preview[0..p.preview.len()-shape.patch_bytes].trim()
+        return "${p.command}\n\n$instructions"
+    }
+    p.command.clone()
+}

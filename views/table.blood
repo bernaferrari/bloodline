@@ -1,0 +1,204 @@
+namespace lizard
+
+@derive(Copy) priv struct Columns { graph: f32, message: f32, author: f32, hash: f32, date: f32 }
+
+priv fn table_columns(width: f32, rail: f32) -> Columns {
+    let graph = std.num.max(rail,if width > 950.0 { 116.0f32 } else { 91.0f32 })
+    let author = std.num.clamp(width*0.16,120.0f32,205.0f32)
+    let hash = if width > 720.0 { 128.0f32 } else { 0.0f32 }
+    let date = 86.0f32
+    Columns { graph, message: std.num.max(90.0f32,width-graph-author-hash-date-18.0), author, hash, date }
+}
+
+priv fn table_label(mut v: ui.View<Msg>, key: str, text: str, width: f32) {
+    v.text_box(key,text,.Fixed(width),.Hug,v.style(ui.Style { color: .Some(color(DIM)), font: ui.Font.aligned(11.5,ui.FACE_MEDIUM,if key == "date" { .Right } else { .Left }) }))
+}
+priv fn history_table(a: App, mut v: ui.View<Msg>, w: f32) {
+    if !a.find_ref && a.selected < a.rows.len() && a.repo.commits[a.rows[a.selected]].tip_count > 0 {
+        v.key(.Char { ch: 'b' },ui.Mods { cmd: true,opt: true },.BrowseTips(a.oid()))
+    }
+    if !a.find_ref && !a.read_only && a.selected < a.rows.len() {
+        let id = a.oid()
+        bind_action(a,mut v,15,.Bookmark(a.repo.root.clone(),id.clone(),!a.workspace.pinned(a.repo.root,id)))
+    }
+    if !a.find_ref && a.selected < a.rows.len() && !a.table_search() {
+        v.key(.Space,ui.Mods {},.Mark(a.selected,a.oid(),false))
+        if !a.marks.is_empty() { v.key(.Char { ch: 'c' },ui.Mods { cmd: true },.Selection(.Copy)) }
+    }
+    let palette = colors(a)
+    let metrics = graph_metrics(a)
+    let height = std.num.max(1.0f32,a.list_height(v.height()))
+    let at = visible(a.count(),a.offset,height,a.row_height())
+    let flat = a.query != "" || a.repo.search != "" || a.repo.columns == 0
+    let lanes = if flat { 1u64 } else { lizard.core.visible_columns(a.repo.lanes,at.first,at.end) }
+    let rail = metrics.x(lanes-1) + metrics.gutter
+    let col = table_columns(w-2.0,rail)
+    v.col("listing",ui.Box { w: .Fixed(w), h: .Fill, style: pane(mut v,PANEL,true,true) }) { mut v =>
+        if a.table_search() {
+            v.col("head",ui.Box { h: .Fixed(46.0),pad: ui.Insets.xy(10.0,7.0),style: surface(mut v,NAV) }) { mut v =>
+                v.row("search",ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+                    search_box(mut v,"query",a.translate("Filter history"),a.query,false) { move text => .Search(move text) }
+                    search_matches(a,mut v)
+                    if a.query != "" { button(mut v,"go",a.translate("Search all"),.Global,false) }
+                    else if a.repo.search != "" { button(mut v,"reset",a.translate("Clear"),.Global,false) }
+                    quiet(mut v,"done",a.translate("Done"),.Cancel)
+                }
+            }
+        }
+        let link = a.working_lane()
+        v.col("timeline",ui.Box { h: .Fill }) { mut v =>
+            v.row("labels",ui.Box { h: .Fixed(31.0), align: .Center }) { mut v =>
+                if !a.marks.is_empty() { selection_bar(a,mut v,w); return }
+                v.spacer("in",.Fixed(14.0),.Hug)
+                let label = if a.repo.columns > 6 && !flat { "Graph  +${a.repo.columns-6}" } else { a.translate("Graph") }
+                v.row("graph",ui.Box { w: .Fixed(col.graph-14.0),gap: 7.0,align: .Center }) { mut v =>
+                    // A two-lane graph leaves room for the 3D button only.
+                    if v.measure_text(label,ui.Font.sized(11.5,ui.FACE_MEDIUM)) <= col.graph-58.0 { txt(mut v,"label",label,11.5,DIM) }
+                    if !a.rows.is_empty() {
+                        let st = ui.Style { radius: 5.0,bg: .Some(color(HOVER)),hover_bg: .Some(color(SELECTED)),color: .Some(color(SOFT)),font: ui.Font.sized(11.0,ui.FACE_SEMIBOLD) }
+                        label_button(mut v,"3d","3D",st,6.0,21.0,.Orbit(.Enter))
+                        v.describe(0,"Explore 3D history in Orbit")
+                    }
+                }
+                v.row("message",ui.Box { w: .Fixed(col.message), align: .Center, gap: 10.0 }) { mut v =>
+                    txt(mut v,"name",a.translate("Message"),11.5,DIM)
+                    if a.repo.search != "" { txt(mut v,"query",fit(mut v,a.repo.search,col.message-215.0,11.5,ui.FACE_MEDIUM),11.5,ACCENT) }
+                    v.space()
+                    arrivals_button(a,mut v,col.message)
+                    if !a.table_search() { tool(mut v,"filter","line.3.horizontal.decrease",a.translate("Filter history"),.Find) }
+                }
+                table_label(mut v,"author",a.translate("Author"),col.author)
+                if col.hash > 0.0 { table_label(mut v,"id","ID",col.hash) }
+                table_label(mut v,"date",a.translate("Date"),col.date)
+            }
+            rule(mut v,"header",false)
+            if a.working_row() {
+                v.row("working",ui.Box { h: .Fixed(44.0), align: .Center, style: clickable(mut v,false,0.0) }) { mut v =>
+                    v.on_click(.Go(.Changes))
+                    v.canvas_static("pending",ui.Size { w: col.graph,h: 44.0 }) { mut c =>
+                        // Not a commit yet: a dashed ring, tied to the commit
+                        // it will follow when nothing else uses that rail.
+                        let ink = palette.accent
+                        let x = metrics.x(link ?? 0u64)
+                        for n in 0..10u64 {
+                            let from = n.to_f32()*0.62831853
+                            c.arc(pt(x,22.0),8.5,from,from+0.38,stroke(ink,1.8))
+                        }
+                        dot(mut c,x,22.0,2.6,ink)
+                        if link.is_some() && !flat && a.offset == 0 { dashes(mut c,x,33.0,44.0,ink) }
+                    }
+                    v.text("name",a.translate("Uncommitted changes"),font(mut v,13.5,INK,ui.FACE_SEMIBOLD))
+                    v.spacer("gap",.Fixed(12.0),.Hug)
+                    let count = a.repo.changes.len()
+                    txt(mut v,"count",if a.workspace.preferences.portuguese { if count == 1 { "1 alteração" } else { "$count alterações" } } else if count == 1 { "1 change" } else { "$count changes" },12.0,DIM)
+                    v.space()
+                    txt(mut v,"link",a.translate(if a.read_only { "Review changes" } else { "Review and commit" }),12.5,ACCENT)
+                    v.spacer("tight",.Fixed(6.0),.Hug)
+                    icon(mut v,"go","arrow.right",10.5,ACCENT)
+                    v.spacer("end",.Fixed(16.0),.Hug)
+                }
+                rule(mut v,"working-end",false)
+            }
+            if a.rows.is_empty() {
+                v.col("empty",ui.Box { h: .Fill, justify: .Center, align: .Center }) { mut v =>
+                    txt(mut v,"hint",if a.table_search() { "No matching commits" } else { "No commits yet" },14.0,SOFT)
+                }
+                return
+            }
+            let guest = perch(a,mut v,lanes,flat)
+            v.list("list",ui.Box { h: .Fill },at) { mut v =>
+                for pos in at.first..at.end {
+                    let i = a.rows[pos]
+                    let c = a.repo.commits[i]
+                    let head = c.id == a.repo.head
+                    let selected = if a.marks.is_empty() { a.selected == pos } else { a.marked(pos) }
+                    v.row_ix(pos,ui.Box { h: .Fixed(a.row_height()), align: .Center, style: clickable(mut v,selected,0.0) }) { mut v =>
+                        v.on_click(.Select(pos))
+                        graph_row(mut v,a,i,lanes,c.parents.len()>1,head,flat,selected,if pos <= a.head_row() { link } else { .None },guest)
+                        if col.graph > rail { v.spacer("gap",.Fixed(col.graph-rail),.Hug) }
+                        hairline(mut v,a.row_height(),w-col.graph-16.0)
+                        v.row("message",ui.Box { w: .Fixed(col.message), gap: 9.0, align: .Center }) { mut v =>
+                            let remote = c.remote_tip < a.repo.refs.len() && !(head && a.repo.branch != "")
+                            let tag = if remote { a.repo.refs[c.remote_tip].name.clone() }
+                                else if head && a.repo.branch != "" { a.repo.branch.clone() } else { c.label.clone() }
+                            let room = col.message-18.0
+                            if tag != "" && room >= 180.0 {
+                                let label = fit(mut v,tag,std.num.min(170.0f32,room*0.4),11.5,ui.FACE_MEDIUM)
+                                let ink = if head { ACCENT } else { lane_ink(a.repo.lanes[i].color,palette) }
+                                let style = v.style(ui.Style { radius: 10.0, bg: .Some(if head { color(ACCENT) } else { ui.Color.from_rgb(ink,0.12) }), border: .Some(ui.Color.from_rgb(ink,0.4)), border_w: 1.0 })
+                                let fg = if head { ON_ACCENT } else { ink }
+                                let size = v.measure_text(label,ui.Font.sized(11.5,ui.FACE_MEDIUM))+35.0
+                                v.row("ref",ui.Box { w: .Fixed(size), h: .Fixed(21.0), align: .Center, justify: .Center, gap: 5.0, style }) { mut v =>
+                                    if std.os.target_os() == 1 { v.icon_styled("branch",if remote { "cloud" } else if c.tag && !head { "tag" } else { "arrow.triangle.branch" },ui.Size { w: 12.0,h: 12.0 },ui.IconSpec {},font(mut v,12.0,fg,ui.FACE_MEDIUM)) }
+                                    txt(mut v,"name",label,11.5,fg)
+                                }
+                                if remote {
+                                    v.on_click(.BrowseTips(c.id.clone()))
+                                    v.describe(0,"Remote branch $tag")
+                                } else if (!c.tag || head) && a.repo.session == "" {
+                                    let pitch = a.row_height()
+                                    v.on_click(.Join(.Graph(pos)))
+                                    v.describe(0,"Integrate $tag")
+                                    v.on_drag() { e =>
+                                        if e.kind != .End { return .None }
+                                        let delta = std.f32.round((e.y-e.start_y)/pitch).to_i64()
+                                        if delta == 0 { return .Some(.Join(.Graph(pos))) }
+                                        let target = pos.to_i64()+delta
+                                        if target < 0 { return .None }
+                                        .Some(.Join(.Drop(pos,target.to_u64())))
+                                    }
+                                }
+                                room -= size+9.0
+                                if c.tip_count > 1 {
+                                    let more = "+${c.tip_count-1}"
+                                    let st = ui.Style { radius: 6.0,bg: .Some(color(BUTTON)),hover_bg: .Some(color(BUTTON_HOVER)),
+                                        color: .Some(color(SOFT)),font: ui.Font.sized(11.5,ui.FACE_MEDIUM) }
+                                    label_button(mut v,"tips",more,st,6.0,21.0,.BrowseTips(c.id.clone()))
+                                    v.describe(0,"Browse all ${c.tip_count} branches and tags at ${lizard.core.short(c.id)}")
+                                    room -= v.measure_text(more,st.font)+21.0
+                                }
+                            }
+                            let face = if head { ui.FACE_SEMIBOLD } else { ui.FACE_MEDIUM }
+                            v.text("subject",fit(mut v,c.subject,room,13.0,face),font(mut v,13.0,INK,face))
+                        }
+                        v.row("author",ui.Box { w: .Fixed(col.author),align: .Center,gap: 8.0 }) { mut v =>
+                            // The graph already shows a face when it can.
+                            let face = !a.workspace.preferences.graph_avatars
+                            if face { author_avatar(a,mut v,c,19.0) }
+                            txt(mut v,"name",fit(mut v,c.author,col.author-(if face { 43.0f32 } else { 16.0f32 }),12.5,ui.FACE_MEDIUM),12.5,SOFT)
+                        }
+                        if col.hash > 0.0 {
+                            v.row("hash",ui.Box { w: .Fixed(col.hash), align: .Center }) { mut v =>
+                                mono(mut v,"short",lizard.core.short(c.id),11.5,DIM)
+                                if a.marks.is_empty() { row_menu(mut v,.Commit(pos,c.id.clone()),"Actions for ${c.subject}",main_travel(a,v.height())) }
+                                if !a.read_only && a.marks.is_empty() { bookmark_control(a,mut v,c.id,selected) }
+                                else if !a.marks.is_empty() && a.selected == pos { txt(mut v,"cursor","  ‹",14.0,ACCENT) }
+                            }
+                        }
+                        v.text_box("date",lizard.core.short_date(c.date,a.repo.year,a.workspace.preferences.portuguese),.Fixed(col.date),.Hug,v.style(ui.Style { color: .Some(color(DIM)),font: ui.Font.aligned(12.0,ui.FACE_MEDIUM,.Right) }))
+                    }
+                    selection_input(mut v,pos,c.id,main_travel(a,v.height()))
+                }
+            }
+            wheel(mut v,.Main,a.offset,a.count().to_f32()*a.row_height()-height)
+        }
+    }
+}
+
+// A review affordance only. Choosing it never fetches or applies anything.
+priv fn arrivals_button(a: App, mut v: ui.View<Msg>, width: f32) {
+    let .Some(item) = a.repo.arrivals else { landed_button(a,mut v,width); return }
+    if item.count == 0 || item.peer >= a.repo.refs.len() || a.stale || a.locked ||
+        a.repo.session != "" || a.repo.branch == "" || a.scope_id != "" || a.table_search() || a.find_ref { return }
+    let r = a.repo.refs[item.peer]
+    if r.kind != .Remote || r.id == a.repo.head { return }
+    let room = width-108.0
+    if room < 114.0 { return }
+    let title = if a.workspace.preferences.portuguese { "↓ ${item.count} novos" } else { "↓ ${item.count} incoming" }
+    let name = fit(mut v,r.name,room-114.0,11.5,ui.FACE_MEDIUM)
+    let label = if name == "" { title.clone() } else { "$title  ·  $name" }
+    let st = ui.Style { radius: 6.0,bg: .Some(ui.Color.from_rgb(GREEN,0.10)),hover_bg: .Some(ui.Color.from_rgb(GREEN,0.19)),
+        color: .Some(color(GREEN)),font: ui.Font.sized(11.5,ui.FACE_MEDIUM) }
+    label_button(mut v,"incoming",label,st,9.0,22.0,.Join(.Branch(item.peer)))
+    v.describe(0,"Review ${item.count} incoming from ${r.name} on ${a.repo.branch}")
+}

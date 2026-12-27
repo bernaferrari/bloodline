@@ -1,0 +1,63 @@
+namespace lizard
+
+priv fn discussion_demo() -> App {
+    let pr=lizard.core.PullRequest {number:3,title:"Sensors",author:"Ada",source:"feature",destination:"main",head:"tip",base:"base",decision:"",mergeable:"",draft:false}
+    let a=App {form:.Reviews,pull:.Some(0),pulls:.Some([pr.clone()]),review_saved:true}
+    a.repo.root="/example"
+    a.repo.project="a/b"
+    let data=lizard.core.Discussion {project:"a/b",root:"/example",review:pr,next:.Some(lizard.core.DiscussionCursor {page:2,general:false})}
+    for i in 1..41u64 { data.posts.push(lizard.core.ReviewPost {id:i,thread:"$i",author:"Ada",body:"Note $i",replyable:true}) }
+    a.discussion=.Some(move data)
+    move a
+}
+
+test "hosted discussion keyboard pages are local first then append deduplicated posts and preserve reply anchors" {
+    let a=discussion_demo()
+    let scene=ui.Scene.open<Msg>(4096,1350.0,850.0)
+    let shell=ui.FakeShell {}
+    let _=scene.step_with(a,mut shell,ui.OutlineText {},draw)
+    a.act(.PageDiscussion(true))
+    assert a.discussion is .Some(data) && data.offset==20 && data.end()==40 && a.pending.is_none()
+    a.act(.Publish(.Thread(1,false)))
+    assert a.publishing.is_none()
+    let _=scene.step_with(a,mut shell,ui.OutlineText {},draw)
+    a.act(.PageDiscussion(true))
+    assert a.pending is .Some(job) && job.task is .Discussion {cursor,saved:true,..} && cursor.page==2 && !cursor.general
+    let .Some(previous)=a.discussion else { assert false; return }
+    let later=lizard.core.Discussion {project:"a/b",root:"/example",review:previous.review.clone(),cursor:lizard.core.DiscussionCursor {page:2,general:false},
+        posts:[previous.posts[39].clone(),lizard.core.ReviewPost {id:41,thread:"41",author:"Ana",body:"Last",replyable:true,page:2}]}
+    a.pending=.None
+    a.accept(Reply {ticket:a.ticket,outcome:.Discussion(later)})
+    assert a.discussion is .Some(data) && data.posts.len()==41 && data.offset==40 && data.next.is_none()
+    let _=scene.step_with(a,mut shell,ui.OutlineText {},draw)
+    a.act(.Publish(.Thread(40,false)))
+    assert a.publishing is .Some(s) && s.form.thread is .Some(post) && post.id==41 && post.page==2
+    a.act(.Cancel)
+    a.act(.PageDiscussion(false))
+    assert a.discussion is .Some(data) && data.offset==20
+}
+
+test "hosted discussion cancellation keeps earlier pages and a changed review requires explicit refresh" {
+    let a=discussion_demo()
+    a.act(.PageDiscussion(true))
+    a.act(.PageDiscussion(true))
+    let ticket=a.ticket
+    a.act(.Cancel)
+    assert a.ticket!=ticket && a.discussion is .Some(data) && data.posts.len()==40 && data.offset==20
+    a.act(.PageDiscussion(true))
+    a.pending=.None
+    a.accept(Reply {ticket:a.ticket,outcome:.Failed("Disconnected")})
+    assert a.discussion is .Some(data) && data.next.is_some() && data.offset==20
+    a.act(.PageDiscussion(true))
+    let .Some(current)=a.discussion else {assert false;return}
+    let changed=lizard.core.Discussion {project:"a/b",root:"/example",review:current.review.clone(),cursor:lizard.core.DiscussionCursor {page:2,general:false}}
+    changed.review.head="moved"
+    a.pending=.None
+    a.accept(Reply {ticket:a.ticket,outcome:.Discussion(changed)})
+    assert a.discussion is .Some(data) && data.stale && data.posts.len()==40 && data.review.head=="tip"
+    a.act(.Publish(.Thread(30,false)))
+    a.act(.PageDiscussion(true))
+    assert a.publishing.is_none() && a.pending.is_none()
+    a.act(.Discussion(0))
+    assert a.pending is .Some(j) && j.task is .Discussion {cursor,..} && cursor.page==1
+}

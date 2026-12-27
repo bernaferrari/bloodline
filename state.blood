@@ -1,0 +1,1222 @@
+namespace lizard
+
+@derive(Copy, Eq) pub enum Start { Open, Clone, Init }
+@derive(Copy, Eq) pub enum PhotoMode { Side, Swipe, Blend }
+@derive(Copy, Eq) pub enum Page { History, Changes, Activity }
+@derive(Copy, Eq) pub enum Form { Shortcuts, Flow, Submodule, Origins, Integration, Group, Inbox, Account, Actions, Summary, Reviews, Settings, Sync, Palette, Operation, Branch, Tag, Commit, None }
+@derive(Copy, Eq) pub enum List { Lfs, BranchPicker, Origins, Live, Server, Nav, Main, Tree, Patch, PatchSide, PatchFiles, Code, Browse }
+@derive(Eq) pub enum Msg {
+    Code(CodeAction)
+    FetchEvery(u64)
+    Custom(CustomAction)
+    Browse(BrowseAction)
+    Stats(StatsAction)
+    Issue(IssueAction)
+    Assist(AssistAction)
+    Terminal(TerminalAction)
+    Desktop(DesktopAction)
+    KeyboardHelp, ShortcutSection(u64), SetMode(u64,bool)
+    Flow(FlowAction)
+    HookChoices, ReadHook(str), ToggleHook
+    Rules(RuleAction)
+    Submodule(ModuleAction)
+    NewWindow, MenuChoice(u64)
+    BranchPicker(BranchChoice)
+    Origins(OriginAction)
+    CompareTips(CompareAction), FilterTips(str), ReviewNoteText(str), CopyNotes
+    Bookmark(str,str,bool), OpenBookmark(str,str), Mark(u64,str,bool), Selection(SelectionAction)
+    ComposeJoin, JoinSubject(str), InspectResult(u64), FollowCommit(str,u64), PinBranch(str), Orbit(Orbit), Join(Join), TimelineView(bool), Alternative, Cherry(bool), CherryParent(u64), CherryCycle(bool), CherryBatch, CherryRemove(u64), CherryMove(u64,bool), Reword(u64,str), RebaseDrag(u64)
+    Group, ToggleGroup(u64), PreviewGroup, TrustGroup, ApplyGroup
+    Summarize, External(bool)
+    Inbox, InspectRequest(u64), Decide(bool)
+    Account, CheckLogin, Login, DevicePage, Forget, ConfirmForget
+    Discussion(u64), PageDiscussion(bool), CloseDiscussion
+    Publish(PublishAction)
+    NewReview, ChooseTarget, ReviewTarget(u64), ReviewTitle(str), ReviewFilter(str), ContinueReview
+    Reviews, LoadReviews, SavedReviews, SelectReview(u64), OpenReview(u64), ReviewPair(u64)
+    Actions, Settings, Configuration, Lfs(LfsAction), Theme(lizard.core.Theme), Option(u64), ResetKeys, Rebind(u64), Bind(str), JumpList(Jump)
+    Server, Contact, LocalTips, CompareParents, Containing, FindRef, FilterRef(str), OpenRef, OpenSync, Sync(u64), SyncAction(lizard.core.Operation), CompareExchange
+    KeepBlock(lizard.core.Block,lizard.core.PickSide), NextBlock(bool), UndoBlock, ManualEdit
+    DiscardMode, DiscardRow(u64), IgnoreFile, CopyPath, EditConflict, Newline, EditRow { i: u64, value: Option<str>, add: bool }, SaveEdit
+    Density, Folder(str), Layer(u64), Batch(bool), PickFile(u64,bool), StagePicked(bool), Paths(str), Wide, FindPatch, Needle(str), Hit(bool), Split, Start(Start), Launch, Source(str), Destination(str), Tab(u64), CloseTab(u64), Recent(u64), Template, AddLine, Body(u64, Option<str>), Author(str), Amend, Sign, Signoff
+    Tree, TreeParent, TreeMode(bool), Blob(u64), Global, Choose(lizard.core.Operation), Trust, Open, Refresh, Reconcile, Recover(bool), More, All, Ref(u64), OnlyRef(u64), Sidebar(lizard.core.Kind), Go(Page)
+    StageRow(u64), Subject(str), Select(u64), Step(bool), Search(str), RevealMatch(str), BrowseTips(str), Day(str), Copy, Compare, Swap, Back, Inspect(bool), File(u64), StepFile(bool), Files, BrowsePatch(PatchBrowse), Expand(u64), Message, ShowCommand, CloseDetail
+    QuickCommit, ToggleDescription, IdentityName(str), IdentityEmail(str), SaveIdentity, CancelIdentity
+    SaveAndStage, QuickFetch, SyncPull(lizard.core.PullStrategy), PushLease, Maint(lizard.core.MaintKind), SetAsidePending, UndoDrop, RestoreSetAside, DiscardWholeFile
+    OpenContextMenu(ContextMenu), CloseContextMenu, RunContextItem(Msg), ContextAction(MenuAction)
+    ToggleSidebar, SidebarDrag(bool, f32), ResizeMiddle(f32), ToggleWrap, ToggleWhitespace, Context(u64), UseApp(bool,str), GoHead, PhotoMode(PhotoMode), PhotoShare(f32), JumpHunk(bool)
+    Edit(str), Compose(Form), Prepare, Stage, SelectLines, ExitLines, LineDrag(LineDrag), Line(u64), Hunk(u64), Apply, Cancel, Find, Clear
+    Scroll { list: List, dy: i64 }
+}
+
+pub struct App {
+    fetcher: Fetcher = Fetcher {}
+    sheet: Sheet = .None, sheet_problem: str = "", sheet_interrupted: bool = false
+    refs: RefBrowser = RefBrowser {}
+    stats: StatsPanel = StatsPanel {}
+    issues: IssuePanel = IssuePanel {}
+    assist: AssistPanel = AssistPanel {}
+    climb: Climb = Climb {}
+    terminal: TerminalPanel = TerminalPanel {}
+    custom: CustomPanel = CustomPanel {}, trusted_commands: str = ""
+    code: CodeSearch = CodeSearch {}, landing: Option<Landing> = .None, visiting: str = ""
+    desktop_request: Option<DesktopRequest> = .None
+    flow: Flow = Flow {}
+    module_patch: lizard.core.Patch = lizard.core.Patch {}
+    // What a confirmation dialog shows. The open diff stays in `patch`.
+    preview: lizard.core.Patch = lizard.core.Patch {}
+    resume_module: str = ""
+    module_input: Option<lizard.core.ModuleInput> = .None
+    module_info: Option<lizard.core.Submodule> = .None, module_back: Form = .None
+    new_window: bool = false
+    report: lizard.core.PatchSummary = lizard.core.PatchSummary {}
+    picker: BranchPicker = BranchPicker {}
+    partial: Partial = Partial {}
+    discarding: bool = false
+    origins: Origins = Origins {}
+    comparison: Comparison = Comparison {}
+    notes: ReviewNotes = ReviewNotes {}
+    discussion: Option<lizard.core.Discussion> = .None, review_saved: bool = false
+    publishing: Option<Publishing> = .None
+    marks: Vec<MarkedCommit> = []
+    sizes: Vec<lizard.core.Impact> = []
+    picks: Vec<lizard.core.PickSource> = [], custom_picks: bool = false
+    cherry_target: Option<lizard.core.Ref> = .None, resume_pick: Option<ResumePick> = .None
+    cherry_staged: bool = false, cherry_parent: u64 = 0, drag_target: u64 = std.u64.MAX
+    studio: Studio = Studio {}, resume: Option<ResumeJoin> = .None
+    sky: Observatory = Observatory {}
+    account: str = "", login_code: str = "", removing: bool = false
+    hook_choices: bool = false
+    hook: Option<lizard.core.HookFile> = .None
+    rules: Option<lizard.core.RuleBook> = .None
+    lfs: LfsPanel = LfsPanel {}
+    config: Option<lizard.core.RepositorySettings> = .None
+    handoff: Option<lizard.core.Handoff> = .None
+    media: Media = Media {}
+    composing: bool = false, composer: lizard.core.Composer = lizard.core.Composer {}
+    pull: Option<u64> = .None, pulls: Option<Vec<lizard.core.PullRequest>> = .None, browser: str = ""
+    repo: lizard.core.Snapshot = lizard.core.Snapshot {}
+    home: bool = false, start: Start = .Open, source: str = "", destination: str = ""
+    trusted_dir: str = "", requested_root: str = "", read_only: bool = false, page: Page = .History, section: lizard.core.Kind = .Local
+    navigation: Navigation = Navigation {}, places: Places = Places {}
+    scope_id: str = "", label: str = "All branches", limit: u64 = 200
+    query: str = "", rows: Vec<u64> = [], selected: u64 = 0
+    diff_read: DiffRead = .Idle, recent_diffs: Vec<RecentDiff> = []
+    base: str = "", target: Option<lizard.core.Target> = .None
+    paths: str = "", visible_changes: Vec<u64> = [], change_heads: Vec<u64> = [], picked: Vec<u64> = []
+    inspecting: bool = false, filter_open: bool = false
+    wide: bool = false, split: bool = false, finding: bool = false, needle: str = "", hit: u64 = 0, hits: Vec<u64> = []
+    browser_files: PatchBrowser = PatchBrowser {}
+    files: bool = false, detail: str = "", patch: lizard.core.Patch = lizard.core.Patch {}, file: u64 = 0
+    offset: i64 = 0, patch_offset: i64 = 0, height: f32 = 860.0
+    server_offset: i64 = 0, server: Option<lizard.core.Server> = .None
+    exchange: Option<lizard.core.Exchange> = .None, resync: str = ""
+    editor: Option<lizard.core.Resolution> = .None
+    folded: Vec<str> = [], nav: Vec<lizard.core.NavRow> = [], nav_offset: i64 = 0
+    containing: Option<Vec<lizard.core.Ref>> = .None
+    find_ref: bool = false, ref_query: str = "", nav_cursor: u64 = 0
+    location: TreeLocation = TreeLocation {}
+    tree_offset: i64 = 0, tree: Vec<lizard.core.Entry> = [], tree_rows: Vec<u64> = [], browsing: bool = false
+    shortcut_group: u64 = 0, shortcuts_back: bool = false
+    binding: Option<u64> = .None
+    op: lizard.core.Operation = .Switch, cursor: u64 = 0, form: Form = .None, draft: str = "", message: lizard.core.Draft = lizard.core.Draft {}
+    drafts: Map<str, lizard.core.Draft> = Map.new(), description_open: bool = false, author_open: bool = false
+    identity_prompt: Option<IdentityPrompt> = .None
+    pending_switch_branch: str = ""
+    dropped_stash_id: str = "", dropped_stash_msg: str = ""
+    set_aside_stash_id: str = ""
+    menu: Option<ContextMenu> = .None
+    expanded_sections: Vec<lizard.core.Kind> = [.Local, .Remote, .Stash]
+    sidebar_open: bool = true, sidebar_w: f32 = 224.0, sidebar_drag_origin: f32 = 224.0, middle_ratio: f32 = 0.42
+    patch_x: i64 = 0, system_light: bool = false
+    photo_mode: PhotoMode = .Side, photo_share: f32 = 0.5
+    workspace: lizard.core.Workspace = lizard.core.Workspace {}, dirty: bool = false
+    included: Vec<str> = [], group: Vec<lizard.core.Plan> = [], group_trust: bool = false
+    recording_decision: bool = false
+    requests: Vec<lizard.core.Ticket> = [], reviewing: Option<u64> = .None
+    plan: Option<lizard.core.Plan> = .None, activity: Vec<str> = []
+    transport: bool = false, stopping: bool = false, writing: bool = false, error: str = "", notice: str = "", ticket: u64 = 0, pending: Option<Job> = .None
+    stale: bool = false, busy: bool = false, locked: bool = false, picking: bool = false, template: bool = false, copy: str = ""
+}
+
+pub fn App.queue(mut a: App, move task: Task) {
+    a.ticket += 1
+    a.busy = true
+    let older = task is .Page { request,.. } && request.skip > 0
+    // A list filling an open sheet blocks nothing. The next choice replaces it.
+    let quiet = task is .Browse { .. } || task is .Stats { .. } || task is .FindIssues { .. } || task is .Brief { .. }
+    a.locked = !older && !quiet && !(task is .Review { .. } || task is .CompareTips { .. })
+    a.diff_read = if a.locked || older || quiet { .Idle } else { .Queued }
+    a.error = ""
+    a.pending = .Some(Job { ticket: a.ticket, task })
+}
+
+pub fn App.open(mut a: App, root: str) {
+    a.sky.open = false
+    a.requested_root = root.clone()
+    a.queue(.Load { root: root.clone(), id: "", label: "All branches", limit: 200 })
+}
+
+pub fn App.count(a: App) -> u64 {
+    match a.page { .History => a.rows.len(), .Changes => a.visible_changes.len(), .Activity => a.activity.len() }
+}
+
+pub fn App.oid(a: App) -> str {
+    if a.page != .History || a.selected >= a.rows.len() { return "" }
+    a.repo.commits[a.rows[a.selected]].id.clone()
+}
+
+pub fn App.review(mut a: App, move target: lizard.core.Target) {
+    if target is .Pair { base,tip } { a.begin_pair(base,tip); return }
+    a.comparison = Comparison {}
+    a.reset_review(target.clone())
+    if target is .Commit(id) && a.recall_diff(id) { a.land(); return }
+    a.queue(.Review { root: a.repo.root.clone(), target, reading: a.workspace.preferences.reading() })
+}
+
+// Read the open selection again under new diff options.
+pub fn App.reread(mut a: App) {
+    a.dirty = true
+    a.recent_diffs = []
+    if a.plan.is_some() || a.form != .None || a.files { return }
+    if a.target is .Some(.Pair { .. }) { a.load_pair(a.comparison.pair.clone(),false); return }
+    if a.target is .Some(.Blob(_)) { return }
+    if a.target is .Some(target) { a.review(target.clone()) }
+}
+
+pub fn App.reset_review(mut a: App, move target: lizard.core.Target) {
+    a.partial = Partial {}
+    a.files = false
+    a.detail = ""
+    a.notes.row = .None
+    a.patch = lizard.core.Patch {}
+    a.file = 0
+    a.patch_offset = 0
+    a.patch_x = 0
+    a.finding = false
+    a.media.clear = true
+    a.media.incoming = .None
+    a.target = .Some(move target)
+}
+
+pub fn App.select(mut a: App, i: u64) {
+    a.partial = Partial {}
+    if a.form == .Origins { a.origins = Origins {} }
+    a.discarding = false
+    a.browsing = false
+    a.tree = []
+    a.location = TreeLocation {}
+    a.editor = .None
+    a.selected = i
+    if a.page==.History && a.navigation.focus is .Some(f) && a.oid()!=f.id { a.navigation.focus = .None }
+    a.form = .None
+    a.files = false
+    a.detail = ""
+    a.notes.row = .None
+    let next: Option<lizard.core.Target> = if i >= a.count() { .None } else {
+        match a.page {
+            .History => {
+                let id = a.oid()
+                if a.base == "" || a.base == id { .Some(.Commit(id)) }
+                else { .Some(.Pair { base: a.base.clone(), tip: id }) }
+            }
+            .Changes => {
+                let c = a.repo.changes[a.visible_changes[i]]
+                .Some(.File { side: c.side, path: c.path.clone() })
+            }
+            .Activity => .None
+        }
+    }
+    // The highlighted row can already be in flight when its inspector opens.
+    // Compare the object or file side, since a filter can reuse a row index.
+    if a.diff_read != .Idle && (next is .Some(.Commit(_)) || next is .Some(.File { .. })) && next == a.target {
+        a.finding = false
+        return
+    }
+    a.diff_read = .Idle
+    a.ticket += 1
+    a.pending = .None
+    a.busy = false
+    if next is .Some(target) { a.review(target.clone()) }
+    else { a.target = .None; a.patch = lizard.core.Patch {} }
+}
+
+@derive(Eq) pub enum MenuAction {
+    BrowseFiles(u64), CompareAt(u64), BranchAt(u64), TagAt(u64), PickAt(u64), RevertAt(u64), DropAt(u64), ResetAt(u64, lizard.core.Operation), UncommitHead
+    SwitchLocal(str), CheckoutRemote(str), JoinBranch(str), OpOnBranch(lizard.core.Operation, str), OpOnStash(lizard.core.Operation, str)
+    DiscardPath(str), IgnorePath(str), CopyText(str)
+}
+
+pub struct IdentityPrompt { name: str = "", email: str = "", action: lizard.core.Action }
+
+pub fn App.draft_key(a: App) -> str {
+    let mode = if a.message.amend { "amend" } else { "new" }
+    "${a.repo.root}::${a.repo.branch}::$mode"
+}
+
+pub fn App.save_branch_draft(mut a: App) {
+    if a.repo.root == "" { return }
+    a.drafts.insert(a.draft_key(), a.message.clone())
+}
+
+pub fn App.restore_branch_draft(mut a: App) {
+    if a.repo.root == "" { return }
+    if a.drafts.lookup(a.draft_key()) is .Some(d) { a.message = d.clone() }
+}
+
+pub fn App.handle_context_action(mut a: App, move action: MenuAction) {
+    match move action {
+        .BrowseFiles(pos) => { a.select(pos); a.open_files() }
+        .CompareAt(pos) => {
+            a.base = a.oid()
+            a.inspecting = true
+            a.select(pos)
+            a.keep_visible()
+        }
+        .BranchAt(pos) => { a.select(pos); a.act(.Compose(.Branch)) }
+        .TagAt(pos) => { a.select(pos); a.act(.Compose(.Tag)) }
+        .PickAt(pos) => { a.select(pos); a.choose(.Pick) }
+        .RevertAt(pos) => { a.select(pos); a.choose(.Revert) }
+        .DropAt(pos) => if pos < a.rows.len() { a.drop_commits([a.repo.commits[a.rows[pos]].id.clone()]) }
+        .ResetAt(pos, op) => { a.select(pos); a.prepare(.Run(lizard.core.Request { op, id: a.oid() })) }
+        .UncommitHead => a.run_direct(.Run(lizard.core.Request { op: .Uncommit }))
+        .SwitchLocal(name) => {
+            a.pending_switch_branch = name.clone()
+            a.run_direct(.Run(lizard.core.Request { op: .Switch, value: name }))
+        }
+        .CheckoutRemote(name) => a.run_direct(.Run(lizard.core.Request { op: .SwitchRemote, value: name }))
+        .JoinBranch(name) => {
+            for i in 0..a.repo.refs.len() {
+                if a.repo.refs[i].kind == .Local && a.repo.refs[i].name == name {
+                    a.act(.Join(.Branch(i)))
+                    break
+                }
+            }
+        }
+        .OpOnBranch(op, name) => a.prepare(.Run(lizard.core.Request { op, value: name }))
+        .OpOnStash(op, id) => {
+            if op == .StashBranch { a.target = .Some(.Stash(id)); a.choose(.StashBranch) }
+            else {
+                if op == .Drop {
+                    a.dropped_stash_id = id.clone()
+                    for r in a.repo.refs { if r.kind == .Stash && r.id == id { a.dropped_stash_msg = r.name.clone(); break } }
+                }
+                a.prepare(.Run(lizard.core.Request { op, id }))
+            }
+        }
+        .DiscardPath(path) => a.prepare(.Run(lizard.core.Request { op: .DiscardFile, value: path }))
+        .IgnorePath(path) => a.prepare(.Ignore(path))
+        .CopyText(text) => a.copy = move text
+    }
+}
+
+pub fn App.prepare(mut a: App, move action: lizard.core.Action) {
+    if a.read_only { return }
+    a.queue(.Prepare { root: a.repo.root.clone(), head: a.repo.head.clone(), branch: a.repo.branch.clone(), action })
+}
+
+pub fn App.run_direct(mut a: App, move action: lizard.core.Action) {
+    if a.read_only { return }
+    a.writing = true
+    a.queue(.QuickApply { root: a.repo.root.clone(), head: a.repo.head.clone(), branch: a.repo.branch.clone(), action })
+}
+
+pub fn App.act(mut a: App, move msg: Msg) {
+    // The shell runs beside everything else, also while Git works.
+    if msg is .Terminal(action) { a.terminal_action(action.clone()); return }
+    if a.partial.drag.is_some() && !(msg is .LineDrag(_)) {
+        if msg is .Cancel { a.drag_lines(.Cancel) }
+        return
+    }
+    if a.menu is .Some(menu) {
+        if msg is .Cancel || msg is .CloseContextMenu { a.menu = .None; return }
+        if msg is .Step(down) {
+            let next = menu.clone()
+            let n = context_menu_items(a,next.target).len()
+            if n > 0 { next.cursor = if next.cursor >= n { if down { 0u64 } else { n-1 } } else if down { (next.cursor+1)%n } else { (next.cursor+n-1)%n } }
+            a.menu = .Some(move next)
+            return
+        }
+        if !(msg is .RunContextItem(_) || msg is .OpenContextMenu(_)) { a.menu = .None }
+    }
+    if a.identity_prompt.is_some() && msg is .Cancel { a.identity_prompt = .None; return }
+    if a.picker.open {
+        match move msg {
+            .BranchPicker(choice) => a.branch_choice(choice.clone())
+            .Cancel => a.picker = BranchPicker {}
+            .Scroll { list: .BranchPicker,dy } => a.picker.offset = std.num.max(0i64,a.picker.offset+dy)
+            _ => {}
+        }
+        return
+    }
+    if a.code.open {
+        match move msg {
+            .Code(action) => a.code_action(action.clone())
+            .Cancel => a.close_code()
+            .Step(down) => a.code_action(.Move(down))
+            .Scroll { list: .Code,dy } => a.code.offset = std.num.max(0i64,a.code.offset+dy)
+            _ => {}
+        }
+        return
+    }
+    if a.sky.open && !(msg is .Orbit(_)) { a.sky.open = false; if msg is .Cancel { return } }
+    if !a.marks.is_empty() && !(msg is .Mark(_,_,_) || msg is .Selection(_) || msg is .Step(_) || msg is .Scroll { .. } || msg is .Clear) {
+        a.marks = []
+        if msg is .Cancel { a.error = ""; return }
+    }
+    let saved = msg is .SavedReviews
+    if a.navigation.request.is_some() && (msg is .Ref(_) || msg is .All || msg is .Go(_) || msg is .Select(_) || msg is .Step(_) || msg is .Cancel) {
+        a.navigation.request = .None
+        a.ticket += 1
+        a.pending = .None
+        a.locked = false
+        a.busy = false
+        if std.mem.replace(mut a.navigation.interrupted,false) { a.select(a.selected) }
+        if msg is .Cancel { return }
+    }
+    if a.locked {
+        if msg is .DevicePage && a.login_code != "" { a.browser = "https://github.com/login/device"; return }
+        if msg is .Cancel && a.transport { a.stopping = true; return }
+        if msg is .Cancel && !a.writing {
+            a.resume_pick = .None
+            a.resume_module = ""
+            a.ticket += 1
+            a.pending = .None
+            a.locked = false
+            a.busy = false
+            a.login_code = ""
+            a.notice = "Cancelled"
+        }
+        return
+    }
+    if a.sheet != .None { a.sheet_message(move msg); return }
+    if msg is .Scroll { list:.PatchFiles,dy } {
+        a.browser_files.offset = std.num.max(0i64,a.browser_files.offset+dy)
+        return
+    }
+    if msg is .Scroll { list: .Live,dy } { a.studio.offset = std.num.max(0i64,a.studio.offset+dy); return }
+    if a.plan.is_some() {
+        if msg is .TimelineView(after) && a.form == .Integration && !a.studio.future.commits.is_empty() {
+            a.studio.after = after
+        }
+        else if msg is .Alternative && a.form == .Integration && !a.studio.directed() && a.plan is .Some(p) && p.projection.is_some() {
+            a.plan = .None
+            a.detail = ""
+            a.patch = lizard.core.Patch {}
+            a.studio.choice = if a.studio.choice == 1 { 0 } else { 1 }
+            a.studio.editing = a.studio.choice == 1 && !a.studio.steps.is_empty()
+            a.join_action(.Preview)
+        }
+        else if msg is .Wide { a.wide = !a.wide }
+        else if msg is .Expand(i) && i < a.patch.lines.len() { a.detail = a.patch.lines[i].text.clone() }
+        else if msg is .CloseDetail { a.detail = "" }
+        else if msg is .ShowCommand && a.plan is .Some(p) { a.detail = p.review_details() }
+        else if msg is .Files && a.reviewing_files() { a.toggle_files() }
+        else if msg is .BrowsePatch(action) && a.reviewing_files() { a.browse_patch(action.clone()) }
+        else if msg is .File(i) && a.reviewing_files() && i<a.patch.files.len() {
+            a.file = i
+            a.files = false
+            a.jump(a.patch.files[i].start)
+        }
+        else if msg is .Split && a.reviewing_files() {
+            a.flip_layout()
+        }
+        else if msg is .Trust && !a.read_only && a.plan is .Some(p) { a.trusted_dir = p.dir.clone() }
+        else if msg is .Apply && !a.read_only && a.plan is .Some(current) && current.dir == a.trusted_dir && a.trusted_dir != "" {
+            if current.projection is .Some(shape) && (shape.dirty || (a.form == .Integration && shape.incoming == 0 && !shape.edited)) { return }
+            if std.mem.replace(mut a.plan, .None) is .Some(p) {
+                a.transport = (p.action is .Run(r) && (r.op.module_transfer() || r.op is .Lfs(_))) || !p.arguments.is_empty() && (p.arguments[0] == "fetch" || p.arguments[0] == "push")
+                if p.action is .Run(r) && r.op.is_module() && r.op!=.RemoveModule { a.resume_module = r.value.clone() }
+                if p.action is .Run(r) && r.op == .Fetch { a.resync = r.value.clone() }
+                if a.choosing_pick() && p.action is .Run(r) && r.op == .Switch {
+                    a.remember_pick(p.root,r)
+                }
+                if a.form == .Integration && p.action is .Run(r) && r.op == .Switch {
+                    let (checkout,other) = a.pair(a.studio.choice == 1)
+                    a.resume = .Some(ResumeJoin { root: p.root.clone(),checkout: checkout.name.clone(),head: checkout.id.clone(),reference: full_ref(other),id: other.id.clone(),choice: a.studio.choice })
+                }
+                a.writing = true
+                a.queue(.Apply(move p))
+            }
+        } else if msg is .Cancel && a.modal() { a.plan = .None; a.preview = lizard.core.Patch {} }
+        else if msg is .Cancel && a.plan is .Some(p) && p.action is .Lines { .. } {
+            a.plan = .None
+            a.patch = std.mem.replace(mut a.partial.previous,lizard.core.Patch {})
+            a.patch_offset = a.partial.offset
+            a.files = false
+            a.detail = ""
+        } else if msg is .Cancel && (a.form==.Submodule || (a.form==.Settings && (a.rules.is_some() || a.hook.is_some() || a.lfs.sync))) {
+            a.plan = .None
+            a.patch = std.mem.replace(mut a.module_patch,lizard.core.Patch {})
+            a.files = false
+            a.detail = ""
+            a.wide = false
+        } else if msg is .Cancel { a.files = false; a.plan = .None; if a.form == .Flow || a.form == .Integration || (a.form == .Operation && (a.op == .Pick || a.op is .Configure(_))) { a.patch = lizard.core.Patch {}; a.detail = ""; a.wide = false } else if a.editor.is_none() { a.select(a.selected) } }
+        else if msg is .Scroll { list: .PatchSide, dy } { a.patch_x = std.num.max(0i64,a.patch_x+dy) }
+        else if msg is .Scroll { list: .Patch, dy } { a.patch_offset = std.num.max(0i64, a.patch_offset + dy); a.follow_file() }
+        return
+    }
+    if a.editor.is_some() {
+        if std.mem.replace(mut a.editor, .None) is .Some(r) {
+            let draft = move r
+            match move msg {
+                .EditRow { i, value, add } => draft.replace(i, value, add)
+                .KeepBlock(block,side) => draft.decide(block,side)
+                .NextBlock(forward) => {
+                    let n = draft.blocks().len()
+                    if n>0 { draft.focus = if forward { (draft.focus+1)%n } else { (draft.focus+n-1)%n } }
+                }
+                .UndoBlock => draft.undo_choice()
+                .ManualEdit => { draft.manual = !draft.manual; draft.focus = 0 }
+                .Newline => { draft.newline = !draft.newline; draft.undo = [] }
+                .SaveAndStage => a.run_direct(.ResolveAndStage { path: draft.path.clone(), original: draft.original.clone(), changed: draft.output() })
+                .SaveEdit => a.prepare(.EditFile { path: draft.path.clone(), original: draft.original.clone(), changed: draft.output() })
+                .Cancel => { a.select(a.selected); return }
+                _ => {}
+            }
+            a.editor = .Some(move draft)
+        }
+        return
+    }
+    if a.binding.is_some() && !(msg is .Rebind(_) || msg is .Bind(_) || msg is .ResetKeys) {
+        a.binding = .None
+        if msg is .Cancel { return }
+    }
+    if a.find_ref {
+        if msg is .Step(down) { a.navigate_refs(down); return }
+        if msg is .Cancel { a.finish_finder(); return }
+        if !(msg is .FilterRef(_) || msg is .FindRef || msg is .OpenRef || msg is .Ref(_) || msg is .Scroll { .. }) { a.finish_finder() }
+    }
+    if a.form == .Palette && msg is .Step(down) {
+        a.cursor = if down { std.num.min(a.cursor+1, a.palette_rows().len().saturating_sub(1)) } else { a.cursor.saturating_sub(1) }
+        return
+    }
+    match move msg {
+        .Code(action) => a.code_action(move action)
+        .Custom(action) => a.custom_action(move action)
+        .Browse(action) => a.browse_action(move action)
+        .Stats(action) => a.stats_action(action)
+        .Issue(action) => a.issue_action(move action)
+        .Assist(action) => a.assist_action(move action)
+        .Flow(op) => a.flow_action(move op)
+        .BranchPicker(choice) => a.branch_choice(move choice)
+        .ComposeJoin => if a.form == .Integration && !a.studio.editing { a.studio.typing = true }
+        .JoinSubject(text) => if a.form == .Integration && a.studio.typing { a.studio.join_message = text.clone() }
+        .InspectResult(choice) => if a.form == .Integration && !a.studio.editing {
+            a.join_action(.Choice(choice))
+            a.studio.inspect_files = true
+            a.join_action(.Preview)
+        }
+        .FollowCommit(id,choice) => if a.form == .Integration && !a.studio.editing {
+            a.join_action(.Choice(choice))
+            a.studio.pin = if a.studio.pin == id { "" } else { id.clone() }
+        }
+        .PinBranch(id) => if a.form == .Integration { a.studio.pin = if a.studio.pin == id { "" } else { id.clone() } }
+        .Join(op) => a.join_action(op)
+        .CherryBatch => if a.choosing_pick() { a.toggle_batch() }
+        .CherryRemove(i) => if a.choosing_pick() { a.remove_pick(i) }
+        .CherryMove(i,down) => if a.choosing_pick() { a.move_pick(i,down) }
+        .CherryCycle(next) => if a.choosing_pick() { a.cycle_destination(next) }
+        .CherryParent(n) => if a.form == .Operation && a.op == .Pick && n>0 && n<=a.parent_count() {
+            a.cherry_parent = n
+            a.error = ""
+        }
+        .Cherry(staged) => if a.choosing_pick() && a.picks.is_empty() { a.cherry_staged = staged }
+        .Reword(i,text) => a.reword(i,text)
+        .RebaseDrag(i) => a.drag_target = i
+        .Orbit(op) => a.orbit(op)
+        .Group => if !a.read_only {
+            a.form = .Group
+            a.included = [a.repo.root.clone()]
+            a.group = []
+            a.group_trust = false
+        }
+        .ToggleGroup(i) => if a.form == .Group && a.group.is_empty() && i < a.workspace.tabs.len() {
+            let root = a.workspace.tabs[i].root.clone()
+            if a.included.contains(root) {
+                let keep: Vec<str> = []
+                for path in a.included { if path != root { keep.push(path.clone()) } }
+                a.included = move keep
+            } else { a.included.push(root) }
+        }
+        .PreviewGroup => if a.form == .Group && !a.read_only && a.included.len() >= 2 {
+            a.group_trust = false
+            a.queue(.GroupPreview(a.included.clone()))
+        }
+        .TrustGroup => if a.form == .Group && !a.read_only && !a.group.is_empty() { a.group_trust = true }
+        .ApplyGroup => if a.form == .Group && !a.read_only && a.group_trust && !a.group.is_empty() {
+            a.group_trust = false
+            a.writing = true
+            a.queue(.GroupApply(std.mem.replace(mut a.group,[])))
+        }
+        .Inbox => if !a.read_only && a.repo.root != "" {
+            a.form = .Inbox
+            a.requests = []
+            a.reviewing = .None
+            a.queue(.Inbox(a.repo.root.clone()))
+        }
+        .InspectRequest(i) => if a.form == .Inbox && i < a.requests.len() { a.reviewing = .Some(i) }
+        .Decide(allow) => if !a.read_only && a.form == .Inbox && a.reviewing is .Some(i) && i < a.requests.len() {
+            let request = a.requests[i].clone()
+            if request.root != a.repo.root { return }
+            if allow && request.commandId != "" { a.queue(.ReviewTicket(request)) }
+            else { a.recording_decision = true; a.writing = true; a.queue(.Decide { request, allow }) }
+        }
+        .Account => if !a.read_only { a.form = .Account; a.removing = false; a.browsing = false }
+        .CheckLogin => if !a.read_only && a.form == .Account { a.queue(.Account) }
+        .Login => if !a.read_only && a.form == .Account { a.queue(.Login) }
+        .DevicePage => {}
+        .Forget => if !a.read_only && a.form == .Account { a.removing = !a.removing }
+        .ConfirmForget => if !a.read_only && a.form == .Account && a.removing && a.account != "" {
+            a.writing = true
+            a.queue(.Forget(a.account.clone()))
+        }
+        .Discussion(i) => if a.form==.Reviews && !a.composing && a.publishing.is_none() && a.pulls is .Some(items) && i<items.len() {
+            a.pull = .Some(i)
+            a.queue(.Discussion { root:a.repo.root.clone(),project:a.repo.project.clone(),number:items[i].number,saved:a.review_saved,cursor:lizard.core.DiscussionCursor {} })
+        }
+        .PageDiscussion(next) => a.page_discussion(next)
+        .CloseDiscussion => a.discussion = .None
+        .Publish(action) => a.publish_action(move action)
+        .NewReview => if a.form == .Reviews && !a.read_only && a.repo.project != "" {
+            a.composer = lizard.core.composer(a.repo)
+            a.composing = true
+            a.act(.ReviewTarget(a.composer.selected))
+        }
+        .ChooseTarget => if a.form == .Reviews && a.composing { a.composer.choosing = !a.composer.choosing; a.composer.filter = "" }
+        .ReviewTarget(i) => if a.form == .Reviews && a.composing && i < a.composer.targets.len() {
+            a.composer.selected = i
+            a.composer.choosing = false
+            a.composer.changes = .None
+            if a.composer.proposal(a.repo) is .Some(p) {
+                a.queue(.ReviewRange { root: a.repo.root.clone(),base: p.base.clone(),tip: p.tip.clone() })
+            }
+        }
+        .ReviewTitle(value) => if a.composing { a.composer.title = move value }
+        .ReviewFilter(value) => if a.composing { a.composer.filter = move value }
+        .ContinueReview => if a.form == .Reviews && a.composing && !a.read_only && a.composer.proposal(a.repo) is .Some(p) {
+            a.queue(.Compose { root: a.repo.root.clone(), proposal: p.clone() })
+        }
+        .Reviews => {
+            a.discussion = .None
+            a.publishing = .None
+            a.composing = false
+            a.composer = lizard.core.Composer {}
+            a.pulls = .None
+            a.pull = .None
+            a.form = .Reviews
+        }
+        .LoadReviews | .SavedReviews => if (!saved || !a.read_only) && a.form == .Reviews && a.repo.project != "" {
+            a.pull = .None
+            a.pulls = .None
+            a.discussion = .None
+            a.review_saved = saved
+            a.queue(.Reviews { root: a.repo.root.clone(), project: a.repo.project.clone(), saved })
+        }
+        .SelectReview(i) => a.pull = if a.pull == .Some(i) { .None } else { .Some(i) }
+        .OpenReview(i) => if a.form == .Reviews && a.pulls is .Some(items) && i < items.len() {
+            let d = lizard.core.destination(a.repo.project)
+            if d.link != "" { a.browser = "${d.link}${items[i].number}" }
+        }
+        .ReviewPair(i) => if a.form == .Reviews && a.pulls is .Some(items) && i < items.len() {
+            if items[i].base == "" || items[i].head == "" { return }
+            a.pull = .Some(i)
+            let pr = items[i]
+            let base = Endpoint { id: pr.base.clone(), title: pr.destination.clone() }
+            let tip = Endpoint { id: pr.head.clone(), title: pr.source.clone() }
+            a.form = .None
+            a.page = .History
+            a.base = ""
+            a.comparison = Comparison {}
+            a.load_pair(Endpoints { base, tip, since: true },false)
+        }
+        .External(compare) => if a.form == .None && !compare && !a.read_only && a.target is .Some(.Working { path,.. }) {
+            a.queue(.External { root: a.repo.root.clone(), path: path.clone(), side: .Work, compare })
+        } else if a.form == .Actions && !a.read_only && a.target is .Some(.File { side, path }) {
+            a.form = .None
+            a.queue(.External { root: a.repo.root.clone(), path: path.clone(), side, compare })
+        }
+        .Actions => { a.discarding = false; a.form = if a.form == .Actions { .None } else { .Actions } }
+        .DiscardMode => if a.form == .Actions && !a.read_only && a.target is .Some(.File { side: .Work,.. }) && !a.patch.hunks.is_empty() {
+            a.discarding = true
+        }
+        .DiscardRow(i) => if a.form == .Actions && a.discarding && !a.read_only && a.target is .Some(.File { side: .Work,path }) && i < a.patch.lines.len() {
+            let row = a.patch.lines[i]
+            if (row.tone == .Hunk || row.tone == .Added || row.tone == .Removed) && row.part < a.patch.hunks.len() {
+                a.prepare(.Discard { path: path.clone(),part: a.patch.hunks[row.part].clone(),old: row.old,new: row.new })
+            }
+        }
+        .Submodule(action) => a.module_action(move action)
+        .HookChoices => if a.form==.Settings && a.config.is_some() { a.hook_choices = !a.hook_choices }
+        .ReadHook(name) => if a.form==.Settings && a.config.is_some() {
+            a.queue(.HookFile { root:a.repo.root.clone(),event:move name })
+        }
+        .ToggleHook => if a.form==.Settings && !a.read_only && a.hook is .Some(file) && file.root==a.repo.root && file.toggle {
+            a.prepare(.Run(lizard.core.Request { op:file.operation(),value:file.event.clone(),id:file.stamp.clone() }))
+        }
+        .Rules(action) => a.rule_action(move action)
+        .Lfs(action) => a.lfs_action(move action)
+        .Configuration => if a.form == .Settings {
+            if a.config.is_some() { a.config = .None }
+            else { a.queue(.Configuration(a.repo.root.clone())) }
+        }
+        .Settings => {
+            a.hook = .None
+            a.rules = .None
+            a.lfs = LfsPanel {}
+            a.config = .None
+            a.browsing = false
+            a.form = if a.form == .Settings { .None } else { .Settings }
+        }
+        .KeyboardHelp => if a.repo.root != "" && !a.home {
+            a.browsing = false
+            a.shortcuts_back = a.form == .Settings
+            a.shortcut_group = 0
+            a.form = .Shortcuts
+        }
+        .ShortcutSection(group) => if a.form == .Shortcuts && group<3 { a.shortcut_group = group }
+        .SetMode(i,on) => if a.form == .Settings && ((i==0 && on != a.workspace.compact) || (i==1 && on != a.split)) { a.preference(i) }
+        .Rebind(i) => if (a.form == .Settings || a.form == .Shortcuts) && i<a.workspace.preferences.key_count() {
+            a.binding = if a.binding == .Some(i) { .None } else { .Some(i) }
+        }
+        .Bind(key) => if a.binding is .Some(i) {
+            if a.workspace.preferences.bind(i, key) { a.dirty = true; a.binding = .None }
+        }
+        .ResetKeys => { a.binding = .None; a.workspace.preferences.keys = lizard.core.DEFAULT_KEYS; a.workspace.preferences.shifted = lizard.core.DEFAULT_SHIFT; a.dirty = true }
+        .Theme(value) => if a.workspace.preferences.theme != value || a.theme() != value {
+            // Light by hand is a choice against the system's.
+            if value == .Light || a.system_light { a.workspace.preferences.system = false }
+            a.workspace.preferences.theme = value
+            a.dirty = true
+        }
+        .PhotoMode(mode) => { a.photo_mode = mode; a.photo_share = 0.5 }
+        .PhotoShare(share) => a.photo_share = std.num.clamp(share,0.0f32,1.0f32)
+        .UseApp(terminal,name) => {
+            if terminal { a.workspace.preferences.terminal = name.clone() } else { a.workspace.preferences.editor = name.clone() }
+            a.dirty = true
+        }
+        .GoHead => if a.repo.head != "" {
+            if a.page != .History { a.act(.Go(.History)) }
+            for i in 0..a.rows.len() {
+                if a.repo.commits[a.rows[i]].id == a.repo.head {
+                    a.inspect_row(i,a.inspecting)
+                    a.offset = std.num.max(0i64,(a.row_top(i)-a.list_height(a.height)*0.4).to_i64())
+                    a.keep_visible()
+                    return
+                }
+            }
+            a.notice = "The checked-out commit is not in this list. Choose All branches or load older commits."
+        }
+        .Option(i) => a.preference(i)
+        .FetchEvery(minutes) => if a.form == .Settings && lizard.core.fetch_choice(minutes) {
+            a.workspace.preferences.fetch_every = minutes
+            a.fetcher = Fetcher {}
+            a.dirty = true
+        }
+        .JumpList(to) => a.move_selection(to)
+        .CompareParents => if a.page == .History && a.selected < a.rows.len() {
+            let parents = a.repo.commits[a.rows[a.selected]].parents
+            if parents.len() == 2 {
+                let pair = lizard.core.Target.Pair { base: parents[0].clone(), tip: parents[1].clone() }
+                a.form = .None
+                a.review(move pair)
+            }
+        }
+        .Containing => if a.oid() != "" { a.form = .None; a.queue(.Containing { root: a.repo.root.clone(), id: a.oid() }) }
+        .FindRef => {
+            a.containing = .None
+            a.find_ref = true
+            a.nav_offset = 0
+            a.rebuild_nav()
+        }
+        .FilterRef(q) => {
+            a.find_ref = q != "" || a.containing.is_some()
+            a.ref_query = move q
+            a.nav_offset = 0
+            a.rebuild_nav()
+        }
+        .OpenRef => if a.find_ref && a.nav_cursor < a.nav.len() && a.nav[a.nav_cursor] is .Item(i, _) {
+            let selected = i
+            a.act(.Ref(selected))
+        }
+        .Server => if !a.read_only && a.form == .Sync && a.exchange is .Some(x) {
+            a.queue(.Server { root: a.repo.root.clone(),remote: x.remote.clone() })
+        }
+        .Contact => if !a.read_only && a.form == .Sync && a.server is .Some(s) && !s.checked {
+            a.transport = true
+            a.queue(.Contact { root: a.repo.root.clone(),expected: s.clone() })
+        }
+        .LocalTips => a.server = .None
+        .OpenSync => a.open_sync("")
+        .Sync(i) => if i < a.repo.remotes.len() { a.open_sync(a.repo.remotes[i].clone()) }
+        .SyncAction(op) => a.sync_action(op)
+        .CompareExchange => if a.exchange is .Some(x) && x.tip != "" {
+            a.form = .None
+            a.page = .History
+            a.review(.Pair { base: x.head.clone(), tip: x.tip.clone() })
+        }
+        .CopyPath => if a.form == .Actions && a.target is .Some(.File { path, .. }) {
+            a.copy = lizard.core.display(path)
+            a.form = .None
+        }
+        .IgnoreFile => if a.form == .Actions && !a.read_only && a.target is .Some(.File { side: .New, path }) {
+            a.prepare(.Ignore(path.clone()))
+        }
+        .EditConflict => if !a.read_only && a.target is .Some(.File { side: .Conflict, path }) {
+            a.queue(.Edit { root: a.repo.root.clone(), path: path.clone() })
+        }
+        .EditRow { .. } | .SaveEdit | .Newline => {}
+        .Density => {
+            a.workspace.compact = !a.workspace.compact
+            a.dirty = true
+            a.offset = std.num.max(0i64, (a.selected.to_f32()*a.row_height()-a.height*0.3).to_i64())
+        }
+        .Folder(key) => {
+            let folded: Vec<str> = []
+            for value in a.folded { if value != key { folded.push(value.clone()) } }
+            if folded.len() == a.folded.len() { folded.push(key.clone()) }
+            a.folded = move folded
+            a.rebuild_nav()
+        }
+        .Layer(i) => if i < a.repo.stack.len() {
+            let layer = a.repo.stack[i].clone()
+            if layer.tip == "" || layer.parent == "" { a.error = "Missing stack tip. Check the local branches." }
+            else {
+                a.page = .History
+                a.form = .None
+                a.review(.Layer(i, layer.parent.clone(), layer.tip.clone()))
+            }
+        }
+        .Paths(text) => {
+            a.paths = move text
+            a.filter_paths()
+            if a.target is .Some(.File {path,side}) && a.file_position(path,side) is .Some(pos) {
+                a.selected = pos
+                a.keep_visible()
+            } else {
+                a.offset = 0
+                a.select(0)
+            }
+        }
+        .PickFile(i,range) => a.pick_file(i,range)
+        .StagePicked(reverse) => if a.quick_commit() && !a.picked.is_empty() {
+            let paths = a.reach(a.picked[0],reverse)
+            if !paths.is_empty() { a.run_direct(.Batch { paths,reverse }) }
+        }
+        .Batch(reverse) => {
+            let paths = a.batch(reverse)
+            if !paths.is_empty() { a.run_direct(.Batch { paths, reverse }) }
+        }
+        .Wide => a.wide = !a.wide
+        .Split => { a.flip_layout(); a.workspace.preferences.split = a.split; a.dirty = true }
+        .FindPatch => {
+            a.finding = !a.finding
+            a.needle = ""
+            a.hits = []
+            a.hit = 0
+        }
+        .Needle(text) => {
+            a.needle = move text
+            a.hits = a.patch.find(a.needle)
+            a.hit = 0
+            if !a.hits.is_empty() { a.jump(a.hits[0]) }
+        }
+        .Hit(next) => if !a.hits.is_empty() {
+            a.hit = if next { (a.hit+1)%a.hits.len() } else { (a.hit+a.hits.len()-1)%a.hits.len() }
+            a.jump(a.hits[a.hit])
+        }
+        .Start(mode) => if !a.read_only || mode == .Open { a.home = true; a.start = mode }
+        .Source(text) => a.source = move text
+        .Destination(text) => a.destination = move text
+        .Launch => {
+            if a.start == .Open { a.open(a.destination.clone()) }
+            else if a.start == .Clone && a.source.trim() == "" { a.error = "Enter a clone source." }
+            else if !a.read_only {
+                a.queue(.Start { dest: a.destination.clone(), source: if a.start == .Init { "" } else { a.source.trim() } })
+            }
+        }
+        .Tab(i) => if i < a.workspace.tabs.len() { a.open(a.workspace.tabs[i].root.clone()) }
+        .Recent(i) => if i < a.workspace.recent.len() { a.open(a.workspace.recent[i].clone()) }
+        .CloseTab(i) => a.close_tab(i)
+        .Template => {
+            if a.message.subject != "" || a.message.body != "" { a.error = "Clear the current draft before importing a template." }
+            else { a.template = true }
+        }
+        .AddLine => { a.message.body.push("\n"); a.dirty = true }
+        .Body(i, value) => a.edit_line(i, move value)
+        .Author(value) => { a.message.author = move value; a.dirty = true }
+        .Sign => { a.message.sign = !a.message.sign; a.dirty = true }
+        .Signoff => { a.message.signoff = !a.message.signoff; a.dirty = true }
+        .Amend => {
+            a.message.amend = !a.message.amend
+            if a.message.amend && a.draft == "" {
+                for c in a.repo.commits {
+                    if c.id == a.repo.head {
+                        a.draft = c.subject.clone()
+                        a.message.subject = c.subject.clone()
+                        a.message.body = c.body.clone()
+                        break
+                    }
+                }
+            }
+            a.dirty = true
+        }
+        .Choose(op) => a.choose(op)
+        .Reconcile => a.prepare(.Reconcile)
+        .Recover(redo) => a.run_direct(.Recover(redo))
+        .Open => a.picking = true
+        .Refresh => {
+            if a.requested_root != "" && (a.home || a.repo.root == "") { a.open(a.requested_root.clone()) }
+            else if a.repo.root != "" { a.open(a.repo.root.clone()) }
+        }
+        .More => a.queue(.Page { root: a.repo.root.clone(), request: lizard.core.PageQuery { scope: a.scope_id.clone(), query: a.repo.search.clone(), cursor: a.repo.cursor.clone(), skip: a.repo.commits.len() } })
+        .Global => a.queue(.Page { root: a.repo.root.clone(), request: lizard.core.PageQuery { scope: a.scope_id.clone(), query: a.query.trim(), cursor: "", skip: 0 } })
+        .Tree => a.open_files()
+        .TreeParent => a.tree_parent()
+        .TreeMode(all) => a.tree_mode(all)
+        .Blob(i) => a.open_entry(i)
+        .All => a.all_branches()
+        .OnlyRef(i) => if i<a.repo.refs.len() && a.focused(a.repo.refs[i]) && a.scope_id=="" {
+            let r = a.repo.refs[i].clone()
+            a.browse_branch(move r,true)
+        }
+        .Sidebar(k) => {
+            if a.expanded_sections.contains(k) {
+                let next: Vec<lizard.core.Kind> = []
+                for existing in a.expanded_sections { if existing != k { next.push(existing) } }
+                a.expanded_sections = move next
+            } else {
+                a.expanded_sections.push(k)
+                a.section = k
+            }
+            a.rebuild_nav()
+        }
+        .Ref(i) => {
+            if a.form == .Integration && !a.find_ref && eligible(a,i) { a.join_action(.Branch(i)); return }
+            let .Some(r) = a.reference(i) else { return }
+            if a.choosing_pick() && !a.find_ref { a.destination_branch(r); return }
+            if a.find_ref { a.finish_finder() }
+            if r.kind == .Worktree { a.open(r.name) }
+            else if r.kind == .Stash { a.page = .History; a.base = ""; a.form = .None; a.review(.Stash(r.id.clone())) }
+            else { a.browse_branch(r,false) }
+        }
+        .Go(page) => a.visit_page(page)
+        .Select(i) => if i < a.count() {
+            a.picked = []
+            if a.choosing_pick() && !a.picks.is_empty() && a.page == .History { a.toggle_pick(i) }
+            else { a.inspect_row(i,true) }
+        }
+        .Step(down) => {
+            let i = if down { a.selected + 1 } else { a.selected.saturating_sub(1) }
+            if i < a.count() && i!=a.selected {
+                a.select(i)
+                a.keep_visible()
+            }
+        }
+        .Day(date) => {
+            let query = "date:$date"
+            a.page = .History
+            a.inspecting = false
+            a.filter_open = false
+            a.wide = false
+            a.base = ""
+            a.notice = ""
+            a.finish_finder()
+            a.act(.Search(if query == a.query { "" } else { query }))
+        }
+        .Mark(row,id,range) => a.mark(row,id,range)
+        .Selection(op) => a.selection(op)
+        .Bookmark(root,id,pin) => a.bookmark(root,id,pin)
+        .OpenBookmark(root,id) => a.open_bookmark(root,id)
+        .RevealMatch(id) => a.reveal_match(id)
+        .BrowseTips(id) => a.browse_tips(id)
+        .Search(q) => {
+            a.query = move q
+            a.rows = lizard.core.filter(a.repo.commits, a.query)
+            a.offset = 0
+            a.select(0)
+        }
+        .Copy => { a.form = .None; a.copy = a.oid() }
+        .Compare => { a.form = .None; a.base = a.oid(); a.notice = "Choose a second commit to compare" }
+        .CompareTips(action) => a.compare_action(action)
+        .FilterTips(filter) => a.filter_tips(filter)
+        .Swap => a.swap_pair()
+        .Back => { a.base = ""; a.notice = ""; a.select(a.selected) }
+        .Inspect(blame) => a.inspect_file(blame)
+        .Origins(action) => if a.form == .Origins { a.origin_action(move action) }
+        .Files => {
+            if a.form == .Summary { a.form = .None }
+            a.toggle_files()
+        }
+        .BrowsePatch(action) => a.browse_patch(move action)
+        .Expand(i) => if i < a.patch.lines.len() {
+            a.detail = a.patch.lines[i].text.clone()
+            a.notes.row = .Some(i)
+        }
+        .ReviewNoteText(value) => a.set_note(move value)
+        .CopyNotes => if a.form == .None && a.target is .Some(.Pair { .. }) { a.copy = a.export_notes() }
+        .Summarize => if a.form == .Actions && a.can_summarize() {
+            a.report = a.patch.summary()
+            a.files = false
+            a.finding = false
+            a.detail = ""
+            a.form = .Summary
+        }
+        .Message => if a.selected < a.rows.len() {
+            let c = a.repo.commits[a.rows[a.selected]]
+            a.detail = "${c.subject}\n\n${c.body}\n\n${c.id}"
+        }
+        .CloseDetail => a.detail = ""
+        .StepFile(forward) => if a.patch.files.len()>1 && !a.files && a.detail=="" && !a.finding {
+            a.act(.File(a.file_neighbor(forward)))
+        }
+        .File(i) => {
+            if i < a.patch.files.len() {
+                if a.form == .Summary { a.form = .None }
+                a.file = i
+                a.files = false
+                a.jump(a.patch.files[i].start)
+            }
+        }
+        .Desktop(action) => a.request_desktop(action)
+        .NewWindow => a.new_window = true
+        .MenuChoice(i) => a.run_command(i)
+        .Compose(form) => {
+            a.browsing = false
+            a.cursor = 0
+            a.form = form
+            if form == .Commit {
+                a.draft = a.message.subject.clone()
+                a.review(.Staged)
+            } else { a.draft = "" }
+        }
+        .Edit(value) => {
+            a.cursor = 0
+            a.draft = move value
+            if a.browsing { a.filter_tree() }
+            if a.form == .Commit { a.message.subject = a.draft.clone(); a.dirty = true } }
+        .ToggleDescription => a.description_open = !a.description_open
+        .IdentityName(name) => if a.identity_prompt is .Some(p) { let next = p.clone(); next.name = move name; a.identity_prompt = .Some(move next) }
+        .IdentityEmail(email) => if a.identity_prompt is .Some(p) { let next = p.clone(); next.email = move email; a.identity_prompt = .Some(move next) }
+        .CancelIdentity => a.identity_prompt = .None
+        .SaveIdentity => if a.identity_prompt is .Some(p) {
+            let name = p.name.trim()
+            let email = p.email.trim()
+            let act = p.action.clone()
+            if name == "" || email == "" || !lizard.core.ConfigKey.Email.valid(email) {
+                a.error = "Enter a valid author name and email."
+            } else {
+                a.identity_prompt = .None
+                a.writing = true
+                a.queue(.SaveIdentity { root: a.repo.root.clone(), head: a.repo.head.clone(), branch: a.repo.branch.clone(), name, email, pending: .Some(move act) })
+            }
+        }
+        .QuickFetch => if a.exchange is .Some(x) && !a.read_only {
+            a.resync = x.remote.clone()
+            a.run_direct(.Run(lizard.core.Request { op: .Fetch, value: x.remote.clone() }))
+        }
+        .SyncPull(strategy) => if a.exchange is .Some(x) && !a.read_only {
+            a.prepare(.Run(lizard.core.Request { op: .Pull, value: x.remote.clone(), id: x.tip.clone(), sync: .Some(x.route.clone()), options: .Pull { strategy } }))
+        }
+        .PushLease => if a.exchange is .Some(x) && !a.read_only {
+            a.prepare(.Run(lizard.core.Request { op: .Push, value: x.remote.clone(), id: x.tip.clone(), sync: .Some(x.route.clone()), options: .Push { force_with_lease: true } }))
+        }
+        .Maint(kind) => if !a.read_only {
+            let remote = if kind == .PruneRemotes { "origin" } else { "" }
+            a.prepare(.Run(lizard.core.Request { op: .Maintenance(kind), value: remote }))
+        }
+        .SetAsidePending => if !a.read_only && a.pending_switch_branch != "" {
+            let target = std.mem.replace(mut a.pending_switch_branch, "")
+            a.run_direct(.Run(lizard.core.Request { op: .SetAsideSwitch, value: target }))
+        }
+        .UndoDrop => if !a.read_only && a.dropped_stash_id != "" {
+            let oid = std.mem.replace(mut a.dropped_stash_id, "")
+            let note_msg = std.mem.replace(mut a.dropped_stash_msg, "")
+            a.run_direct(.Run(lizard.core.Request { op: .RestoreDroppedStash, id: oid, value: note_msg }))
+        }
+        .RestoreSetAside => if !a.read_only && a.set_aside_stash_id != "" {
+            let oid = std.mem.replace(mut a.set_aside_stash_id, "")
+            a.run_direct(.Run(lizard.core.Request { op: .Pop, id: oid }))
+        }
+        .DiscardWholeFile => if !a.read_only && a.target is .Some(.File { side, path }) && side != .Conflict && side != .Index {
+            a.prepare(.Run(lizard.core.Request { op: .DiscardFile, value: path.clone() }))
+        }
+        .OpenContextMenu(menu) => a.menu = .Some(move menu)
+        .CloseContextMenu => a.menu = .None
+        .RunContextItem(inner) => { a.menu = .None; a.act(move inner) }
+        .ContextAction(action) => a.handle_context_action(move action)
+        .ToggleSidebar => a.sidebar_open = !a.sidebar_open
+        .SidebarDrag(start, dx) => {
+            if start { a.sidebar_drag_origin = a.sidebar_w }
+            else { a.sidebar_w = std.num.clamp(a.sidebar_drag_origin + dx, 160.0f32, 380.0f32) }
+        }
+        .ResizeMiddle(share) => a.middle_ratio = std.num.clamp(share,0.25f32,0.65f32)
+        .ToggleWrap => { a.workspace.preferences.wrap = !a.workspace.preferences.wrap; a.patch_x = 0; a.dirty = true }
+        .ToggleWhitespace => { a.workspace.preferences.ignore_space = !a.workspace.preferences.ignore_space; a.reread() }
+        .Context(n) => if a.workspace.preferences.context != n { a.workspace.preferences.context = n; a.reread() }
+        .JumpHunk(forward) => {
+            let cur = std.num.max(0i64, a.patch_offset) / 21
+            let found = std.u64.MAX
+            if forward {
+                for i in 0..a.patch.lines.len() {
+                    if a.patch.lines[i].tone == .Hunk && i.to_i64() > cur + 1 { found = i; break }
+                }
+            } else {
+                let i = a.patch.lines.len()
+                while i > 0 {
+                    i -= 1
+                    if a.patch.lines[i].tone == .Hunk && i.to_i64() + 1 < cur { found = i; break }
+                }
+            }
+            if found != std.u64.MAX { a.jump(found) }
+        }
+        .SaveAndStage => {}
+        .QuickCommit => {
+            if a.read_only || a.repo.branch == "" || a.message.subject.trim() == "" { return }
+            let staged = a.repo.count(.Index)
+            let total = a.repo.count(.Work) + a.repo.count(.New)
+            if staged > 0 || a.message.amend {
+                a.run_direct(.Record(a.message.clone()))
+            } else if total > 0 && a.repo.count(.Conflict) == 0 {
+                a.run_direct(.CommitAll(a.message.clone()))
+            }
+        }
+        .Prepare => {
+            let name = a.draft.trim()
+            let id = a.oid()
+            match a.form {
+                .Palette => a.run_command(a.cursor)
+                .Operation => a.submit()
+                .Commit => a.run_direct(.Record(a.message.clone()))
+                .Branch => a.run_direct(.Branch { name, id })
+                .Tag => a.run_direct(.Tag { name, id })
+                .Flow => a.flow_action(.Start)
+                .Submodule | .Origins | .Integration | .Group | .Inbox | .Sync | .Account | .Reviews | .Actions | .Summary | .Settings | .Shortcuts | .None => {}
+            }
+        }
+        .LineDrag(event) => a.drag_lines(event)
+        .SelectLines => a.enter_lines()
+        .ExitLines => a.partial = Partial {}
+        .Line(i) => if a.can_partial() && a.target is .Some(.File { side, path }) && i < a.patch.lines.len() {
+            let row = a.patch.lines[i]
+            if row.tone!=.Added && row.tone!=.Removed { return }
+            if a.selecting_lines() { a.partial.set_row(i,!a.partial.rows[i]); return }
+            if row.part < a.patch.hunks.len() {
+                a.run_direct(.Line { path: path.clone(), reverse: side == .Index, part: a.patch.hunks[row.part].clone(), old: row.old, new: row.new })
+            }
+        }
+        .Hunk(i) => if a.can_partial() && a.target is .Some(.File { side, path }) && i < a.patch.hunks.len() {
+            if a.selecting_lines() { a.toggle_part(i); return }
+            a.run_direct(.Hunk { path: path.clone(), reverse: side == .Index, part: a.patch.hunks[i].clone() })
+        }
+        .Subject(value) => if a.quick_commit() { a.message.subject = move value; a.save_branch_draft(); a.dirty = true }
+        .StageRow(i) => if a.quick_commit() && i < a.visible_changes.len() {
+            let c = a.repo.changes[a.visible_changes[i]]
+            let paths = a.reach(i,c.side == .Index)
+            if paths.len() > 1 { a.run_direct(.Batch { paths,reverse: c.side == .Index }) }
+            else if c.side != .Conflict {
+                a.select(i)
+                a.act(.Stage)
+            }
+        }
+        .Stage => if a.target is .Some(.File { side, path }) {
+            if a.selecting_lines() { a.prepare_lines(); return }
+            if side == .Index { a.run_direct(.Unstage(path.clone())) }
+            else if side != .Conflict { a.run_direct(.Stage(path.clone())) }
+        }
+        .Scroll { list, dy } => {
+            if list == .Lfs { a.lfs.offset = std.num.max(0i64,a.lfs.offset+dy) }
+            else if list == .Origins { a.origins.offset = std.num.max(0i64,a.origins.offset+dy) }
+            else if list == .Server { a.server_offset = std.num.max(0i64,a.server_offset+dy) }
+            else if list == .Nav { a.nav_offset = std.num.max(0i64, a.nav_offset + dy) }
+            else if list == .Tree { a.tree_offset = std.num.max(0i64, a.tree_offset + dy) }
+            else if list == .Main { a.offset = std.num.max(0i64, a.offset + dy); if dy > 0 { a.reach_older() } }
+            else if list == .PatchSide { a.patch_x = std.num.max(0i64, a.patch_x + dy) }
+            else {
+                a.patch_offset = std.num.max(0i64, a.patch_offset + dy)
+                a.follow_file()
+            }
+        }
+        .Cancel => {
+            a.error = ""
+            a.notice = ""
+            if a.form == .None && !a.picked.is_empty() { a.picked = []; return }
+            if a.form == .None && a.target is .Some(.Pair { .. }) && a.comparison.picking_base.is_some() {
+                a.comparison.picking_base = .None
+                a.comparison.choices = []
+                return
+            }
+            if a.form == .Shortcuts { a.form = if a.shortcuts_back { .Settings } else { .None }; return }
+            if a.form == .Flow { a.form = .Sync; return }
+            if a.form == .Settings && a.hook.is_some() { a.hook = .None; return }
+            if a.form == .Settings && a.rules.is_some() { a.rules = .None; return }
+            if a.form == .Settings && a.lfs.inventory.is_some() {
+                if a.lfs.sync { a.lfs.sync = false; a.lfs.report = .None; return }
+                if a.lfs.selected.is_some() { a.lfs.selected = .None } else { a.lfs = LfsPanel {} }
+                return
+            }
+            if a.form == .Submodule {
+                a.form = a.module_back
+                a.module_info = .None
+                a.module_input = .None
+                if a.form==.Settings && a.config.is_none() { a.queue(.Configuration(a.repo.root.clone())) }
+                return
+            }
+            if a.form == .Origins { a.form = .None; a.origins = Origins {}; return }
+            if a.form == .Actions && a.discarding { a.discarding = false; return }
+            if a.form == .Reviews && a.publishing.is_some() { a.publish_action(.Back); return }
+            if a.form == .Reviews && a.discussion.is_some() { a.discussion = .None; return }
+            if a.form == .Reviews && a.composing && a.composer.choosing { a.composer.choosing = false; return }
+            if a.form == .Reviews && a.composing { a.composing = false; a.composer = lizard.core.Composer {}; return }
+            if a.form == .Integration && a.studio.typing { a.studio.typing = false; a.studio.join_message = ""; return }
+            if a.form == .Integration && a.studio.editing { a.join_action(.Back) }
+            else if a.form == .Sync && a.server.is_some() { a.server = .None }
+            else if a.form == .Group && !a.group.is_empty() { a.group = []; a.group_trust = false }
+            else if a.form == .Inbox && a.reviewing.is_some() { a.reviewing = .None }
+            else if a.form == .Account { a.form = .None; a.removing = false }
+            else if a.home { a.home = false; a.start = .Open }
+            else if a.browsing { a.tree_parent() }
+            else if a.detail != "" { a.detail = "" }
+            else if a.finding { a.finding = false }
+            else if a.files { a.files = false }
+            else if a.form == .Commit { a.select(a.selected) }
+            else if a.form != .None { a.form = .None }
+            else if a.selecting_lines() { a.partial = Partial {} }
+            else if a.wide { a.wide = false }
+            else if a.inspecting { a.inspect_row(a.selected,false) }
+            else if a.filter_open && a.query == "" { a.filter_open = false }
+            else if a.page == .Changes && a.paths != "" { a.act(.Paths("")) }
+            else if a.query != "" { a.act(.Search("")) }
+            else { a.act(.Back) }
+        }
+        .Clear => { a.error = ""; a.notice = "" }
+        .KeepBlock(_,_) | .NextBlock(_) | .UndoBlock | .ManualEdit => {}
+        .TimelineView(after) => if a.form == .Integration && a.studio.editing { a.studio.show_now = !after }
+        .Trust | .Terminal(_) | .ShowCommand | .Find | .Apply | .Alternative => {}
+    }
+}
+
+pub fn App.matching(a: App, i: u64) -> bool { a.finding && a.hit < a.hits.len() && a.hits[a.hit] == i }
+pub fn App.reviewing_files(a: App) -> bool {
+    a.form == .Integration || (a.plan is .Some(p) && p.pick.is_some() && a.form == .Operation)
+}
+
+pub fn App.row_index(a: App, index: u64) -> u64 {
+    if a.split && !a.patch.plain && (a.plan.is_none() || a.reviewing_files()) { a.patch.split_row(index) } else { index }
+}
+pub fn App.jump(mut a: App, index: u64) {
+    a.patch_offset = a.row_index(index).to_i64()*21
+    a.follow_file()
+}
+
+pub fn App.row_height(a: App) -> f32 {
+    if a.page == .History && a.workspace.compact { return if a.workspace.preferences.graph_avatars { 42.0 } else { 36.0 } }
+    if a.overview() { return 44.0 }
+    if a.page == .Changes { return CHANGE_H }
+    48.0
+}
+
+pub fn App.can_summarize(a: App) -> bool {
+    a.plan.is_none() && !a.patch.plain && !a.patch.files.is_empty() &&
+        ((a.target is .Some(.Commit(id)) && id == a.oid()) || a.target is .Some(.File { .. }))
+}

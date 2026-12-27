@@ -1,0 +1,125 @@
+namespace lizard.core
+
+pub fn merge_subject(r: Request, branch: str) -> str {
+    if r.join_message != "" { return r.join_message.clone() }
+    let ref = r.reference
+    let name = if ref.starts_with("refs/heads/") { ref[11..ref.len()].clone() }
+        else if ref.starts_with("refs/remotes/") { ref[13..ref.len()].clone() }
+        else if ref != "" { ref.clone() } else { short(r.id) }
+    "Merge branch '$name' into $branch"
+}
+
+// Git validates a linear range, newest first. Once another tip or a
+// retained child reaches an old commit, its entire suffix must survive.
+priv fn retired(s: Snapshot, p: Plan) -> Set<str> {
+    let order: Map<str,u64> = Map.new()
+    for i in 0..p.exclusive.len() { order.insert(p.exclusive[i].clone(),i) }
+    let cut = p.exclusive.len()
+    for r in s.refs {
+        if r.kind == .Reflog || r.kind == .Stash { continue }
+        if r.kind == .Local && r.name == p.branch { continue }
+        if r.kind == .Worktree && (r.name == p.root || r.detail == p.branch) { continue }
+        cut = std.num.min(cut,order.lookup(r.id) ?? cut)
+    }
+    for c in s.commits {
+        if order.contains(c.id) { continue }
+        for parent in c.parents { cut = std.num.min(cut,order.lookup(parent) ?? cut) }
+    }
+    let removed: Set<str> = Set.new()
+    for i in 0..cut { removed.insert(p.exclusive[i].clone()) }
+    move removed
+}
+
+// Build oldest first, as Git does. All projected identities live outside
+// the Git object namespace and can never be mistaken for actionable OIDs.
+priv fn projected_replay(s: Snapshot, p: Plan, r: Request) -> Vec<Commit> {
+    let positions: Map<str,u64> = Map.new()
+    for i in 0..s.commits.len() { positions.insert(s.commits[i].id.clone(),i) }
+    let chain: Vec<Commit> = []
+    let parent = r.id.clone()
+    let count = if r.steps.is_empty() { p.exclusive.len() } else { r.steps.len() }
+    for i in 0..count {
+        let step = if r.steps.is_empty() {
+            let id = p.exclusive[count-1-i]
+            ReplayStep { id: id.clone(),parent: "",subject: short(id) }
+        } else { r.steps[i].clone() }
+        if step.verb == .Drop || step.verb == .Fixup { continue }
+        let c = if positions.lookup(step.id) is .Some(row) { s.commits[row].clone() }
+            else { Commit { id: step.id.clone(),parents: [],author: "",date: "",subject: step.subject.clone() } }
+        if step.verb == .Squash {
+            if !chain.is_empty() {
+                let previous = chain.len()-1
+                if chain[previous].body != "" { chain[previous].body.push("\n\n") }
+                chain[previous].body.push(c.subject)
+                if c.body != "" { chain[previous].body.push("\n\n${c.body}") }
+            }
+            continue
+        }
+        if step.verb == .Reword { c.subject = step.message.clone() }
+        c.id = "future:${step.id}"
+        c.label = ""
+        c.tag = false
+        c.parents = [parent.clone()]
+        parent = c.id.clone()
+        chain.push(move c)
+    }
+    move chain
+}
+
+pub fn future(s: Snapshot, p: Plan) -> Vec<Commit> {
+    let .Run(r) = p.action else { return s.commits.clone() }
+    let .Some(shape) = p.projection else { return s.commits.clone() }
+    if r.op != .Rebase && r.op != .Merge && r.op != .FastForward { return s.commits.clone() }
+    if shape.squash || (shape.incoming == 0 && !shape.edited) { return s.commits.clone() }
+    let out: Vec<Commit> = []
+    let removed: Set<str> = Set.new()
+    let tip = r.id.clone()
+    if shape.rebase && shape.local > 0 {
+        let chain = projected_replay(s,p,r)
+        if chain.is_empty() { return s.commits.clone() }
+        removed = retired(s,p)
+        for _ in 0..chain.len() { out.push(chain.pop() ?? return s.commits.clone()) }
+        tip = out[0].id.clone()
+    } else if shape.forced || (shape.local > 0 && r.op == .Merge) {
+        if r.options is .Merge { no_commit: true,.. } { return s.commits.clone() }
+        tip = "future:merge"
+        out.push(Commit { id: tip.clone(),parents: [p.head.clone(),r.id.clone()],author: "",date: "",subject: merge_subject(r,p.branch) })
+    }
+    // The snapshot is already in Git's topological order. New children
+    // precede it; surviving rows retain their order and original parents.
+    for c in s.commits {
+        if !removed.contains(c.id) { out.push(c.clone()) }
+    }
+    for c in mut out {
+        if c.id == tip { c.label = p.branch.clone(); c.tag = false }
+        else if c.id == p.head && !c.tag && (c.label == p.branch || c.label == "") {
+            c.label = ""
+            for other in s.refs {
+                if other.id != c.id { continue }
+                if other.kind == .Local && other.name != p.branch { c.label = other.name.clone(); c.tag = false; break }
+                if other.kind == .Tag { c.label = other.name.clone(); c.tag = true }
+            }
+        }
+    }
+    move out
+}
+
+// Only offer a full comparison when the loaded page contains both ends.
+// Ref names can collide across namespaces, so the new tip is an identity.
+pub fn forecast(s: Snapshot, p: Plan) -> Snapshot {
+    let .Run(r) = p.action else { return Snapshot {} }
+    let .Some(shape) = p.projection else { return Snapshot {} }
+    if shape.conflict || shape.squash || (shape.incoming == 0 && !shape.edited) { return Snapshot {} }
+    let current = false
+    let other = false
+    for c in s.commits {
+        if c.id == p.head { current = true }
+        if c.id == r.id { other = true }
+        if current && other { break }
+    }
+    if !current || !other { return Snapshot {} }
+    let commits = future(s,p)
+    let tip = if commits[0].id.starts_with("future:") { commits[0].id.clone() } else { r.id.clone() }
+    let (lanes,columns) = graph(commits)
+    Snapshot { commits: move commits,lanes: move lanes,columns,head: move tip,branch: p.branch.clone() }
+}

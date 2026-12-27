@@ -1,0 +1,101 @@
+namespace lizard.core
+
+pub struct Check { name: str, state: str }
+pub struct PullRequest {
+    number: u64, title: str, author: str, source: str, destination: str, head: str, base: str
+    decision: str, mergeable: str, draft: bool, checks: Vec<Check> = []
+    start: str = ""
+    failures: u64 = 0, waiting: u64 = 0
+}
+
+// Only exact GitHub.com origins are eligible. Never use a provider URL or
+// command from project metadata, a PR body or a check name.
+pub fn github_project(url: str) -> str {
+    let path = ""
+    for prefix in ["https://github.com/", "git@github.com:", "ssh://git@github.com/"] {
+        if url.starts_with(prefix) { path = url[prefix.len()..url.len()].clone() }
+    }
+    if path.ends_with(".git") { path = path[0..path.len()-4].clone() }
+    let parts = path.split("/")
+    if parts.len() != 2 { return "" }
+    for part in parts {
+        if part == "" || part.starts_with("-") || part.starts_with(".") || part.len() > 100 { return "" }
+        for ch in part.chars() {
+            if (ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || ch == '-' || ch == '_' || ch == '.' { continue }
+            return ""
+        }
+    }
+    path
+}
+
+pub fn github_query(owner: str, name: str) -> str {
+    let fields = "number title author { login } headRefName headRefOid baseRefName baseRefOid isDraft reviewDecision mergeable"
+    let checks = "commits(last:1){nodes{commit{statusCheckRollup{state contexts(first:20){nodes{... on CheckRun{name status conclusion} ... on StatusContext{context state}}}}}}}"
+    let query = "query { repository(owner:${std.json.encode(owner)},name:${std.json.encode(name)}) { pullRequests(first:30,states:[OPEN],orderBy:{field:UPDATED_AT,direction:DESC}) { nodes { $fields $checks } } } }"
+    "{\"query\":${std.json.encode(query)}}"
+}
+
+pub fn github_list(text: str) -> Option<Vec<PullRequest>> fails { std.json.Bad } {
+    let doc = std.json.Cursor.new(text)
+    if doc.get_field("errors")?.is_some() { return .None }
+    let input = doc.field("data")?.field("repository")?.field("pullRequests")?.field("nodes")?
+    .Some(read_pulls(input)?)
+}
+
+priv fn read_pulls(move input: std.json.Cursor) -> Vec<PullRequest> fails { std.json.Bad } {
+    let out: Vec<PullRequest> = []
+    while input.next_elem()? is .Some(node) {
+        let pr = PullRequest {
+            number: node.field("number")?.as_u64()?, title: node.field("title")?.as_str()?,
+            author: node.field("author")?.str_or("login", "unknown")?,
+            source: node.field("headRefName")?.as_str()?, destination: node.field("baseRefName")?.as_str()?,
+            head: node.field("headRefOid")?.as_str()?, base: node.field("baseRefOid")?.as_str()?,
+            draft: node.bool_or("isDraft", false)?, decision: node.opt_str("reviewDecision")? ?? "",
+            mergeable: node.opt_str("mergeable")? ?? "UNKNOWN"
+        }
+        if node.get_field("statusCheckRollup")? is .Some(list) && list.kind()? != .Null { read_checks(mut pr,list)? }
+        let overall = ""
+        if node.get_field("commits")? is .Some(commits) {
+            let tips = commits.field("nodes")?
+            if tips.next_elem()? is .Some(tip) && tip.field("commit")?.get_field("statusCheckRollup")? is .Some(rollup) && rollup.kind()? != .Null {
+                overall = rollup.str_or("state","UNKNOWN")?
+                read_checks(mut pr,rollup.field("contexts")?.field("nodes")?)?
+            }
+        }
+        if overall!="" && overall!="SUCCESS" && pr.failures==0 && pr.waiting==0 {
+            pr.checks.push(Check { name:"Overall checks",state:overall.clone() })
+            if overall=="ERROR" || overall=="FAILURE" { pr.failures += 1 } else { pr.waiting += 1 }
+        }
+        out.push(move pr)
+    }
+    out
+}
+
+test "GitHub destination parsing rejects userinfo, noncanonical and deceptive hosts" {
+    for url in ["https://github.com/owner/project.git", "git@github.com:owner/project", "ssh://git@github.com/owner/project"] {
+        assert github_project(url) == "owner/project"
+    }
+    for url in ["https://github.com.evil.test/x/y", "https://me@example.invalid/a/b", "git@github.com:org/-a", "https://github.com/org/../other", "https://github.com/a/b?secret"] {
+        assert github_project(url) == ""
+    }
+}
+
+test "provider checks never treat missing or pending status as a success" {
+    let text = "[{\"number\":5,\"title\":\"New guide\",\"author\":{\"login\":\"ana\"},\"headRefName\":\"guide\",\"baseRefName\":\"main\",\"headRefOid\":\"a\",\"baseRefOid\":\"b\",\"statusCheckRollup\":[{\"context\":\"build\",\"state\":\"SUCCESS\"},{\"name\":\"lint\",\"conclusion\":\"FAILURE\"},{\"name\":\"Review\",\"status\":\"IN_PROGRESS\",\"conclusion\":\"\"}]}]"
+    let list = read_pulls(std.json.Cursor.new(text))?
+    assert list[0].failures == 1 && list[0].waiting == 1 && list[0].mergeable == "UNKNOWN"
+}
+
+priv fn read_checks(mut pr: PullRequest, move checks: std.json.Cursor) fails { std.json.Bad } {
+    while checks.next_elem()? is .Some(check) {
+        let name = check.opt_str("name")? ?? check.str_or("context", "Check")?
+        let state = check.opt_str("conclusion")? ?? ""
+        if state == "" { state = check.opt_str("state")? ?? check.str_or("status", "UNKNOWN")? }
+        match state {
+            "SUCCESS" | "SKIPPED" | "NEUTRAL" => {}
+            "FAILURE" | "ERROR" | "CANCELLED" | "TIMED_OUT" | "ACTION_REQUIRED" | "STARTUP_FAILURE" => pr.failures += 1
+            _ => pr.waiting += 1
+        }
+        pr.checks.push(Check { name, state })
+    }
+}

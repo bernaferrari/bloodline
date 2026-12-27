@@ -1,0 +1,54 @@
+namespace lizard.git
+
+test "unified search combines literal paths, author and body matches with unique ID lookup" {
+    provide { std.sys.Host,Always } {
+        std.r#test.with_temp_dir("search") { root =>
+            let _ = seed(root)?
+            std.sys.Fs.create_dir("$root/src")?
+            std.sys.Fs.create_dir("$root/src/[ui]")?
+            std.sys.write_text("$root/src/[ui]/Button.tsx","x\n")?
+            let _ = run(root,["add","src"])?
+            let _ = run(root,["commit","-m","Round the corners","-m","A literal [pattern]."])?
+            let button = line(root,["rev-parse","HEAD"])?
+            let _ = run(root,["-c","user.name=Rounder","commit","--allow-empty","-m","Something else"])?
+            let other = line(root,["rev-parse","HEAD"])?
+            let _ = run(root,["-c","user.name=Rounder","commit","--allow-empty","-m","Round again"])?
+            let before = run(root,["show-ref"])?
+            let index = run(root,["ls-files","--stage"])?
+            let hits = search_everywhere(root," ROUND ")?
+            assert hits.commits.len() == 3 && !hits.truncated
+            assert search_everywhere(root,"round",1)?.truncated
+            let body = search_everywhere(root,"[pattern]")?
+            assert body.commits.len() == 1 && body.commits[0].hash == button
+            for name in ["button.tsx","src/[ui]","[ui]/button.tsx","src/"] {
+                let found = search_everywhere(root,name)?
+                assert found.commits.len() == 1 && found.commits[0].hash == button && found.commits[0].matchedBy == "path"
+            }
+            assert search_everywhere(root,"*.tsx")?.commits.is_empty()
+            assert search_everywhere(root,"[ui]/?utton.tsx")?.commits.is_empty()
+            let by_id = search_everywhere(root,other[0..9])?
+            assert by_id.commits.len() == 1 && by_id.commits[0].hash == other && by_id.commits[0].matchedBy == "id"
+            let tree = line(root,["rev-parse","HEAD^{tree}"])?
+            assert search_everywhere(root,tree)?.commits.is_empty()
+            assert search_everywhere(root,"abcdef1234")?.commits.is_empty()
+            assert run(root,["show-ref"])? == before && run(root,["ls-files","--stage"])? == index
+        }?
+    }
+}
+
+test "unified search handles unborn and detached heads and rejects invalid input" {
+    provide { std.sys.Host,Always } {
+        std.r#test.with_temp_dir("search-detached") { root =>
+            fixture(root)?
+            assert search_everywhere(root,"empty")?.commits.is_empty()
+            let _ = run(root,["commit","--allow-empty","-m","base"])?
+            let _ = run(root,["switch","--detach"])?
+            let tip = add_step(root,"detached")?
+            let found = search_everywhere(root,"detached")?
+            assert found.commits.len() == 1 && found.commits[0].hash == tip
+            for query in [" ","two\nlines","a\x00b"] { assert (try search_everywhere(root,query)).is_err() }
+            assert (try search_everywhere(root,"base",0)).is_err()
+            assert (try search_everywhere(root,"base",201)).is_err()
+        }?
+    }
+}

@@ -1,0 +1,73 @@
+namespace lizard
+
+priv fn lfs_remote_panel(a: App,mut v: ui.View<Msg>,w: f32,inv: lizard.core.LfsInventory) {
+    let panel = a.lfs
+    v.col("lfs-network",ui.Box { h:.Fill,gap:12.0,pad:ui.Insets.all(16.0) }) { mut v =>
+        v.row("heading",ui.Box { align:.Center }) { mut v =>
+            headline(mut v,"Git LFS")
+            v.space()
+            quiet(mut v,"back","Back",.Cancel)
+        }
+        if !inv.client || inv.remotes.is_empty() || a.repo.session!="" {
+            let reason = if !inv.client { "Enable Git LFS in your Git installation to use transfers and locks. You can still browse, track and export local files." }
+                else if inv.remotes.is_empty() { "Connect an HTTPS or SSH remote under Sync first." } else { "Finish the current Git operation first." }
+            v.text_box("hint",reason,.Fill,.Hug,font(mut v,13.0,SOFT,ui.FACE_REGULAR))
+            return
+        }
+        v.scroll("commands",ui.Box { h:.Fill,gap:12.0 }) { mut v =>
+            txt(mut v,"remote","Remote",12.0,DIM)
+            for i in 0..inv.remotes.len() {
+                let name = inv.remotes[i]
+                toggle(mut v,"remote$i",fit(mut v,name,w-78.0,13.0,ui.FACE_MEDIUM),.Lfs(.Remote(i)),panel.remote==name)
+            }
+            rule(mut v,"first",false)
+            v.row("commit",ui.Box { align:.Center,gap:8.0 }) { mut v =>
+                txt(mut v,"label","Transfers",13.5,INK)
+                v.space()
+                mono(mut v,"id",lizard.core.short(a.repo.head),12.0,ACCENT)
+            }
+            v.row("local",ui.Box { align:.Center,gap:8.0 }) { mut v =>
+                button(mut v,"fetch","Fetch…",.Lfs(.Review(.Fetch)),false)
+                button(mut v,"pull","Pull…",.Lfs(.Review(.Pull)),false)
+                button(mut v,"push","Push…",.Lfs(.Review(.Push)),false)
+            }
+            v.text_box("explain","Fetch fills the cache. Pull also replaces pointers in the checkout. Push uploads objects without moving branches.",.Fill,.Hug,font(mut v,12.0,SOFT,ui.FACE_REGULAR))
+            quiet(mut v,"all","Push all local branches…",.Lfs(.Review(.PushAll)))
+            rule(mut v,"second",false)
+            v.row("locks",ui.Box { align:.Center }) { mut v =>
+                txt(mut v,"label","File locks",13.5,INK)
+                v.space()
+                quiet(mut v,"list","Check locks…",.Lfs(.Review(.Locks)))
+            }
+            v.row("path",ui.Box { align:.Center,gap:6.0 }) { mut v =>
+                let st = input_style(mut v, panel.path == "", BG)
+                v.field("path","Tracked file path",panel.path,ui.FieldSpec { style:st,h:.Fixed(32.0) }) { move text => .Lfs(.Path(move text)) }
+                if panel.path!="" { button(mut v,"lock","Lock…",.Lfs(.Review(.Lock)),false) }
+            }
+            if panel.report is .Some(report) && report.kind==.Locks {
+                let n = report.locks.len()
+                txt(mut v,"count",if n==200 { "First 200 locks" } else if n==0 { "No remote locks" } else { "Locks   ·   $n" },12.0,SOFT)
+                for i in 0..n {
+                    let lock = report.locks[i]
+                    v.row_ix(i,ui.Box { align:.Center,gap:6.0 }) { mut v =>
+                        v.col("info",ui.Box { w:.Fill,gap:3.0 }) { mut v =>
+                            mono(mut v,"path",fit(mut v,lock.path,w-146.0,12.0,ui.FACE_MONO),12.0,INK)
+                            txt(mut v,"owner",fit(mut v,"${lock.owner}  ·  ${lock.since}",w-146.0,11.5,ui.FACE_MEDIUM),11.5,SOFT)
+                        }
+                        quiet(mut v,"release","Release…",.Lfs(.Unlock(i)))
+                    }
+                }
+            }
+            rule(mut v,"third",false)
+            v.row("cleanup",ui.Box { align:.Center }) { mut v =>
+                txt(mut v,"label","Local cache",13.5,INK)
+                v.space()
+                quiet(mut v,"find","Find unused objects…",.Lfs(.Review(.InspectPrune)))
+            }
+            if panel.report is .Some(report) && report.kind==.InspectPrune {
+                if report.objects.is_empty() { txt(mut v,"none","No prune candidates",12.0,SOFT) }
+                else { button(mut v,"prune","Review ${report.objects.len()} for pruning…",.Lfs(.Review(.Prune)),false) }
+            }
+        }
+    }
+}

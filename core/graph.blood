@@ -1,0 +1,176 @@
+namespace lizard.core
+
+// Each rail carries its own color to its actual parent. When two rails
+// are waiting for the same commit, join them in the gap before that
+// commit, even if the commit arrives on the following page.
+@derive(Copy) pub struct Edge { from: u64, to: u64, color: u64 }
+pub struct Row { lane: u64, color: u64, incoming: bool, joins: Vec<u64> = [], edges: Vec<Edge> = [] }
+pub struct Lane { id: str, color: u64 }
+
+priv fn locate(lanes: Vec<Lane>, id: str) -> u64 {
+    for i in 0..lanes.len() { if lanes[i].id == id { return i } }
+    lanes.len()
+}
+
+pub struct Graph { lanes: Vec<Lane> = [], serial: u64 = 0, width: u64 = 1 }
+
+pub fn graph(commits: Vec<Commit>) -> (Vec<Row>, u64) {
+    let state = Graph {}
+    let rows = state.append(commits)
+    connect(mut rows, 0)
+    (rows, state.width)
+}
+
+pub fn Graph.append(mut g: Graph, commits: Vec<Commit>) -> Vec<Row> {
+    let lanes = std.mem.replace(mut g.lanes, [])
+    let serial = g.serial
+    let width = g.width
+    let rows: Vec<Row> = []
+    for c in commits {
+        // Keep ancestral identities across very wide merges. Only the six
+        // paintable rails and their transitions need per-row geometry.
+        if width == 0 || lanes.len() > 4096 || c.parents.len() > 4096 {
+            let flat: Vec<Row> = []
+            for _ in commits { flat.push(Row { lane: 0, color: 0, incoming: false }) }
+            g.width = 0
+            return move flat
+        }
+        let at = locate(lanes, c.id)
+        let incoming = at < lanes.len()
+        if !incoming { lanes.push(Lane { id: c.id.clone(), color: serial }); serial += 1 }
+        let row = Row { lane: at, color: lanes[at].color, incoming }
+        width = std.num.max(width, lanes.len())
+        let next: Vec<Lane> = []
+        let first: Option<u64> = .None
+        for i in 0..lanes.len() {
+            if i != at && lanes[i].id == c.id {
+                row.joins.push(i)
+            } else if i != at {
+                if i < 6 || next.len() < 6 { row.edges.push(Edge { from: i, to: next.len(), color: lanes[i].color }) }
+                next.push(lanes[i].clone())
+            } else if !c.parents.is_empty() && (lanes.len() <= 6 || locate(lanes, c.parents[0]) == lanes.len()) {
+                first = .Some(next.len())
+                next.push(Lane { id: c.parents[0].clone(), color: row.color })
+            }
+        }
+        for j in 0..c.parents.len() {
+            let parent = c.parents[j]
+            let col = if j == 0 { first ?? locate(next, parent) } else { locate(next, parent) }
+            if col == next.len() { next.push(Lane { id: parent.clone(), color: serial }); serial += 1 }
+            if col < 6 || (at < 6 && j == 0) { row.edges.push(Edge { from: at, to: col, color: next[col].color }) }
+        }
+        lanes = move next
+        width = std.num.max(width, lanes.len())
+        rows.push(move row)
+    }
+    g.lanes = move lanes
+    g.serial = serial
+    g.width = width
+    move rows
+}
+
+priv fn connect(mut rows: Vec<Row>, start: u64) {
+    for i in std.num.max(1u64, start)..rows.len() {
+        if rows[i].joins.is_empty() { continue }
+        let joins = rows[i].joins.clone()
+        let lane = rows[i].lane
+        for edge in mut rows[i-1].edges { if joins.contains(edge.to) { edge.to = lane } }
+    }
+}
+
+@derive(Copy) pub struct RailMetrics { pitch: f32, inset: f32, gutter: f32 }
+pub fn rails(compact: bool) -> RailMetrics {
+    if compact { RailMetrics { pitch: 19.0, inset: 19.0, gutter: 21.0 } }
+    else { RailMetrics { pitch: 22.0, inset: 21.0, gutter: 24.0 } }
+}
+pub fn RailMetrics.x(m: RailMetrics, lane: u64) -> f32 { m.inset + lane.to_f32()*m.pitch }
+
+pub fn Snapshot.extend(mut s: Snapshot, move batch: Slice, reset: bool) {
+    if reset {
+        s.graph_state = Graph {}
+        s.commits = []
+        s.lanes = []
+    }
+    s.more = batch.more
+    s.cursor = batch.cursor.clone()
+    s.search = batch.query.clone()
+    decorate(mut batch.commits, s.refs)
+    let start = s.lanes.len()
+    for row in s.graph_state.append(batch.commits) { s.lanes.push(row.clone()) }
+    connect(mut s.lanes, start)
+    s.columns = s.graph_state.width
+    for c in batch.commits { s.commits.push(c.clone()) }
+    s.calendar = calendar(s.commits)
+}
+
+test "one hundred thousand linear commits retain lane state in bounded batches" {
+    let g = Graph {}
+    for k in 0..250u64 {
+        let batch: Vec<Commit> = []
+        for i in 0..400u64 {
+            let n = k*400+i
+            batch.push(Commit { id: "$n", parents: ["${n+1}"], author: "", date: "", subject: "" })
+        }
+        let rows = g.append(batch)
+        assert rows.len() == 400 && g.width == 1 && rows[0].incoming == (k != 0)
+    }
+}
+
+test "the side branch meets its real parent across a page boundary" {
+    let s = Snapshot {}
+    let first: Vec<Commit> = [
+        Commit { id: "m", parents: ["a", "b"], author: "", date: "", subject: "" },
+        Commit { id: "b", parents: ["root"], author: "", date: "", subject: "" },
+        Commit { id: "a", parents: ["x"], author: "", date: "", subject: "" },
+        Commit { id: "x", parents: ["root"], author: "", date: "", subject: "" }
+    ]
+    s.extend(Slice { commits: first, more: true, cursor: "a", query: "" }, true)
+    assert s.lanes[1].lane == 1 && s.lanes[2].lane == 0
+    assert s.lanes[2].edges[0].to == 1
+    s.extend(Slice { commits: [Commit { id: "root", parents: [], author: "", date: "", subject: "" }], more: false, cursor: "a", query: "" }, false)
+    assert s.lanes[3].edges[0].from == 1 && s.lanes[3].edges[0].to == 0
+    assert s.lanes[4].lane == 0 && s.lanes[4].edges.is_empty()
+    for compact in [true, false] {
+        let m = rails(compact)
+        assert m.inset >= 19.0 && m.gutter >= 21.0 && m.x(1)-m.x(0) >= 19.0
+    }
+}
+
+// Keep a modest, stable gutter through a linear run or one side branch.
+// Look ahead in both scroll directions so a bend cannot arrive clipped.
+pub fn visible_columns(rows: Vec<Row>, first: u64, end: u64) -> u64 {
+    let maximum: u64 = 1
+    for i in first.saturating_sub(4)..std.num.min(rows.len(), end+4) {
+        maximum = std.num.max(maximum, rows[i].lane)
+        for edge in rows[i].edges {
+            maximum = std.num.max(maximum, std.num.max(edge.from, edge.to))
+        }
+        if maximum >= 5 { return 6 }
+    }
+    maximum+1
+}
+
+test "offscreen fan-out does not displace subjects in a straight run" {
+    let rows: Vec<Row> = []
+    for _ in 0..60u64 { rows.push(Row { lane: 0, color: 0, incoming: true }) }
+    rows[40].edges = [Edge { from: 0, to: 4, color: 1 }]
+    assert visible_columns(rows, 0, 20) == 2
+    assert visible_columns(rows, 20, 38) == 5
+    assert visible_columns(rows, 41, 59) == 5
+}
+
+test "wide octopus merges retain every parent without a per-commit edge matrix" {
+    let parents: Vec<str> = []
+    let batch: Vec<Commit> = []
+    for i in 0..128u64 {
+        parents.push("tip$i")
+        batch.push(Commit { id: "tip$i",parents: ["root"],author: "",date: "",subject: "" })
+    }
+    let g = Graph {}
+    let first = g.append([Commit { id: "merge",parents,author: "",date: "",subject: "" }])
+    assert first[0].edges.len() == 6 && g.width == 128
+    let rows = g.append(batch)
+    for row in rows { assert row.incoming && row.edges.len() <= 7 }
+    assert g.append([Commit { id: "root",parents: [],author: "",date: "",subject: "" }])[0].lane == 0
+    assert g.lanes.is_empty()
+}

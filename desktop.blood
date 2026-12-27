@@ -1,0 +1,6 @@
+namespace lizard
+
+// Provided by the pinned Blood UI host. The standard canvas is used elsewhere.
+priv extern service Materials {
+    @target(os: "macos") fn material(host: u64, slot: u32, source: [u8], entry: [u8]) -> u32 = "blood_mac_register_material"
+}

@@ -1,0 +1,115 @@
+namespace lizard
+
+pub struct Navigation {
+    focus: Option<lizard.core.Ref> = .None
+    request: Option<lizard.core.Ref> = .None
+    interrupted: bool = false
+    all: Option<GraphWindow> = .None
+}
+
+// Keep just the graph when isolating a branch. Changes, refs, operation
+// state and permissions belong to the live checkout and are never restored.
+pub struct GraphWindow {
+    commits: Vec<lizard.core.Commit>, lanes: Vec<lizard.core.Row>, graph: lizard.core.Graph
+    columns: u64, more: bool, cursor: str, calendar: lizard.core.Calendar
+}
+
+priv fn App.restore_graph(mut a: App) {
+    let window = std.mem.replace(mut a.navigation.all,.None) ?? return
+    a.repo.commits = move window.commits
+    a.repo.lanes = move window.lanes
+    a.repo.graph_state = move window.graph
+    a.repo.columns = window.columns
+    a.repo.more = window.more
+    a.repo.cursor = move window.cursor
+    a.repo.calendar = move window.calendar
+    a.repo.search = ""
+    a.limit = a.repo.commits.len()
+    a.scope_id = ""
+    a.label = "All branches"
+}
+
+pub fn App.focused(a: App,r: lizard.core.Ref) -> bool {
+    if a.scope_id!="" { return a.scope_id==r.id && a.label==r.name }
+    a.navigation.focus is .Some(f) && f.kind==r.kind && f.name==r.name && f.id==r.id
+}
+
+priv fn App.show_graph(mut a: App,pos: u64) {
+    if a.page==.Changes { a.remember_page() }
+    a.page = .History
+    a.inspecting = false
+    a.wide = false
+    if a.base!="" { a.notice = "" }
+    a.base = ""
+    a.query = ""
+    a.filter_open = false
+    a.marks = []
+    if a.rows.len()!=a.repo.commits.len() { a.rows = lizard.core.filter(a.repo.commits,"") }
+    a.select(pos)
+    a.center_selection()
+}
+
+pub fn App.all_branches(mut a: App) {
+    let id = a.oid()
+    a.navigation.focus = .None
+    if !a.stale && (a.navigation.all.is_some() || (a.scope_id=="" && a.repo.search=="")) {
+        a.restore_graph()
+        a.show_graph(tip_index(a.repo.commits,id) ?? 0)
+        return
+    }
+    a.page = .History
+    a.base = ""
+    a.query = ""
+    a.offset = 0
+    a.selected = 0
+    a.open(a.repo.root.clone())
+}
+
+pub fn App.browse_branch(mut a: App,move r: lizard.core.Ref,only: bool) {
+    if a.stale || a.repo.root=="" || a.repo.session!="" || (r.kind!=.Local && r.kind!=.Remote) {
+        a.page = .History
+        a.queue(.Load { root:a.repo.root.clone(),id:r.id.clone(),label:r.name.clone(),limit:200 })
+        return
+    }
+    // The tip is an exact object, even when several refs share it. Keep
+    // the full topology visible and skip the repository and history reads.
+    if !only {
+        let loaded: Option<u64> = if a.navigation.all is .Some(saved) { tip_index(saved.commits,r.id) }
+            else if a.scope_id=="" && a.repo.search=="" { tip_index(a.repo.commits,r.id) } else { .None }
+        if loaded is .Some(pos) {
+            a.restore_graph()
+            a.navigation.focus = .Some(r.clone())
+            a.show_graph(pos)
+            return
+        }
+        if a.scope_id==r.id && a.repo.search=="" {
+            a.label = r.name.clone()
+            a.show_graph(tip_index(a.repo.commits,r.id) ?? 0)
+            return
+        }
+    }
+    a.navigation.interrupted = a.diff_read!=.Idle
+    a.navigation.request = .Some(r.clone())
+    a.queue(.Scope { root:a.repo.root.clone(),branch:move r })
+}
+
+priv fn tip_index(commits: Vec<lizard.core.Commit>,id: str) -> Option<u64> {
+    for i in 0..commits.len() { if commits[i].id==id { return .Some(i) } }
+    .None
+}
+
+pub fn App.install_branch(mut a: App,move branch: lizard.core.Ref,move batch: lizard.core.Slice) {
+    if a.scope_id=="" && a.repo.search=="" {
+        a.navigation.all = .Some(GraphWindow {
+            commits:std.mem.replace(mut a.repo.commits,[]),lanes:std.mem.replace(mut a.repo.lanes,[]),
+            graph:std.mem.replace(mut a.repo.graph_state,lizard.core.Graph {}),columns:a.repo.columns,more:a.repo.more,
+            cursor:std.mem.replace(mut a.repo.cursor,""),calendar:std.mem.replace(mut a.repo.calendar,lizard.core.Calendar {})
+        })
+    }
+    a.navigation.focus = .None
+    a.scope_id = branch.id.clone()
+    a.label = branch.name.clone()
+    a.repo.extend(move batch,true)
+    a.limit = a.repo.commits.len()
+    a.show_graph(tip_index(a.repo.commits,branch.id) ?? 0)
+}

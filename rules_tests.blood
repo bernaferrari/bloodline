@@ -1,0 +1,88 @@
+namespace lizard
+
+test "maintenance editor requires a reviewed action, restores the draft on cancel and never writes from read-only" {
+    let a = orbit_demo()
+    a.form = .Settings
+    a.config = .Some(lizard.core.RepositorySettings {})
+    a.read_only = false
+    a.act(.Rules(.Open(.Ignore)))
+    assert a.pending is .Some(job) && job.task is .RuleBook { kind:.Ignore,.. }
+    a.pending = .None
+    let book = lizard.core.RuleBook { root:"/example",kind:.Ignore,stamp:"original",creating:false,original:"build/\n",lines:["build/"] }
+    a.accept(Reply { ticket:a.ticket,outcome:.RuleBook(book.clone()) })
+    a.act(.Rules(.Append("*.log")))
+    a.act(.Rules(.Change(0,"dist/")))
+    a.act(.Rules(.Review))
+    assert !a.writing && a.pending is .Some(preview) && preview.task is .Prepare { action:.Run(r),.. } && r.op==.Rules(.Ignore) && r.id=="original" && r.value=="dist/\n*.log\n"
+    a.act(.Cancel)
+    assert a.rules is .Some(draft) && draft.lines.len()==2
+    a.act(.Cancel)
+    assert a.rules.is_none() && a.form==.Settings
+    a.read_only = true
+    a.rules = .Some(book.clone())
+    a.act(.Rules(.Remove(0)))
+    a.act(.Rules(.Review))
+    assert a.rules is .Some(unchanged) && unchanged.lines.len()==1 && a.pending.is_none()
+    a.rules = .None
+    a.hook = .Some(lizard.core.HookFile { root:"/example",event:"pre-push",stamp:"v1",parked:false,toggle:true,text:"script" })
+    a.act(.ToggleHook)
+    assert a.pending.is_none()
+    a.read_only = false
+    a.act(.ToggleHook)
+    assert !a.writing && a.pending is .Some(review) && review.task is .Prepare { action:.Run(change),.. } && change.op==.Hook(false) && change.id=="v1"
+}
+
+test "maintenance LFS pattern editor uses extension rules and leaves unrelated attributes alone" {
+    let a = orbit_demo()
+    a.form = .Settings
+    a.config = .Some(lizard.core.RepositorySettings {})
+    a.read_only = false
+    a.rules = .Some(lizard.core.RuleBook { root:"/example",kind:.Track,stamp:"v1",creating:false,original:"",lines:["other text","*.mov filter=lfs diff=lfs merge=lfs -text"] })
+    a.act(.Rules(.Untrack(0)))
+    a.act(.Rules(.Pattern("*.zip other")))
+    a.act(.Rules(.Track))
+    assert a.pending.is_none()
+    a.act(.Rules(.Untrack(1)))
+    assert a.pending is .Some(review) && review.task is .Prepare { action:.Run(change),.. } && change.op==.Rules(.Untrack) && change.value=="*.mov"
+    a.act(.Cancel)
+    a.act(.Rules(.Pattern("video/**/*.mov")))
+    a.act(.Rules(.Track))
+    assert a.pending is .Some(track) && track.task is .Prepare { action:.Run(request),.. } && request.op==.Rules(.Track) && request.value=="video/**/*.mov"
+}
+
+test "maintenance editors render their review controls and hide mutations in read-only mode" {
+    let a = orbit_demo()
+    a.inspecting = true
+    a.form = .Settings
+    a.config = .Some(lizard.core.RepositorySettings {})
+    a.read_only = false
+    let scene = ui.Scene.open<Msg>(4096,1180.0,760.0)
+    let sh = ui.FakeShell {}
+    let detail = ui.key("root").child("app").child("body").child("detail")
+    let book = lizard.core.RuleBook { root:"/example",kind:.Ignore,stamp:"v1",creating:true,original:"",lines:["dist/"] }
+    a.rules = .Some(book.clone())
+    scene.invalidate()
+    let _ = scene.step_with(a,mut sh,ui.OutlineText {},draw)
+    let panel = detail.child("rules")
+    assert scene.rect_of(panel.child("controls").child("review")).is_some()
+    book.kind = .Track
+    book.draft = "*.mp4"
+    a.rules = .Some(book.clone())
+    scene.invalidate()
+    let _ = scene.step_with(a,mut sh,ui.OutlineText {},draw)
+    assert scene.rect_of(panel.child("controls").child("track")).is_some()
+    a.read_only = true
+    scene.invalidate()
+    let _ = scene.step_with(a,mut sh,ui.OutlineText {},draw)
+    assert scene.rect_of(panel.child("controls").child("track")).is_none()
+    a.rules = .None
+    a.hook = .Some(lizard.core.HookFile { root:"/example",event:"pre-commit",text:"do not run",stamp:"v1",parked:false,toggle:true })
+    scene.invalidate()
+    let _ = scene.step_with(a,mut sh,ui.OutlineText {},draw)
+    let hook = detail.child("hook-reader")
+    assert scene.rect_of(hook.child("source").child("line0")).is_some() && scene.rect_of(hook.child("toggle")).is_none()
+    a.read_only = false
+    scene.invalidate()
+    let _ = scene.step_with(a,mut sh,ui.OutlineText {},draw)
+    assert scene.rect_of(hook.child("toggle")).is_some()
+}

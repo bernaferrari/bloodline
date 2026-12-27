@@ -1,0 +1,137 @@
+namespace lizard
+
+@derive(Copy, Eq) pub enum AssistStage { Setup, Brief, Answer }
+@derive(Eq) pub enum AssistAction { Message, Review, ReviewCommit(str), Setup, Kind(bool), Address(str), Model(str), Key(str), Allow, Forget, Send, Pick(u64), Use, Copy }
+pub struct AssistPanel {
+    stage: AssistStage = .Setup, purpose: Option<lizard.core.Purpose> = .None
+    local: bool = false, address: str = "", model: str = ""
+    // Lives only while it is typed. Saving hands it to the system store.
+    key: str = ""
+    brief: Option<lizard.core.Brief> = .None, asking: bool = false
+    advice: lizard.core.Advice = lizard.core.Advice {}, cursor: u64 = 0
+}
+
+pub fn App.assist_ready(a: App) -> bool { !a.read_only && a.workspace.provider.ready() }
+pub fn App.writes_message(a: App) -> bool { a.assist.purpose is .Some(p) && p is .Message { .. } }
+
+priv fn App.open_assist(mut a: App, move purpose: Option<lizard.core.Purpose>) {
+    if a.read_only || !a.can_open_sheet() { return }
+    a.form = .None
+    a.show_sheet(.Assist)
+    let p = a.workspace.provider
+    a.assist = AssistPanel { purpose,local: p.local,address: p.address.clone(),model: p.model.clone() }
+    if a.assist.purpose.is_some() && a.assist_ready() { a.read_brief() }
+}
+// Reads the change on this computer. Sending is a separate press.
+priv fn App.read_brief(mut a: App) {
+    let .Some(purpose) = a.assist.purpose.clone() else { return }
+    a.assist.stage = .Brief
+    a.assist.brief = .None
+    a.queue(.Brief { root: a.repo.root.clone(),purpose })
+}
+
+pub fn App.assist_action(mut a: App, move action: AssistAction) {
+    if a.read_only { return }
+    match action.clone() {
+        .Message => { if a.quick_commit() { a.open_assist(.Some(.Message { amend: a.message.amend })) }; return }
+        .ReviewCommit(id) => { a.open_assist(.Some(.Commit(id.clone()))); return }
+        .Review => {
+            let what: lizard.core.Purpose = if a.page == .Changes { .Changes } else if a.target is .Some(.Pair { base,tip }) { .Pair { base: base.clone(),tip: tip.clone() } } else { .Commit(a.oid()) }
+            if what is .Commit(id) && id == "" { return }
+            a.open_assist(.Some(move what))
+            return
+        }
+        .Setup => {
+            if a.sheet == .Assist { a.assist.stage = .Setup; a.sheet_problem = "" } else { a.open_assist(.None) }
+            return
+        }
+        _ => {}
+    }
+    if a.sheet != .Assist { return }
+    a.sheet_problem = ""
+    match action {
+        .Kind(local) => if a.assist.stage == .Setup && a.assist.local != local {
+            a.assist.local = local
+            a.assist.address = if local { "http://localhost:11434" } else { "" }
+        }
+        .Address(text) => a.assist.address = text.clone()
+        .Model(text) => a.assist.model = text.clone()
+        .Key(text) => a.assist.key = text.clone()
+        .Allow => if a.assist.stage == .Setup { a.allow_provider() }
+        .Forget => if a.workspace.provider.keyed != "" { a.queue(.ForgetKey(a.workspace.provider.keyed.clone())) }
+        .Send => if a.assist.stage == .Brief && !a.assist.asking && a.assist_ready() && a.assist.brief is .Some(b) {
+            a.assist.asking = true
+            a.transport = true
+            a.queue(.Ask { provider: a.workspace.provider.clone(),text: b.text.clone(),message: a.writes_message() })
+        }
+        .Pick(i) => if i < a.assist.advice.messages.len() { a.assist.cursor = i }
+        .Use => a.use_advice()
+        .Copy => if a.assist.stage == .Answer { a.copy = a.advice_text() }
+        _ => {}
+    }
+}
+
+priv fn App.allow_provider(mut a: App) {
+    let p = lizard.core.provider(a.assist.local,a.assist.address,a.assist.model)
+    let why = p.problem()
+    if why != "" { a.sheet_problem = why; return }
+    if p.model == "" { a.sheet_problem = "Enter the name of a model."; return }
+    p.keyed = a.workspace.provider.keyed.clone()
+    p.allowed = p.identity()
+    let key = a.assist.key.trim()
+    if !p.local && key != "" {
+        if !lizard.core.usable_key(key) { a.sheet_problem = "Paste the whole API key."; return }
+        a.queue(.KeepKey { provider: p,key })
+        return
+    }
+    if !p.local && p.keyed != p.host() { a.sheet_problem = "Enter the API key for this provider."; return }
+    a.keep_provider(move p)
+}
+pub fn App.keep_provider(mut a: App, move p: lizard.core.Provider) {
+    a.assist.key = ""
+    a.assist.address = p.address.clone()
+    a.workspace.provider = move p
+    a.dirty = true
+    if a.assist.purpose.is_some() { a.read_brief() } else { a.close_sheet(); a.notice = "AI provider saved" }
+}
+pub fn App.forget_provider_key(mut a: App) {
+    a.workspace.provider.keyed = ""
+    a.assist.key = ""
+    a.dirty = true
+}
+pub fn App.accept_brief(mut a: App, move b: lizard.core.Brief) { if a.sheet == .Assist && a.assist.stage == .Brief { a.assist.brief = .Some(move b) } }
+pub fn App.accept_advice(mut a: App, move advice: lizard.core.Advice) {
+    if a.sheet != .Assist { return }
+    a.assist.asking = false
+    a.assist.advice = move advice
+    a.assist.cursor = 0
+    a.assist.stage = .Answer
+}
+// The text only fills the fields. Committing stays a separate step.
+priv fn App.use_advice(mut a: App) {
+    let list = a.assist.advice.messages
+    if a.assist.stage != .Answer || a.assist.cursor >= list.len() { return }
+    let lines = list[a.assist.cursor].replace("\r\n","\n").split("\n")
+    let body = ""
+    for i in 1..lines.len() { body.push(lines[i]); body.push("\n") }
+    a.close_sheet()
+    a.message.subject = lines[0].trim()
+    a.message.body = body.trim()
+    a.description_open = a.message.body != ""
+    a.save_branch_draft()
+    a.dirty = true
+}
+pub fn App.advice_text(a: App) -> str {
+    let r = a.assist.advice
+    if a.writes_message() { return if a.assist.cursor < r.messages.len() { r.messages[a.assist.cursor].clone() } else { "" } }
+    let out = "${r.summary}\n"
+    if !r.risks.is_empty() { out.push("\nRisks\n"); for x in r.risks { out.push("- $x\n") } }
+    if !r.suggestions.is_empty() { out.push("\nSuggestions\n"); for x in r.suggestions { out.push("- $x\n") } }
+    if !r.tests.is_empty() { out.push("\nTests\n"); for x in r.tests { out.push("- $x\n") } }
+    out
+}
+pub fn App.step_assist(mut a: App, down: bool) {
+    let n = a.assist.advice.messages.len()
+    if a.assist.stage != .Answer || n == 0 { return }
+    a.assist.cursor = if down { std.num.min(n-1,a.assist.cursor+1) } else { a.assist.cursor.saturating_sub(1) }
+}

@@ -1,0 +1,55 @@
+namespace lizard.git
+
+pub fn origins(root: str, query: lizard.core.OriginQuery) -> lizard.core.OriginPage needs { std.sys.Process,std.sys.Env,Interest } fails { Problem } {
+    if !valid_oid(query.id) || query.path == "" || query.path.contains("\x00") || query.skip>2147483546 {
+        fail Problem { message: "Select a file at a valid revision." }
+    }
+    let page = lizard.core.OriginPage { query: query.clone() }
+    if query.blame {
+        let data = run(root,["blame","--line-porcelain","-L","${query.skip+1},+101",query.id.clone(),"--",query.path.clone()])?
+        page.rows = line_origins(data,query.skip)?
+    } else {
+        // Git applies --skip before rename tracking, losing the older
+        // path. Replay the pinned prefix and keep only the requested page.
+        let data = run(root,["log","--follow","--no-ext-diff","--no-textconv","--no-show-signature","-z",
+            "--max-count=${query.skip+101}","--format=%H%x00%P%x00%an%x00%as%x00%s%x00",query.id.clone(),"--",query.path.clone()])?
+        let skip = query.skip
+        for c in move history(data)? {
+            if skip>0 { skip -= 1; continue }
+            if !valid_oid(c.id) { fail Problem { message: "Invalid file history identity." } }
+            page.rows.push(lizard.core.Origin { id: move c.id,author: move c.author,date: move c.date,subject: move c.subject })
+        }
+    }
+    page.more = page.rows.len()>100
+    if page.more { page.rows.truncate(100) }
+    move page
+}
+
+priv fn line_origins(data: str, skip: u64) -> Vec<lizard.core.Origin> fails { Problem } {
+    let bad = Problem { message: "Git returned an incomplete line origin." }
+    let rows: Vec<lizard.core.Origin> = []
+    let id = ""
+    let author = ""
+    let subject = ""
+    let original = 0u64
+    for line in data.lines() {
+        if id == "" {
+            let fields = line.split(" ")
+            if fields.len()<3 || !valid_oid(fields[0]) { fail bad }
+            original = std.num.parse_u64(fields[1]) ?? fail bad
+            let current = std.num.parse_u64(fields[2]) ?? fail bad
+            if original==0 || current != skip+rows.len()+1 { fail bad }
+            id = fields[0].clone()
+        } else if line.starts_with("author ") { author = line[7..line.len()].clone() }
+        else if line.starts_with("summary ") { subject = line[8..line.len()].clone() }
+        else if line.starts_with("\t") {
+            let number = skip+rows.len()+1
+            rows.push(lizard.core.Origin { id: id.clone(),author: author.clone(),subject: subject.clone(),line: number,original,code: line[1..line.len()].clone() })
+            id = ""
+            subject = ""
+            author = ""
+        }
+    }
+    if id != "" { fail bad }
+    move rows
+}

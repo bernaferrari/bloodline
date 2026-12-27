@@ -1,0 +1,48 @@
+namespace lizard
+
+// Display Git's current sequence. The write path always reads it again.
+priv fn paused_timeline(a: App, mut v: ui.View<Msg>, p: lizard.core.RebaseProgress, w: f32, h: f32) {
+    let rail = colors(a)
+    let n = p.upcoming.len()
+    let rows = std.num.min(n,std.num.max(1i64,((h-200.0)/52.0).to_i64()).to_u64())
+    v.col("paused",ui.Box { pad: ui.Insets.all(24.0),gap: 12.0 }) { mut v =>
+        v.row("path",ui.Box { gap: 12.0,align: .Center }) { mut v =>
+            let width = (w-148.0)*0.5
+            branch_name(mut v,"branch",p.branch,ACCENT,width)
+            txt(mut v,"onto","onto",13.0,DIM)
+            branch_name(mut v,"base",p.onto,GREEN,width)
+        }
+        rule(mut v,"top",false)
+        v.col("sequence",ui.Box {}) { mut v =>
+            for i in 0..rows+1 {
+                let current = i == 0
+                let item = if current { lizard.core.ReplayStep { id: a.repo.head.clone(),parent: "",subject: p.subject.clone() } } else { p.upcoming[i-1].clone() }
+                let ink = if current { GOLD } else if item.verb == .Drop { RED } else { rail.accent }
+                v.row_ix(i,ui.Box { h: .Fixed(52.0),align: .Center,gap: 12.0 }) { mut v =>
+                    v.canvas_static("rail",ui.Size { w: 20.0,h: 52.0 }) { mut c =>
+                        if !current { c.line(pt(10.0,0.0),pt(10.0,26.0),stroke(rail.dim,1.5)) }
+                        if i < rows { c.line(pt(10.0,26.0),pt(10.0,52.0),stroke(rail.dim,1.5)) }
+                        dot(mut c,10.0,26.0,if current { 8.0 } else { 5.5 },ink)
+                        dot(mut c,10.0,26.0,if current { 4.5 } else { 3.3 },rail.nav)
+                    }
+                    v.col("commit",ui.Box { gap: 4.0,w: .Fill }) { mut v =>
+                        v.text("subject",fit(mut v,item.subject,w-82.0,14.0,ui.FACE_MEDIUM),font(mut v,14.0,if item.verb == .Drop { DIM } else { INK },ui.FACE_MEDIUM))
+                        v.row("caption",ui.Box { gap: 9.0,align: .Center }) { mut v =>
+                            mono(mut v,"id",lizard.core.short(item.id),11.5,DIM)
+                            txt(mut v,"action",if current && a.repo.editing_step { "Edit stop" } else if current { "Paused here" } else { item.verb.word() },12.0,ink)
+                            if item.pause_after { txt(mut v,"stop","·   Pause after",12.0,GOLD) }
+                        }
+                    }
+                }
+            }
+        }
+        if a.repo.editing_step {
+            v.text_box("edit","Stage changed files and choose Amend, or continue unchanged.",.Fixed(w-48.0),.Hug,font(mut v,13.0,SOFT,ui.FACE_MEDIUM))
+        }
+        if n>rows { txt(mut v,"more","${n-rows} more in the remaining list",12.5,SOFT) }
+        else if n==0 {
+            let note = if p.step == p.total { "All steps are complete. Continue to finish the rebase." } else { "Review the remaining instructions in Git." }
+            v.text_box("note",note,.Fixed(w-48.0),.Hug,font(mut v,13.0,SOFT,ui.FACE_MEDIUM))
+        }
+    }
+}

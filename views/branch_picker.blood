@@ -1,0 +1,107 @@
+namespace lizard
+
+priv fn branch_trigger(mut v: ui.View<Msg>, key: str, name: str, ink: u32, width: f32) {
+    let style = ui.Style { radius: 7.0,bg: .Some(ui.Color.from_rgb(ink,0.12)),hover_bg: .Some(ui.Color.from_rgb(ink,0.22)),
+        color: .Some(color(ink)),font: ui.Font.sized(12.5,ui.FACE_SEMIBOLD) }
+    let label = fit(mut v,name,std.num.max(62.0f32,width),12.5,ui.FACE_SEMIBOLD)
+    label_button(mut v,key,"$label   ⌄",style,10.0,28.0,.BranchPicker(.Open))
+    v.describe(0,"Choose branch, currently $name")
+}
+
+priv fn branch_field_key() -> ui.Id {
+    ui.key("root").child("mask").child("center").child("middle").child("panel").child("filter")
+}
+
+priv fn branch_dialog(a: App, mut v: ui.View<Msg>) {
+    let p = a.picker
+    let head = if p.flow is .Some(role) {
+        match role { .Production => "Production branch", .Development => "Development branch", .Topic => "Branch to finish" }
+    } else if p.cherry { "Apply to branch" } else { "Compare with branch" }
+    backdrop(mut v)
+    let mask = v.style(ui.Style { overlay: true,blocks_input: true,bg: .Some(ui.Color.clear()) })
+    v.stack("mask",ui.Box { w: .Fill,h: .Fill,style: mask }) { mut v =>
+        v.rect("backdrop",ui.Box.fill())
+        v.on_click(.Cancel)
+        v.decorative()
+        v.col("center",ui.Box.fill()) { mut v =>
+            v.spacer("top",.Fixed(0.0),.Fill)
+            v.row("middle",ui.Box { h: .Hug }) { mut v =>
+                v.spacer("left",.Fill,.Fixed(0.0))
+                let panel = v.style(ui.Style { overlay: true,blocks_input: true,bg: .Some(color(PANEL)),radius: 14.0,fade_enter: true,enter_dy: 8.0,fade_exit: true,transition: .Curve(ui.motion.Spring { duration: 0.18,bounce: 0.0 }),
+                    border: .Some(color(LINE)),border_w: 1.0,shadow_blur: 48.0,shadow_dy: 18.0,shadow_alpha: 0.42 })
+                v.col("panel",ui.Box { w: .Fixed(508.0),h: .Hug,pad: ui.Insets.all(18.0),gap: 12.0,style: panel }) { mut v =>
+                    v.describe_dialog()
+                    v.key(.Escape,ui.Mods {},.Cancel)
+                    v.key(.Down,ui.Mods {},.BranchPicker(.Move(true)))
+                    v.key(.Up,ui.Mods {},.BranchPicker(.Move(false)))
+                    v.key(.Home,ui.Mods {},.BranchPicker(.Jump(.First)))
+                    v.key(.End,ui.Mods {},.BranchPicker(.Jump(.Last)))
+                    v.key(.PageUp,ui.Mods {},.BranchPicker(.Jump(.Prior)))
+                    v.key(.PageDown,ui.Mods {},.BranchPicker(.Jump(.Next)))
+                    if !a.stale && p.cursor<p.rows.len() && p.rows[p.cursor]<a.repo.refs.len() {
+                        let r = a.repo.refs[p.rows[p.cursor]]
+                        v.key(.Enter,ui.Mods {},.BranchPicker(.Select(p.cursor,full_ref(r),r.id.clone())))
+                    }
+                    v.row("title",ui.Box { align: .Center }) { mut v =>
+                        v.text("title",a.translate(head),font(mut v,17.0,INK,ui.FACE_SEMIBOLD))
+                        v.describe_heading()
+                        v.space()
+                        quiet(mut v,"cancel",a.translate("Cancel"),.Cancel)
+                    }
+                    let st = v.style(ui.Style { radius: 8.0,bg: .Some(color(BG)),border: .Some(color(ACCENT)),border_w: 1.0,
+                        color: .Some(color(if p.query == "" { DIM } else { INK })),caret_ink: .Some(color(ACCENT)),font: ui.Font.sized(14.0,ui.FACE_REGULAR),pad: ui.Insets.xy(12.0,7.0) })
+                    v.field("filter",a.translate("Find a branch or commit ID"),p.query,ui.FieldSpec { w: .Fill,h: .Fixed(38.0),style: st }) { move text => .BranchPicker(.Query(move text)) }
+                    list_keys(mut v,.BranchPicker(.Move(false)),.BranchPicker(.Move(true)))
+                    branch_results(a,mut v)
+                    rule(mut v,"rule",false)
+                    v.row("footer",ui.Box { align: .Center,gap: 10.0 }) { mut v =>
+                        if a.stale {
+                            txt(mut v,"stale",a.translate("Branch tips changed. Close and refresh."),12.0,GOLD)
+                            return
+                        }
+                        let count = p.rows.len()
+                        txt(mut v,"count",if count==1 { a.translate("1 branch") } else { "$count ${a.translate("branches")}" },12.0,DIM)
+                        v.space()
+                        txt(mut v,"nav",a.translate("↑ ↓  Navigate"),12.0,SOFT)
+                        txt(mut v,"select",a.translate("↵  Select"),12.0,SOFT)
+                    }
+                }
+                v.spacer("right",.Fill,.Fixed(0.0))
+            }
+            v.spacer("bottom",.Fixed(0.0),.Fill)
+        }
+    }
+}
+
+priv fn branch_results(a: App, mut v: ui.View<Msg>) {
+    let p = a.picker
+    if p.rows.is_empty() {
+        v.col("empty",ui.Box { h: .Fixed(p.room()),align: .Center,justify: .Center }) { mut v =>
+            txt(mut v,"tip",a.translate("No matching branches"),13.5,SOFT)
+        }
+        return
+    }
+    let at = visible(p.rows.len(),p.offset,p.room(),48.0)
+    v.list("branches",ui.Box { h: .Fixed(p.room()) },at) { mut v =>
+        for pos in at.first..at.end {
+            if p.rows[pos]>=a.repo.refs.len() { continue }
+            let r = a.repo.refs[p.rows[pos]]
+            let checked = full_ref(r)==p.selected
+            let remote = r.kind==.Remote
+            let current = !remote && r.name==a.repo.branch
+            let ink = if remote { GREEN } else { ACCENT }
+            v.row_ix(pos,ui.Box { h: .Fixed(48.0),align: .Center,gap: 11.0,pad: ui.Insets.xy(12.0,0.0),style: clickable(mut v,pos==p.cursor,8.0) }) { mut v =>
+                if !a.stale { v.on_click(.BranchPicker(.Select(pos,full_ref(r),r.id.clone()))) }
+                if std.os.target_os()==1 { v.icon_styled("symbol",if remote { "cloud" } else { "arrow.triangle.branch" },ui.Size { w: 15.0,h: 15.0 },ui.IconSpec {},font(mut v,14.0,ink,ui.FACE_MEDIUM)) }
+                txt(mut v,"name",fit(mut v,r.name,261.0,13.5,ui.FACE_MEDIUM),13.5,INK)
+                if current { badge(mut v,"here",a.translate("Current"),GREEN) }
+                else if remote { badge(mut v,"remote",a.translate("Remote"),GREEN) }
+                v.space()
+                mono(mut v,"id",lizard.core.short(r.id),11.5,SOFT)
+                txt(mut v,"tick",if checked { "✓" } else { "  " },14.0,ACCENT)
+            }
+            v.describe(if pos==p.cursor { ui.SELECTED } else { 0u8 },"${a.translate("Choose")} ${r.name}   ${lizard.core.short(r.id)}")
+        }
+    }
+    wheel(mut v,.BranchPicker,p.offset,p.rows.len().to_f32()*48.0-p.room())
+}

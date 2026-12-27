@@ -1,0 +1,46 @@
+namespace lizard.git
+
+// One batched read per visible window. An empty field precedes every
+// object ID. With rename expansion off, each stat has exactly one path.
+pub fn impact(root: str, ids: Vec<str>) -> Vec<lizard.core.Impact> needs { std.sys.Env, std.sys.Process, Interest } fails { Problem } {
+    if ids.is_empty() || ids.len() > lizard.core.SPAN { return [] }
+    let args: Vec<str> = ["log","--no-walk=unsorted","--no-ext-diff","--no-textconv","--no-renames","--root","--diff-merges=first-parent","--numstat","-z","--format=%x00%H"]
+    for id in ids {
+        if !valid_oid(id) { fail Problem { message: "Invalid commit ID." } }
+        args.push(id.clone())
+    }
+    args.push("--")
+    parse_impact(run(root,args)?,ids)?
+}
+
+priv fn parse_impact(data: str, ids: Vec<str>) -> Vec<lizard.core.Impact> fails { Problem } {
+    let out: Vec<lizard.core.Impact> = []
+    let header = false
+    for field in data.split("\x00") {
+        if field == "" { header = true; continue }
+        if header {
+            if !ids.contains(field) { fail Problem { message: "Unexpected change summary." } }
+            out.push(lizard.core.Impact { id: field.clone() })
+            header = false
+            continue
+        }
+        let parts = field.split("\t")
+        if parts.len() < 3 || out.is_empty() { fail Problem { message: "Invalid numstat." } }
+        let i = out.len()-1
+        if parts[0].trim() == "-" && parts[1] == "-" { out[i].binary += 1; continue }
+        let added: Option<u64> = try std.num.parse_u64(parts[0].trim())
+        let .Some(add) = added else { fail Problem { message: "Invalid additions." } }
+        let deleted: Option<u64> = try std.num.parse_u64(parts[1])
+        let .Some(del) = deleted else { fail Problem { message: "Invalid deletions." } }
+        out[i].added += add
+        out[i].removed += del
+    }
+    move out
+}
+
+test "impact separates NUL records from tabs newlines binaries and empty commits" {
+    let stats = parse_impact("\x00a\x00\n13\t4\tfile\nname\tmore\x00-\t-\tbin\x00\x00b\x00",["a","b"])?
+    assert stats.len() == 2 && stats[0].added == 13 && stats[0].removed == 4 && stats[0].binary == 1
+    assert stats[1].added == 0 && stats[1].removed == 0
+}
+

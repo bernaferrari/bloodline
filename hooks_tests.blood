@@ -1,0 +1,19 @@
+namespace lizard
+
+test "hook inspection shows hook status and scope in read-only settings" {
+    let a = orbit_demo()
+    a.inspecting = true
+    a.form = .Settings
+    a.config = .Some(lizard.core.RepositorySettings { hooks: lizard.core.HookInventory {
+        entries: [lizard.core.Hook { event: "pre-commit",state: .Executable },
+            lizard.core.Hook { event: "post-merge",label: "review",state: .Inactive }],samples: 1
+    } })
+    let scene = ui.Scene.open<Msg>(4096,1180.0,760.0)
+    let sh = ui.FakeShell {}
+    let _ = scene.step_with(a,mut sh,ui.OutlineText {},draw)
+    let path = dialog_key().child("settings").child("prefs").child("hooks")
+    let .Some(status) = scene.rect_of(path.index(0).child("status").child("name")) else { assert false; return }
+    let .Some(label) = scene.rect_of(path.index(1).child("name").child("label")) else { assert false; return }
+    let .Some(note) = scene.rect_of(path.child("policy")) else { assert false; return }
+    assert label.y > status.y && note.y > label.y && status.x > label.x
+}

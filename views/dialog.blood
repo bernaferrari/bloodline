@@ -1,0 +1,170 @@
+namespace lizard
+
+// Everything that asks one thing opens here, over a workspace that stays as
+// it was. Work that needs room, such as Sync or a merge, keeps its own pane.
+pub fn App.modal_form(a: App) -> bool {
+    if a.home || a.repo.root == "" || a.editor.is_some() { return false }
+    match a.form {
+        .Operation => a.op != .Pick
+        .Settings => a.hook.is_none() && a.rules.is_none() && a.lfs.inventory.is_none()
+        .Branch | .Tag | .Shortcuts | .Account => true
+        _ => false
+    }
+}
+
+pub fn App.asks(a: App, p: lizard.core.Plan) -> bool {
+    if a.home || a.editor.is_some() || a.page == .Activity { return false }
+    if p.projection.is_some() || p.pick.is_some() || p.ticket.is_some() || p.landing.is_some() || p.action is .Lines { .. } { return false }
+    if p.action is .Run(r) && (r.op.is_module() || r.op.is_hook() || r.op is .Lfs(_)) { return false }
+    a.form == .None || a.form == .Branch || a.form == .Tag || (a.form == .Operation && a.op != .Pick)
+}
+
+pub fn App.modal(a: App) -> bool {
+    if a.plan is .Some(p) { a.asks(p) } else { a.modal_form() }
+}
+
+priv fn dialog_key() -> ui.Id { ui.key("root").child("dialog").child("detail") }
+
+// The dim is a sibling of the dialog, never its parent. A layer that fades in
+// from nothing cannot hold focus on its first frame, and typing would be lost.
+// Every overlay shares this node, so one dialog can follow another without a blink.
+priv fn backdrop(mut v: ui.View<Msg>) {
+    let dim = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x04060d,0.46)),overlay: true,fade_enter: true,fade_exit: true,
+        transition: .Curve(ui.motion.Spring { duration: 0.16,bounce: 0.0 }) })
+    v.rect("dim",ui.Box { w: .Fill,h: .Fill,style: dim })
+}
+
+// One frame for every dialog: a light dim, a card that settles into place
+// and a fade on the way out.
+priv fn dialog_frame(mut v: ui.View<Msg>, key: str, w: f32, h: Option<f32>, move close: Msg, body: |mut ui.View<Msg>| -> ()) {
+    let wide = std.num.min(w,v.width()-48.0)
+    let tall = h ?? 0.0
+    let size: ui.Sizing = if h.is_some() { .Fixed(std.num.min(tall,v.height()-72.0)) } else { .Hug }
+    backdrop(mut v)
+    let veil = v.style(ui.Style { bg: .Some(ui.Color.clear()),overlay: true,blocks_input: true })
+    v.row(key,ui.Box { w: .Fill,h: .Fill,align: .Center,justify: .Center,style: veil }) { mut v =>
+        v.on_click(move close)
+        let card = v.style(ui.Style { bg: .Some(color(PANEL)),border: .Some(color(LINE)),border_w: 1.0,radius: 14.0,clip_children: true,
+            overlay: true,blocks_input: true,shadow_blur: 48.0,shadow_dy: 18.0,shadow_alpha: 0.42,fade_enter: true,enter_dy: 8.0,fade_exit: true,
+            transition: .Curve(ui.motion.Spring { duration: 0.18,bounce: 0.0 }) })
+        v.col("detail",ui.Box { w: .Fixed(wide),h: size,style: card }) { mut v =>
+            v.describe_dialog()
+            body(mut v)
+        }
+    }
+}
+
+priv fn dialog_view(a: App, mut v: ui.View<Msg>) {
+    if a.plan is .Some(p) {
+        let long = a.preview.lines.len() > 1
+        let w = if long { 720.0f32 } else { 500.0f32 }
+        let room = std.num.min(w,v.width()-48.0)
+        dialog_frame(mut v,"dialog",w,.None,.Cancel) { mut v => bindings(a,mut v); confirm_view(a,mut v,p,room) }
+        return
+    }
+    match a.form {
+        .Settings => dialog_frame(mut v,"dialog",640.0,.Some(680.0),.Cancel) { mut v => bindings(a,mut v); settings(a,mut v,640.0) }
+        .Shortcuts => dialog_frame(mut v,"dialog",600.0,.Some(600.0),.Cancel) { mut v => bindings(a,mut v); shortcuts_view(a,mut v,600.0) }
+        .Account => dialog_frame(mut v,"dialog",440.0,.None,.Cancel) { mut v => bindings(a,mut v); account_dialog(a,mut v,440.0) }
+        _ => dialog_frame(mut v,"dialog",480.0,.None,.Cancel) { mut v => bindings(a,mut v); ask_view(a,mut v,480.0) }
+    }
+}
+
+priv fn dialog_head(mut v: ui.View<Msg>, symbol: str, ink: u32, title: str, note: str, w: f32) {
+    v.row("head",ui.Box { gap: 13.0,align: .Start }) { mut v =>
+        if std.os.target_os() == 1 {
+            let tile = v.style(ui.Style { radius: 9.0,bg: .Some(ui.Color.from_rgb(ink,0.13)) })
+            v.row("tile",ui.Box { w: .Fixed(36.0),h: .Fixed(36.0),align: .Center,justify: .Center,style: tile }) { mut v => icon(mut v,"icon",symbol,15.0,ink) }
+        }
+        let room = w-44.0-(if std.os.target_os() == 1 { 49.0f32 } else { 0.0f32 })
+        v.col("words",ui.Box { w: .Fixed(room),gap: 4.0 }) { mut v =>
+            v.text_box("title",title,.Fixed(room),.Hug,font(mut v,16.0,INK,ui.FACE_SEMIBOLD))
+            v.describe_heading()
+            if note != "" { v.text_box("note",note,.Fixed(room),.Hug,font(mut v,13.0,SOFT,ui.FACE_REGULAR)) }
+        }
+    }
+}
+
+// One name or value, then what Git will do with it.
+priv fn ask_view(a: App, mut v: ui.View<Msg>, w: f32) {
+    let (title,symbol) = match a.form { .Branch => (a.translate("Create branch"),"arrow.triangle.branch"), .Tag => (a.translate("Create tag"),"tag"), _ => (a.translate(a.op.title()),"terminal") }
+    let note = if a.form != .Operation && a.selected < a.rows.len() {
+        let c = a.repo.commits[a.rows[a.selected]]
+        "${a.translate("At")} ${lizard.core.short(c.id)}   ${fit(mut v,c.subject,w-190.0,13.0,ui.FACE_REGULAR)}"
+    } else { "" }
+    v.col("summary",ui.Box { h: .Hug,gap: 16.0,pad: ui.Insets.all(22.0) }) { mut v =>
+        dialog_head(mut v,symbol,ACCENT,title,note,w)
+        field(mut v,"draft",if a.form == .Operation { a.op.hint() } else { a.translate("Name") },a.draft,false)
+        v.row("controls",ui.Box { gap: 8.0,align: .Center }) { mut v =>
+            v.space()
+            button(mut v,"cancel",a.translate("Cancel"),.Cancel,false)
+            button(mut v,"plan",if a.form == .Operation { a.translate("Review…") } else { title.clone() },.Prepare,true)
+        }
+    }
+}
+
+priv fn risky(p: lizard.core.Plan) -> bool {
+    p.action is .Discard { .. } || (p.action is .Run(r) && (r.op==.RemoveModule || r.op==.DiscardFile || r.op==.DiscardAll || r.op==.HardReset || r.op==.ForceDeleteBranch || r.op==.DeleteRemote || r.op==.Drop || (r.op==.Push && r.options is .Push { force_with_lease: true })))
+}
+
+priv fn plan_note(p: lizard.core.Plan) -> str {
+    if p.action is .Discard { .. } { return "The lines below leave your file. This can’t be undone." }
+    let .Run(r) = p.action else { return "" }
+    match r.op {
+        .DeleteBranch => "Only the name goes. The commits stay in the branch that already has them."
+        .ForceDeleteBranch => "Commits that only this branch has will no longer be listed."
+        .DeleteRemote => "The branch is deleted on the server, for everyone."
+        .HardReset => "The branch moves here and your uncommitted edits are replaced."
+        .DiscardFile | .DiscardAll => "Your uncommitted edits are deleted. This can’t be undone."
+        _ => ""
+    }
+}
+
+priv fn confirm_view(a: App, mut v: ui.View<Msg>, p: lizard.core.Plan, w: f32) {
+    let danger = risky(p)
+    let title = plan_title(a,p)
+    v.col("summary",ui.Box { h: .Hug,gap: 14.0,pad: ui.Insets.all(22.0) }) { mut v =>
+        dialog_head(mut v,if danger { "exclamationmark.triangle" } else { "checkmark.circle" },if danger { RED } else { ACCENT },review_title(p,title),a.translate(plan_note(p)),w)
+        mono(mut v,"command",fit(mut v,p.command,w-46.0,12.0,ui.FACE_MONO),12.0,DIM)
+        let n = std.num.min(a.preview.lines.len(),400u64)
+        if n > 1 {
+            let st = v.style(ui.Style { radius: 9.0,bg: .Some(color(BG)),border: .Some(color(LINE)),border_w: 1.0,clip_children: true })
+            let h = std.num.min(n.to_f32()*20.0+12.0,std.num.min(300.0f32,v.height()*0.42))
+            v.scroll("preview",ui.Box { h: .Fixed(h),pad: ui.Insets.xy(0.0,5.0),style: st }) { mut v =>
+                for i in 0..n {
+                    let line = a.preview.lines[i]
+                    let ink = match line.tone { .Added => GREEN, .Removed => RED, .File => INK, .Hunk | .Note => DIM, .Code => SOFT }
+                    let bg = match line.tone { .Added => DIFF_ADD, .Removed => DIFF_DEL, _ => BG }
+                    v.row_ix(i,ui.Box { h: .Fixed(20.0),align: .Center,pad: ui.Insets.xy(11.0,0.0),style: surface(mut v,bg) }) { mut v =>
+                        mono(mut v,"text",fit(mut v,line.text.replace("\t","    "),w-74.0,12.0,ui.FACE_MONO),12.0,ink)
+                    }
+                }
+            }
+        }
+        v.row("confirm",ui.Box { gap: 8.0,align: .Center }) { mut v =>
+            if a.preview.limited || a.preview.lines.len() > n { txt(mut v,"truncated",a.translate("Preview shortened"),11.5,GOLD) }
+            else if !a.read_only && !danger { txt(mut v,"note",a.translate("Git hooks may run"),11.5,DIM) }
+            v.space()
+            button(mut v,"cancel",a.translate("Cancel"),.Cancel,false)
+            if a.read_only { badge(mut v,"readonly",a.translate("Preview only"),GOLD) }
+            else if a.trusted_dir != p.dir { button(mut v,"trust",a.translate("Trust this checkout"),.Trust,true) }
+            else if danger { danger_button(mut v,"apply",title,.Apply) }
+            else { button(mut v,"apply",title,.Apply,true) }
+        }
+    }
+}
+
+// What the detail pane shows while a dialog is over it: the same selection.
+priv fn quiet_detail(a: App, mut v: ui.View<Msg>, w: f32) {
+    let h = a.body_height(v.height())+a.terminal_height(v.height())
+    if a.page == .Activity { activity(a,mut v); return }
+    if a.target.is_none() || a.browsing || a.detail != "" || a.files { return }
+    let header = if a.target is .Some(.File { side,.. }) && side != .Conflict { 50.0f32 } else if a.target is .Some(.Commit(_)) { 102.0f32 } else { 137.0f32 }
+    v.col("summary",ui.Box { h: .Fixed(header),pad: ui.Insets.xy(16.0,if header == 50.0 { 9.0 } else { 12.0 }),gap: 8.0,style: surface(mut v,BG) }) { mut v => summary(a,mut v,w) }
+    rule(mut v,"split",false)
+    if (a.media.picture.is_some() || a.media.before.is_some()) && !a.media.clear { photographs(a,mut v,w,h-header); return }
+    patch_header(a,mut v,w)
+    rule(mut v,"hairline",false)
+    if a.split && !a.patch.plain && !a.patch.lines.is_empty() { split_view(a,mut v,w,h-header-48.0) }
+    else { patch_view(a,mut v,w,h-header-48.0) }
+}

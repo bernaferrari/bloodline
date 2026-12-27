@@ -1,0 +1,24 @@
+namespace lizard.core
+
+@derive(Copy,Eq) pub enum HookState { Executable, Configured, Inactive, Unchecked }
+pub struct Hook { event: str, state: HookState, label: str = "", parked: bool = false }
+@derive(Copy,Eq) pub enum HookSource { Installed, Sample, Template }
+pub struct HookChoice { event: str, source: HookSource }
+pub struct HookFile { source: HookSource = .Installed, root: str, event: str, text: str, stamp: str, parked: bool, toggle: bool }
+pub struct HookInventory {
+    location: str = "Shared Git directory · hooks"
+    directory: str = "", standard: bool = false
+    note: str = ""
+    samples: u64 = 0
+    incomplete: bool = false
+    entries: Vec<Hook> = []
+    choices: Vec<HookChoice> = []
+}
+
+pub fn HookFile.operation(file: HookFile) -> Operation {
+    match file.source { .Template => .CreateSample, .Sample => .EnableSample, .Installed => .Hook(file.parked) }
+}
+
+pub fn Operation.is_hook(op: Operation) -> bool {
+    op is .Hook(_) || op == .CreateSample || op == .EnableSample
+}

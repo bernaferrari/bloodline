@@ -1,0 +1,158 @@
+namespace lizard
+
+test "branch drag and keyboard rebase editor lead to preview only" {
+    let a = orbit_demo()
+    a.read_only = false
+    a.repo.head = "m"
+    a.repo.branch = "main"
+    a.repo.refs = [lizard.core.Ref { kind: .Local,id: "m",name: "main" },lizard.core.Ref { kind: .Local,id: "a",name: "topic" }]
+    a.repo.commits[2].label = "topic"
+    let scene = ui.Scene.open<Msg>(4096,1440.0,860.0)
+    let sh = ui.FakeShell {}
+    let _ = scene.step_with(a,mut sh,ui.OutlineText {},draw)
+    let .Some(list) = scene.rect_of(ui.key("root").child("app").child("body").child("listing").child("timeline").child("list")) else { assert false; return }
+    let x = list.x+134.0
+    let y = list.y+a.row_height()*0.5
+    let other = y+a.row_height()*2.0
+    scene.input_with(mut a,.Down { x,y: other },draw,update)
+    scene.input_with(mut a,.Move { x,y },draw,update)
+    scene.input_with(mut a,.Up { x,y },draw,update)
+    assert a.form == .Integration && a.studio.peer == 1 && a.studio.choice == 0
+    let _ = scene.step_with(a,mut sh,ui.OutlineText {},draw)
+    scene.input_with(mut a,.Key { key: .Escape,mods: ui.Mods {} },draw,update)
+    assert a.form == .None && a.pending.is_none()
+    let _ = scene.step_with(a,mut sh,ui.OutlineText {},draw)
+    scene.input_with(mut a,.Key { key: .Char { ch: 'i' },mods: ui.Mods { cmd: true,shift: true } },draw,update)
+    assert a.form == .Integration
+    let _ = scene.step_with(a,mut sh,ui.OutlineText {},draw)
+    scene.input_with(mut a,.Key { key: .Right,mods: ui.Mods {} },draw,update)
+    assert a.studio.choice == 1
+    scene.input_with(mut a,.Key { key: .Char { ch: 'e' },mods: ui.Mods {} },draw,update)
+    assert a.pending is .Some(job) && job.task is .Replay { reference: "refs/heads/topic", .. }
+    a.pending = .None
+    a.accept(Reply { ticket: a.ticket,outcome: .Replay([
+        lizard.core.ReplayStep { id: "x",parent: "base",subject: "One" },
+        lizard.core.ReplayStep { id: "m",parent: "x",subject: "Two" }
+    ]) })
+    // The replay list arrived from the worker outside the input pump.
+    scene.invalidate()
+    let _ = scene.step_with(a,mut sh,ui.OutlineText {},draw)
+    scene.input_with(mut a,.Key { key: .Down,mods: ui.Mods { shift: true } },draw,update)
+    assert a.studio.editing && !a.locked
+    assert a.studio.cursor == 1
+    assert a.studio.steps[1].id == "x"
+    let _ = scene.step_with(a,mut sh,ui.OutlineText {},draw)
+    scene.input_with(mut a,.Key { key: .Char { ch: 'f' },mods: ui.Mods {} },draw,update)
+    assert a.studio.steps[1].verb == .Fixup
+    scene.input_with(mut a,.Key { key: .Enter,mods: ui.Mods {} },draw,update)
+    assert a.pending is .Some(job) && job.task is .Prepare { action: .Run(req), .. } && req.steps == a.studio.steps
+    assert !a.writing
+}
+
+test "directional integration requires a reviewed switch and invalidates moved graph rows" {
+    let a = orbit_demo()
+    a.read_only = false
+    a.repo.head = "m"
+    a.repo.branch = "main"
+    a.repo.refs = [lizard.core.Ref { kind: .Local,id: "m",name: "main" },lizard.core.Ref { kind: .Local,id: "a",name: "topic" }]
+    a.repo.commits[2].label = "topic"
+    a.act(.Join(.Drop(2,0)))
+    let (dest,from) = a.pair(false)
+    assert dest.name == "main" && from.name == "topic"
+    a.act(.Join(.Choice(1)))
+    let (checkout,onto) = a.pair(true)
+    assert checkout.name == "topic" && onto.name == "main"
+    a.act(.Join(.Preview))
+    assert a.pending is .Some(job) && job.task is .Prepare { action: .Run(r),.. } && r.op == .Switch && r.value == "topic" && r.id == "a"
+    a.act(.Cancel)
+    a.accept(Reply { ticket: a.ticket,outcome: .Observed("moved") })
+    assert a.pending is .Some(job) && job.task is .Live(_)
+    let next = a.repo.clone()
+    next.refs.swap(0,1)
+    next.refs[0].id = "changed"
+    a.pending = .None
+    a.accept(Reply { ticket: a.ticket,outcome: .Live(move next) })
+    let (now,other) = a.pair(true)
+    assert a.form == .Integration && now.id == "changed" && other.name == "main" && !a.writing && a.plan.is_none()
+}
+
+test "Now and After show real history and compare outcomes without a write" {
+    let a = orbit_demo()
+    a.repo.head = "m"
+    a.repo.branch = "main"
+    a.repo.refs = [lizard.core.Ref { kind: .Local,id: "x",name: "topic" }]
+    a.act(.Join(.Open))
+    let shape = lizard.core.Projection { rebase: false,local: 3,incoming: 1,conflict: false }
+    let plan = lizard.core.Plan { root: "/example",head: "m",branch: "main",projection: .Some(shape),
+        action: .Run(lizard.core.Request { op: .Merge,reference: "refs/heads/topic",id: "x" }),
+        index: "",preview: "",command: "merge" }
+    a.accept(Reply { ticket: a.ticket,outcome: .Prepared { plan,patch: lizard.core.Patch {} } })
+    assert a.studio.after && a.repo.commits.len() == 5
+    assert a.studio.future.commits.len() == 6 && a.studio.future.commits[0].parents == ["m","x"]
+    let scene = ui.Scene.open<Msg>(4096,1440.0,860.0)
+    let sh = ui.FakeShell {}
+    let _ = scene.step_with(a,mut sh,ui.OutlineText {},draw)
+    scene.input_with(mut a,.Key { key: .Space, mods: ui.Mods {} },draw,update)
+    assert !a.studio.after && a.plan.is_some()
+    a.act(.Alternative)
+    assert a.plan.is_none() && !a.writing
+    assert a.pending is .Some(job) && job.task is .Prepare { action: .Run(r),.. } && r.op == .Rebase && r.id == "x"
+}
+
+test "branch comparison links real and proposed rows and ignores stale peers" {
+    let a = orbit_demo()
+    a.repo.head = "a"
+    a.repo.branch = "main"
+    let left = lizard.core.Ref { kind: .Local,id: "a",name: "main" }
+    let right = lizard.core.Ref { kind: .Local,id: "b",name: "topic" }
+    a.repo.refs = [left.clone(),right.clone(),lizard.core.Ref { kind: .Local,id: "x",name: "extra" }]
+    a.act(.Join(.Open))
+    a.compare_branches()
+    assert a.pending is .Some(job) && job.task is .Branches { .. } && !a.locked && !a.busy
+    a.pending = .None
+    let trees = lizard.core.branches(left,right,[a.repo.commits[2].clone()],[a.repo.commits[3].clone()],a.repo.commits[4],false,[1,1])
+    let reply = Outcome.Branches { data: trees.clone(),left: full_ref(left),right: full_ref(right),directed: false }
+    a.accept(Reply { ticket: a.ticket,outcome: move reply })
+    let scene = ui.Scene.open<Msg>(4096,1020.0,620.0)
+    let sh = ui.FakeShell {}
+    let _ = scene.step_with(a,mut sh,ui.OutlineText {},draw)
+    let cards = ui.key("root").child("app").child("body").child("studio").child("sheet").child("strategies")
+    let .Some(r) = scene.rect_of(cards.child("rebase").child("tree").index(0)) else { assert false; return }
+    let x = r.x+88.0
+    let y = r.y+18.0
+    scene.input_with(mut a,.Down { x,y },draw,update)
+    scene.input_with(mut a,.Up { x,y },draw,update)
+    assert a.studio.choice == 1 && a.studio.pin == "a" && a.pending.is_none() && a.plan.is_none()
+    a.act(.Join(.Branch(2)))
+    a.accept(Reply { ticket: a.ticket,outcome: .Branches { data: move trees,left: full_ref(left),right: full_ref(right),directed: false } })
+    assert a.studio.trees.left == "" && a.studio.pin == "" && !a.writing
+}
+
+test "inspect files keeps review immutable and excludes metadata from the diff" {
+    let a = orbit_demo()
+    a.repo.head = "m"
+    a.repo.branch = "main"
+    a.repo.refs = [lizard.core.Ref { kind: .Local,id: "x",name: "topic" }]
+    a.act(.Join(.Open))
+    a.act(.ComposeJoin)
+    a.act(.JoinSubject("Combine weather data"))
+    a.act(.InspectResult(0))
+    assert a.pending is .Some(job) && job.task is .Prepare { action: .Run(r),.. } && r.join_message == "Combine weather data"
+    a.pending = .None
+    let diff = "diff --git a/a b/a\n@@ -1 +1 @@\n-old\n+new\ndiff --git a/b b/b\n@@ -1 +1 @@\n-old\n+added\n"
+    let shape = lizard.core.Projection { rebase: false,local: 3,incoming: 1,patch_bytes: diff.len() }
+    let plan = lizard.core.Plan { root: "/example",head: "m",branch: "main",projection: .Some(shape),
+        action: .Run(lizard.core.Request { op: .Merge,reference: "refs/heads/topic",id: "x" }),
+        index: "",preview: "Manual recovery only\ndiff --git a/not-a-file b/not-a-file\n$diff",command: "merge" }
+    let patch = plan.review_patch()
+    assert patch.files.len()==2 && patch.files[1].name=="b"
+    a.accept(Reply { ticket: a.ticket,outcome: .Prepared { plan: plan.clone(),patch: move patch } })
+    assert a.files && !a.writing
+    a.act(.File(1))
+    assert a.file == 1 && !a.files && a.patch_offset>0
+    let before = a.split
+    a.act(.Split)
+    a.act(.ShowCommand)
+    assert a.split != before && a.detail.contains("Manual recovery only") && !a.detail.contains("+added")
+    assert a.plan is .Some(kept) && kept.preview == plan.preview && a.pending.is_none()
+}

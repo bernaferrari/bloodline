@@ -1,0 +1,180 @@
+namespace lizard.git
+
+test "hook inspection distinguishes file modes and configured events without invoking commands" {
+    provide { std.sys.Host,Always } {
+        std.r#test.with_temp_dir("inspect-hooks") { root =>
+            let head = seed(root)?
+            let _ = run(root,["config","core.hooksPath","./local hooks"])?
+            let folder = "$root/local hooks"
+            std.sys.Fs.create_dir(folder)?
+            {
+                let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str("$folder/pre-commit"),.ReadWriteCreateNew,448u32)?
+                defer std.sys.Fs.close_quiet(move fd)
+                std.sys.Fs.write_all(fd,"#!/bin/sh\ntouch unexpected-run\n")?
+            }
+            std.sys.write_text("$folder/commit-msg","disabled hook\n")?
+            std.sys.write_text("$folder/post-merge.sample","inactive\n")?
+            std.sys.write_text("$folder/custom","unexpected name\n")?
+            let _ = run(root,["config","hook.policy.event","pre-push"])?
+            let _ = run(root,["config","hook.policy.command","touch secret-command"])?
+            let _ = run(root,["config","hook.review.event","post-commit"])?
+            let _ = run(root,["config","hook.review.command","touch secret-command"])?
+            let _ = run(root,["config","hook.review.enabled","false"])?
+            let hooks = repository_settings(root)?.hooks
+            assert hooks.entries.len() == 4 && hooks.samples == 1 && hooks.note == ""
+            assert hooks.location.contains("local hooks")
+            assert hooks.entries[0].event == "pre-commit" && hooks.entries[1].event == "commit-msg"
+            if std.os.target_os()!=2 { assert hooks.entries[0].state == .Executable && hooks.entries[1].state == .Inactive }
+            assert hooks.entries[2].label == "policy" && hooks.entries[2].event == "pre-push" && hooks.entries[2].state == .Configured
+            assert hooks.entries[3].label == "review" && hooks.entries[3].state == .Inactive
+            assert line(root,["rev-parse","HEAD"])? == head
+            assert !std.sys.Fs.exists("$root/unexpected-run")? && !std.sys.Fs.exists("$root/secret-command")?
+        }?
+    }
+}
+
+test "hook inspection skips external paths and symlinks and handles disabled hook files" {
+    provide { std.sys.Host,Always } {
+        std.r#test.with_temp_dir("hook-safety") { root =>
+            let _ = seed(root)?
+            assert repository_settings(root)?.hooks.location.contains("disabled")
+            for path in ["/outside/secret-location","../outside","~/hooks"] {
+                let _ = run(root,["config","core.hooksPath",path.clone()])?
+                let info = repository_settings(root)?.hooks
+                assert info.entries.is_empty() && info.note != "" && !info.location.contains("secret-location")
+            }
+            if std.os.target_os()!=2 {
+                std.sys.Fs.create_dir("$root/real")?
+                std.sys.Fs.symlink("$root/a","$root/real/pre-push")?
+                std.sys.Fs.symlink("$root/real","$root/alias")?
+                let _ = run(root,["config","core.hooksPath","alias"])?
+                let skipped = repository_settings(root)?.hooks
+                assert skipped.entries.is_empty() && skipped.note != ""
+                let _ = run(root,["config","core.hooksPath","real"])?
+                let result = repository_settings(root)?.hooks
+                assert result.entries.len() == 1 && result.entries[0].state == .Unchecked
+            }
+        }?
+    }
+}
+
+test "hook inspection uses the shared Git directory and honors worktree overrides" {
+    provide { std.sys.Host,Always } {
+        std.r#test.with_temp_dir("hook-worktree") { root =>
+            let head = seed(root)?
+            let linked = "$root/other"
+            let _ = run(root,["worktree","add","-b","other",linked.clone(),head.clone()])?
+            let _ = run(root,["config","--unset","core.hooksPath"])?
+            let (common,_) = locations(root)?
+            if !std.sys.Fs.exists("$common/hooks")? { std.sys.Fs.create_dir("$common/hooks")? }
+            std.sys.write_text("$common/hooks/pre-commit","fixture\n")?
+            let shared = repository_settings(linked)?.hooks
+            assert shared.entries.len() == 1 && shared.entries[0].event == "pre-commit"
+            let _ = run(root,["config","extensions.worktreeConfig","true"])?
+            let _ = run(linked,["config","--worktree","core.hooksPath","custom"])?
+            std.sys.Fs.create_dir("$linked/custom")?
+            std.sys.write_text("$linked/custom/pre-rebase","fixture")?
+            let other = repository_settings(linked)?.hooks
+            assert other.entries.len() == 1 && other.entries[0].event == "pre-rebase"
+            assert repository_settings(root)?.hooks.entries[0].event == "pre-commit"
+        }?
+    }
+}
+
+test "maintenance local hook review checks content, collisions and mode before reversible toggle" {
+    if std.os.target_os()==2 { return }
+    provide { std.sys.Host,Always } {
+        std.r#test.with_temp_dir("hook-review") { root =>
+            let head = seed(root)?
+            let _ = run(root,["config","--unset","core.hooksPath"])?
+            let (common,_) = locations(root)?
+            let dir = "$common/hooks"
+            std.sys.Fs.make_dir_all(dir)?
+            let path = "$dir/pre-commit"
+            {
+                let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path),.ReadWriteCreateNew,448u32)?
+                defer std.sys.Fs.close_quiet(move fd)
+                std.sys.Fs.write_all(fd,"#!/bin/sh\ntouch not-executed\n")?
+            }
+            let file = hook_file(root,"pre-commit")?
+            assert file.toggle && !file.parked && (try hook_file(root,"../config")).is_err()
+            let request = lizard.core.Request { op:.Hook(false),value:"pre-commit",id:file.stamp.clone() }
+            let plan1 = plan(root,head,"main",.Run(request.clone()))?
+            assert !plan1.command.contains("not-executed") && plan1.preview.contains("not-executed")
+            assert (try execute(plan1,true)).is_err()
+            std.sys.write_text("$path.bloodline-disabled","keep")?
+            assert (try execute(plan1,false)).is_err()
+            assert std.sys.Fs.read_text("$path.bloodline-disabled")?=="keep"
+            std.sys.Fs.remove("$path.bloodline-disabled")?
+            let _ = execute(plan1,false)?
+            let saved = hook_file(root,"pre-commit")?
+            assert saved.parked && saved.toggle && saved.text==file.text && !std.sys.Fs.exists(path)?
+            request.op = .Hook(true)
+            request.id = saved.stamp.clone()
+            let restore = plan(root,head,"main",.Run(request.clone()))?
+            let _ = execute(restore,false)?
+            assert hook_file(root,"pre-commit")?.text==file.text && !std.sys.Fs.exists("$root/not-executed")?
+            let seen = hook_file(root,"pre-commit")?
+            request.id = seen.stamp.clone()
+            request.op = .Hook(false)
+            let step = plan(root,head,"main",.Run(request.clone()))?
+            std.sys.write_text(path,"changed")?
+            assert (try execute(step,false)).is_err()
+        }?
+    }
+}
+
+test "hook templates and samples require separate reviews and never replace or execute scripts" {
+    if std.os.target_os()==2 { return }
+    provide { std.sys.Host,Always } {
+        std.r#test.with_temp_dir("hook-templates") { root =>
+            let head = seed(root)?
+            let _ = run(root,["config","--unset","core.hooksPath"])?
+            let (common,_) = locations(root)?
+            std.sys.Fs.make_dir_all("$common/hooks")?
+            let path = "$common/hooks/post-commit"
+            let sample = "$path.sample"
+            if std.sys.Fs.exists(sample)? { std.sys.Fs.remove(sample)? }
+            let draft = hook_file(root,"post-commit")?
+            assert draft.operation()==.CreateSample && draft.toggle && draft.text.contains("exit 0")
+            let request = lizard.core.Request { op:.CreateSample,value:"post-commit" }
+            let create = plan(root,head,"main",.Run(request.clone()))?
+            assert create.preview.contains(draft.text) && !std.sys.Fs.exists(sample)?
+            assert (try execute(create,true)).is_err()
+            std.sys.write_text(sample,"preserve me")?
+            assert (try execute(create,false)).is_err() && std.sys.Fs.read_text(sample)?=="preserve me"
+            std.sys.Fs.remove(sample)?
+            let _ = execute(create,false)?
+            assert std.sys.Fs.read_text(sample)?==draft.text && std.sys.Fs.lstat(sample)?.mode & 73u16==0
+            assert !std.sys.Fs.exists(path)? && (try execute(create,false)).is_err()
+            let proposed = hook_file(root,"post-commit")?
+            assert proposed.operation()==.EnableSample && proposed.toggle
+            request.op = .EnableSample
+            request.id = proposed.stamp.clone()
+            let stale = plan(root,head,"main",.Run(request.clone()))?
+            let body = "#!/bin/sh\ntouch unexpected-run\n"
+            std.sys.write_text(sample,body)?
+            assert (try execute(stale,false)).is_err() && !std.sys.Fs.exists(path)?
+            request.id = hook_file(root,"post-commit")?.stamp.clone()
+            let enable = plan(root,head,"main",.Run(request.clone()))?
+            assert enable.preview.contains(body) && !enable.command.contains("unexpected-run")
+            std.sys.write_text("$path.bloodline-disabled","parked")?
+            assert (try execute(enable,false)).is_err()
+            std.sys.Fs.remove("$path.bloodline-disabled")?
+            std.sys.write_text(path,"existing hook")?
+            assert (try execute(enable,false)).is_err() && std.sys.Fs.read_text(path)?=="existing hook"
+            std.sys.Fs.remove(path)?
+            let _ = execute(enable,false)?
+            assert std.sys.Fs.read_text(path)?==body && std.sys.Fs.read_text(sample)?==body
+            assert std.sys.Fs.lstat(path)?.nlink==1 && std.sys.Fs.lstat(path)?.mode & 64u16!=0
+            assert !std.sys.Fs.exists("$root/unexpected-run")?
+            std.sys.Fs.remove(path)?
+            std.sys.Fs.remove(sample)?
+            std.sys.Fs.symlink("$root/a",sample)?
+            assert (try hook_file(root,"post-commit")).is_err() && (try execute(create,false)).is_err()
+            let _ = run(root,["config","core.hooksPath","./other"])?
+            std.sys.Fs.create_dir("$root/other")?
+            assert (try hook_file(root,"post-commit")).is_err() && (try execute(enable,false)).is_err()
+        }?
+    }
+}

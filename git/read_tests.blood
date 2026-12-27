@@ -1,0 +1,196 @@
+namespace lizard.git
+
+test "real repository lifecycle, stale preview, literal paths and read-only mode" {
+    provide { std.sys.Host, lizard.git.Always } {
+        std.r#test.with_temp_dir("lizard") { root =>
+            let _ = run(root, ["init", "-b", "main"])?
+            let _ = run(root, ["config", "user.name", "Lizard Test"])?
+            let _ = run(root, ["config", "user.email", "test@example.invalid"])?
+            let _ = run(root, ["config", "commit.gpgSign", "false"])?
+            let _ = run(root, ["config", "core.hooksPath", "/dev/null"])?
+            let name = ":(glob)*.txt"
+            let path = std.path.join(root, name)
+            std.sys.write_text(path, "first\n")?
+            std.sys.write_text(std.path.join(root, "other.txt"), "other\n")?
+            let s = load(root, "", 10)?
+            assert s.head == "" && s.changes.len() == 2
+            let p = plan(root, "", "main", .Stage(name.clone()))?
+            assert (try execute(p, true)).is_err()
+            std.sys.write_text(path, "second\n")?
+            assert (try execute(p, false)).is_err()
+            let _ = execute(plan(root, "", "main", .Stage(name.clone()))?, false)?
+            assert load(root, "", 10)?.count(.Index) == 1
+            let _ = execute(plan(root, "", "main", .Unstage(name.clone()))?, false)?
+            assert load(root, "", 10)?.count(.Index) == 0
+            let _ = execute(plan(root, "", "main", .Stage(name.clone()))?, false)?
+            let _ = execute(plan(root, "", "main", .Commit("First commit"))?, false)?
+            let after = load(root, "", 10)?
+            assert after.commits.len() == 1
+            assert review(root, .Commit(after.head.clone()))?.added == 1
+            let _ = execute(plan(root, after.head, "main", .Branch { name: "topic", id: after.head.clone() })?, false)?
+            let _ = execute(plan(root, after.head, "main", .Tag { name: "v1", id: after.head.clone() })?, false)?
+            assert load(root, "", 10)?.branch == "main"
+        }?
+    }
+}
+
+test "stage one hunk, reject stale unstage, reverse it and keep the worktree" {
+    provide { std.sys.Host, lizard.git.Always } {
+        std.r#test.with_temp_dir("lizard-hunks") { root =>
+            let _ = run(root, ["init", "-b", "main"])?
+            let _ = run(root, ["config", "core.hooksPath", "/dev/null"])?
+            let path = std.path.join(root, "two areas.txt")
+            let body = "1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n11\n12\n13\n14\n15\n"
+            std.sys.write_text(path, "first\n${body}last\n")?
+            let _ = run(root, ["add", "--", "two areas.txt"])?
+            let _ = run(root, ["-c", "user.name=Lizard", "-c", "user.email=test@example.invalid", "commit", "--no-gpg-sign", "-m", "Base"])?
+            let head = line(root, ["rev-parse", "HEAD"])?
+            let edited = "changed first\n${body}changed last\n"
+            std.sys.write_text(path, edited)?
+            let work = review(root, .File { side: .Work, path: "two areas.txt" })?
+            assert work.hunks.len() == 2
+            let stage = plan(root, head, "main", .Hunk { path: "two areas.txt", reverse: false, part: work.hunks[1].clone() })?
+            let _ = execute(stage, false)?
+            let staged = review(root, .File { side: .Index, path: "two areas.txt" })?
+            assert staged.hunks.len() == 1 && staged.hunks[0].contains("+changed last") && !staged.hunks[0].contains("+changed first")
+            let reverse = plan(root, head, "main", .Hunk { path: "two areas.txt", reverse: true, part: staged.hunks[0].clone() })?
+            let _ = execute(reverse, false)?
+            assert (try execute(reverse, false)).is_err()
+            assert run(root, ["diff", "--cached"])?.is_empty()
+            assert std.sys.Fs.read_text(path)? == edited
+        }?
+    }
+}
+
+test "line staging preserves CRLF and leaves other lines unstaged" {
+    provide { std.sys.Host, Always } {
+        std.r#test.with_temp_dir("line") { root =>
+            let _ = seed(root)?
+            std.sys.write_text("$root/a", "first\nsecond\r\nthird\r\n")?
+            let work = review(root, .File { side: .Work, path: "a" })?
+            apply_to(root, .Line { path: "a", reverse: false, part: work.hunks[0].clone(), old: 0, new: 2 })?
+            assert run(root, ["show", ":a"])? == "first\nsecond\r\n"
+            let staged = review(root, .File { side: .Index, path: "a" })?
+            apply_to(root, .Line { path: "a", reverse: true, part: staged.hunks[0].clone(), old: 0, new: 2 })?
+            assert run(root, ["show", ":a"])? == "first\n"
+            assert std.sys.Fs.read_text("$root/a")? == "first\nsecond\r\nthird\r\n"
+        }?
+    }
+}
+
+test "multi-file review is atomic for stale input and undo preserves working files" {
+    provide { std.sys.Host, Always } {
+        std.r#test.with_temp_dir("batch") { root =>
+            let head = seed(root)?
+            std.sys.write_text("$root/a", "second\n")?
+            std.sys.write_text("$root/b", "new\n")?
+            std.sys.write_text("$root/c", "omit\n")?
+            let batch = lizard.core.Action.Batch { paths: ["a", "b"], reverse: false }
+            let p = plan(root, head, "main", batch)?
+            std.sys.write_text("$root/b", "other\n")?
+            assert (try execute(p, false)).is_err()
+            assert load(root, "", 2)?.count(.Index) == 0
+            apply_to(root, batch)?
+            let staged = load(root, "", 2)?
+            assert staged.count(.Index) == 2 && staged.count(.New) == 1
+            apply_to(root, .Recover(false))?
+            assert load(root, "", 2)?.count(.Index) == 0
+            assert std.sys.Fs.read_text("$root/b")? == "other\n"
+        }?
+    }
+}
+
+test "author override, description, sign-off and amend can be undone" {
+    provide { std.sys.Host, Always } {
+        std.r#test.with_temp_dir("amend") { root =>
+            let head = seed(root)?
+            let draft = lizard.core.Draft { subject: "Revised", body: "Describe the decision", amend: true, signoff: true, author: "Ada <ada@example.invalid>" }
+            apply_to(root, .Record(draft))?
+            let c = load(root, "", 1)?.commits[0].clone()
+            assert c.author == "Ada" && c.subject == "Revised" && c.body.contains("Signed-off-by:") && c.body.contains("Describe the decision")
+            apply_to(root, .Recover(false))?
+            assert line(root, ["rev-parse", "HEAD"])? == head
+        }?
+    }
+}
+
+test "a rejecting hook leaves the staged snapshot available and the branch untouched" {
+    provide { std.sys.Host, Always } {
+        std.r#test.with_temp_dir("hook") { root =>
+            let head = seed(root)?
+            std.sys.write_text("$root/a", "revised\n")?
+            apply_to(root, .Stage("a"))?
+            let before = run(root, ["ls-files", "--stage", "-z"])?
+            let hooks = "$root/.git/hooks"
+            if !std.sys.Fs.exists(hooks)? { std.sys.Fs.create_dir(hooks)? }
+            {
+            let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str("$hooks/pre-commit"), .ReadWriteCreateNew, 448u32)?
+            defer std.sys.Fs.close_quiet(move fd)
+            std.sys.Fs.write_all(fd, "#!/bin/sh\nexit 1\n")?
+            }
+            let _ = run(root, ["config", "core.hooksPath", hooks.clone()])?
+            assert (try apply_to(root, .Record(lizard.core.Draft { subject: "draft" }))).is_err()
+            assert head == line(root, ["rev-parse", "HEAD"])?
+            assert before == run(root, ["ls-files", "--stage", "-z"])?
+            assert !load(root, "", 1)?.timeline.pending
+        }?
+    }
+}
+
+test "empty and binary files plus a literal rename round-trip through the index" {
+    provide { std.sys.Host, Always } {
+        std.r#test.with_temp_dir("staging") { root =>
+            let _ = seed(root)?
+            let _ = run(root, ["mv", "--", "a", "new name"])?
+            let _ = run(root, ["restore", "--staged", "--", "a", "new name"])?
+            std.sys.write_text("$root/empty", "")?
+            std.sys.write_text("$root/data", "a\x00b")?
+            apply_to(root, .Batch { paths: ["a", "new name", "empty", "data"], reverse: false })?
+            assert load(root, "", 1)?.count(.Index) == 4
+            apply_to(root, .Recover(false))?
+            assert run(root, ["diff", "--cached"])?.is_empty()
+            assert !std.sys.Fs.exists("$root/a")? && std.sys.Fs.read_text("$root/new name")? == "first\n"
+            assert std.sys.Fs.read_text("$root/data")? == "a\x00b" && std.sys.Fs.read_text("$root/empty")? == ""
+        }?
+    }
+}
+
+test "each branch reports its own distance from its upstream" {
+    provide { std.sys.Host,Always } {
+        std.r#test.with_temp_dir("distance") { root =>
+            let _ = seed(root)?
+            let _ = run(root,["branch","base"])?
+            let _ = run(root,["checkout","-b","work","--track","base"])?
+            let _ = run(root,["commit","--allow-empty","-m","one"])?
+            let _ = run(root,["commit","--allow-empty","-m","two"])?
+            let s = load(root,"",20)?
+            let seen = false
+            for r in s.refs { if r.kind == .Local && r.name == "work" { seen = r.ahead == 2 && r.behind == 0 && !r.gone } }
+            assert seen
+        }?
+    }
+}
+
+test "reading a repository never runs its filters, whatever scope or name they use" {
+    provide { std.sys.Host,Always } {
+        std.r#test.with_temp_dir("passive-filters") { root =>
+            let _ = seed(root)?
+            std.sys.write_text("$root/code.ts","one\n")?
+            std.sys.write_text("$root/.gitattributes","*.ts filter=quiet\n")?
+            let _ = run(root,["add","-A"])?
+            let _ = run(root,["commit","-m","files"])?
+            let _ = run(root,["config","extensions.worktreeConfig","true"])?
+            let _ = run(root,["config","--worktree","filter.quiet.clean","touch '$root/ran'; cat"])?
+            std.sys.write_text("$root/code.ts","two\n")?
+            let _ = run(root,["status","--porcelain"])?
+            assert run(root,["diff","--no-ext-diff"])?.contains("+two")
+            assert !(std.sys.Fs.exists("$root/ran")?)
+            // `-c key=value` splits at the first equals sign, so this driver
+            // cannot be switched off and must be refused.
+            let _ = run(root,["config","filter.a=b.clean","touch '$root/ran'; cat"])?
+            std.sys.write_text("$root/.gitattributes","*.ts filter=a=b\n")?
+            assert (try run(root,["status","--porcelain"])).is_err() && (try run(root,["diff"])).is_err()
+            assert !(std.sys.Fs.exists("$root/ran")?)
+        }?
+    }
+}

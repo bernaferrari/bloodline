@@ -1,0 +1,86 @@
+namespace lizard.git
+
+// Cherry-pick applies one delta relative to its parent, even if the two
+// branches diverged earlier. A root's baseline is the empty tree, whose
+// object ID depends on the repository's object format.
+priv fn pick_base(root: str, id: str, mainline: Option<lizard.core.Mainline> = .None) -> str needs { std.sys.Env, std.sys.Process, Interest } fails { Problem } {
+    let parents = line(root, ["show", "-s", "--format=%P", id.clone(), "--"])?
+    if mainline is .Some(choice) {
+        let ids = parents.split(" ")
+        let n = choice.number
+        if ids.len()<2 || n<1 || n>ids.len() || !valid_oid(choice.id) || ids[n-1] != choice.id {
+            fail Problem { message: "The mainline parent does not match this merge. Review the parent again." }
+        }
+        return choice.id.clone()
+    }
+    if parents == "" { return line(root, ["hash-object","-t","tree","--stdin"])? }
+    if !valid_oid(parents) { fail Problem { message: "A merge requires a verified mainline parent. Choose one in the cherry-pick preview." } }
+    parents.clone()
+}
+
+priv fn cherry_preview(root: str, head: str, branch: str, request: lizard.core.Request) -> (str,lizard.core.PickResult) needs { std.sys.Fs, std.sys.Env, std.sys.Process, Interest } fails { Problem } {
+    let id = request.id
+    let staged = request.options == .NoCommit
+    if !request.picks.is_empty() { return preview_picks(root,head,branch,request)? }
+    let source = checked_source(root)?
+    let base = pick_base(root,id,request.mainline)?
+    let subject = line(root, ["show","-s","--format=%s",id.clone(),"--"])?
+    try {
+        std.r#test.with_temp_dir("cherry-trial") { objects =>
+            let space = Scratch { objects: objects.clone(), source: source.clone() }
+            let result = trial(root,space,["merge-tree","--write-tree","--name-only","--no-messages","--merge-base=$base",head.clone(),id.clone()])?.lines()
+            if result.is_empty() || !valid_oid(result[0]) { fail Problem { message: "Git could not preview the cherry-pick." } }
+            let patch = trial(root,space,["diff","--no-ext-diff","--no-textconv","--binary",head.clone(),result[0].clone(),"--"])?
+            if patch == "" { fail Problem { message: "These changes are already present on $branch." } }
+            let note = if staged { "Stage changes on $branch without creating a commit." } else { "Copy one commit onto $branch. The original stays in place." }
+            if request.mainline is .Some(choice) {
+                note.push("\nMainline   Parent ${choice.number}   $base")
+                // A stopped single pick has no sequencer file recording -m.
+                // Do not start a conflict we cannot safely resume or abort.
+                if result.len()>1 {
+                    fail Problem { message: "Conflict expected in ${result[1]}. Use Git for this merge pick so you can manage its mainline during recovery." }
+                }
+            }
+            if result.len() > 1 {
+                // Git does not provide CHERRY_PICK_HEAD for --no-commit.
+                if staged { fail Problem { message: "Conflicts expected. Choose Create commit to keep Git’s continue and abort controls." } }
+                note.push("\nConflicts expected. Resolve these files in Changes before continuing.")
+                for i in 1..result.len() { note.push("\n  ${result[i]}") }
+            } else { note.push("\nNo conflicts predicted.") }
+            let source_row = lizard.core.PickSource { id: id.clone(),subject: subject.clone(),parent: base.clone() }
+            let pick = lizard.core.PickResult { sources: [source_row],patch_bytes: patch.len() }
+            for i in 1..result.len() { pick.conflicts.push(result[i].clone()) }
+            ("$note\n${lizard.core.short(id)}   $subject\nSource   $id\nDestination   $head\n$patch",move pick)
+        }?
+    } catch {
+        std.sys.IoError { .. } => fail Problem { message: "Cannot create a temporary object store." }
+        _ => ?
+    }
+}
+
+// Abort or continue only when the edited paths belong to this step.
+priv fn verify_pick(root: str, id: str) needs { std.sys.Env, std.sys.Process, Interest } fails { Problem } {
+    let base = pick_base(root,id)?
+    let affected = run(root,["diff","--no-ext-diff","--no-textconv","--no-renames","--name-only","-z",base,id.clone(),"--"])?.split("\x00")
+    for staged in [true,false] {
+        let args: Vec<str> = ["diff","--no-ext-diff","--no-textconv","--no-renames","--name-only","-z"]
+        if staged { args.push("--cached") }
+        args.push("--")
+        for path in run(root,args)?.split("\x00") {
+            if path != "" && !affected.contains(path) {
+                fail Problem { message: "Unrelated changes in $path. Preserve them outside the cherry-pick first." }
+            }
+        }
+    }
+}
+
+// Git uses MERGE_MSG for a resumed cherry-pick. Pin what the user
+// reviewed, even if the message is edited while the review stays open.
+priv fn cherry_message(dir: str) -> str needs { std.sys.Fs } fails { Problem } {
+    let path = std.path.join(dir,"MERGE_MSG")
+    let err = Problem { message: "Cannot verify the cherry-pick message." }
+    let info = std.sys.Fs.lstat(path) ?? fail err
+    if info.kind != .File || info.len > 1048576 || (std.sys.Fs.resolve(path) ?? "") != path { fail err }
+    let text = std.sys.Fs.read_text(path) ?? fail err
+    "Commit message\n$text\n"
+}

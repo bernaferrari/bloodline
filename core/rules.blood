@@ -1,0 +1,51 @@
+namespace lizard.core
+
+@derive(Copy,Eq) pub enum RuleKind { Ignore, Track, Untrack }
+
+pub fn RuleKind.file(k: RuleKind) -> str { if k==.Ignore { ".gitignore" } else { ".gitattributes" } }
+pub const LFS_ATTRIBUTES: str = " filter=lfs diff=lfs merge=lfs -text"
+
+pub struct RuleBook {
+    root: str, kind: RuleKind, stamp: str, original: str, creating: bool
+    lines: Vec<str> = [], draft: str = "", eol: str = "\n", final_break: bool = true
+}
+
+pub fn RuleBook.edited(book: RuleBook) -> str {
+    let text = ""
+    for i in 0..book.lines.len() {
+        text.push(book.lines[i])
+        if i+1<book.lines.len() || book.final_break { text.push(book.eol) }
+    }
+    text
+}
+
+// Restrict new rules to file extensions, optionally scoped by directories.
+// A rule must never be able to install another attribute or catch metadata.
+pub fn lfs_pattern(pattern: str) -> bool {
+    if pattern.len()>180 || pattern.contains("..") { return false }
+    let parts = pattern.split("/")
+    for i in 0..parts.len() {
+        let part = parts[i]
+        if i+1==parts.len() {
+            if !part.starts_with("*.") || part.len()<=2 || part.ends_with(".") { return false }
+            for reserved in ["*.gitattributes","*.gitignore","*.gitmodules","*.lfsconfig"] {
+                if std.text.lower(part)==reserved { return false }
+            }
+        } else {
+            if part=="**" { continue }
+            if part=="" || part.starts_with(".") || part.starts_with("-") || part.contains("*") { return false }
+        }
+        for j in 0..part.len() {
+            let c = part.byte(j)
+            if j==0 && c=='*' { continue }
+            if !(c>='0' && c<='9') && !(c>='A' && c<='Z') && !(c>='a' && c<='z') && c!='_' && c!='-' && c!='.' { return false }
+        }
+    }
+    true
+}
+
+pub fn tracked_pattern(line: str) -> str {
+    if !line.ends_with(LFS_ATTRIBUTES) { return "" }
+    let pattern = line[0..line.len()-LFS_ATTRIBUTES.len()]
+    if lfs_pattern(pattern) { pattern.clone() } else { "" }
+}

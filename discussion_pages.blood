@@ -1,0 +1,19 @@
+namespace lizard
+
+pub fn App.page_discussion(mut a: App,next: bool) {
+    if a.form!=.Reviews || a.busy || a.publishing.is_some() || a.composing || a.plan.is_some() { return }
+    let .Some(i)=a.pull else { return }
+    let .Some(items)=a.pulls else { return }
+    let .Some(current)=a.discussion else { return }
+    if i>=items.len() || items[i].number!=current.review.number || current.root!=a.repo.root || current.project!=a.repo.project { return }
+    if next && current.end()==current.posts.len() {
+        if current.stale || current.limited { return }
+        let .Some(cursor)=current.next else { return }
+        a.queue(.Discussion {root:a.repo.root.clone(),project:a.repo.project.clone(),number:current.review.number,saved:a.review_saved,cursor:cursor.clone()})
+        return
+    }
+    let .Some(data)=std.mem.replace(mut a.discussion,.None) else { return }
+    if next { data.offset=data.end() }
+    else if data.offset>=lizard.core.DISCUSSION_ROWS { data.offset-=lizard.core.DISCUSSION_ROWS }
+    a.discussion=.Some(move data)
+}

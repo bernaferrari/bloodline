@@ -1,0 +1,56 @@
+namespace lizard
+
+test "bookmark clicks stay in History, reveal filtered commits and unpin without opening" {
+    for keyboard in [false,true] {
+        let a = orbit_demo()
+        a.read_only = false
+        a.rebuild_nav()
+        let scene = ui.Scene.open<Msg>(4096,1120.0,660.0)
+        let sh = ui.FakeShell {}
+        let body = ui.key("root").child("app").child("body")
+        let _ = scene.step_with(a,mut sh,ui.OutlineText {},draw)
+        if keyboard {
+            scene.input_with(mut a,.Key { key: .Char { ch: 'p' },mods: ui.Mods { cmd: true,shift: true } },draw,update)
+        } else {
+            let row = body.child("listing").child("timeline").child("list").index(0).child("hash")
+            let .Some(button) = scene.rect_of(row.child("bookmark")) else { assert false; return }
+            scene.input_with(mut a,.Down { x: button.x+12.0,y: button.y+12.0 },draw,update)
+            scene.input_with(mut a,.Up { x: button.x+12.0,y: button.y+12.0 },draw,update)
+        }
+        assert a.overview() && a.pending.is_none() && a.dirty && a.workspace.pinned("/example","m")
+        assert a.nav[1] is .Bookmark(0)
+        a.act(.Search("author:Ali"))
+        assert a.oid() == "a"
+        let _ = scene.step_with(a,mut sh,ui.OutlineText {},draw)
+        let pin = body.child("nav").child("refs").index(1)
+        let .Some(link) = scene.rect_of(pin) else { assert false; return }
+        scene.input_with(mut a,.Down { x: link.x+20.0,y: link.y+12.0 },draw,update)
+        scene.input_with(mut a,.Up { x: link.x+20.0,y: link.y+12.0 },draw,update)
+        assert a.overview() && a.oid() == "m" && a.query == "" && a.rows.len() == 5
+        a.act(.Step(true))
+        let ticket = a.ticket
+        let _ = scene.step_with(a,mut sh,ui.OutlineText {},draw)
+        let .Some(icon) = scene.rect_of(pin.child("bookmark")) else { assert false; return }
+        scene.input_with(mut a,.Down { x: icon.x+12.0,y: icon.y+12.0 },draw,update)
+        scene.input_with(mut a,.Up { x: icon.x+12.0,y: icon.y+12.0 },draw,update)
+        assert a.workspace.bookmarks.is_empty() && a.oid() == "x" && a.ticket == ticket
+    }
+}
+
+test "bookmark actions ignore stale rows, other tabs and read-only sessions" {
+    let a = orbit_demo()
+    a.act(.Bookmark("/example","m",true))
+    assert a.workspace.bookmarks.is_empty()
+    a.read_only = false
+    a.act(.Bookmark("/example","x",true))
+    a.act(.Bookmark("/other","m",true))
+    assert a.workspace.bookmarks.is_empty()
+    let id = "abcdef0123456789abcdef0123456789abcdef01"
+    a.workspace.pin("/example",id,"Outside the graph")
+    a.act(.OpenBookmark("/other",id.clone()))
+    a.act(.OpenBookmark("/example","x"))
+    assert a.pending.is_none()
+    a.act(.OpenBookmark("/example",id.clone()))
+    assert a.pending is .Some(job) && job.task is .Load { root: "/example",id: oid, .. } && oid == id
+    assert !a.writing
+}

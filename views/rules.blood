@@ -1,0 +1,67 @@
+namespace lizard
+
+priv fn rule_panel(a: App,mut v: ui.View<Msg>,w: f32,b: lizard.core.RuleBook) {
+    let ignore = b.kind==.Ignore
+    let file = b.kind.file()
+    v.col("rules",ui.Box { h: .Fill,gap: 12.0,pad: ui.Insets.all(16.0) }) { mut v =>
+        v.row("title",ui.Box { align: .Center }) { mut v =>
+            headline(mut v,if ignore { "Ignore rules" } else { "LFS patterns" })
+            v.space()
+            quiet(mut v,"back","Back",.Cancel)
+        }
+        v.row("source",ui.Box { align: .Center,gap: 8.0 }) { mut v =>
+            mono(mut v,"file",file,12.0,ACCENT)
+            if b.creating { badge(mut v,"new","New file",GOLD) }
+            else if ignore && b.edited()!=b.original { badge(mut v,"changed","Edited",GOLD) }
+        }
+        if !ignore {
+            v.text_box("note","Review rules for future additions. Existing files stay unchanged. Converting or uploading content requires an LFS client.",.Fill,.Hug,font(mut v,12.5,SOFT,ui.FACE_REGULAR))
+        }
+        if !a.read_only {
+            v.row("examples",ui.Box { gap: 5.0,align: .Center }) { mut v =>
+                let examples: Vec<str> = if ignore { ["*.log","dist/","node_modules/",".DS_Store"] } else { ["*.psd","*.mov","*.zip","*.wav"] }
+                for i in 0..examples.len() {
+                    if w<410.0 && i>1 { break }
+                    let text = examples[i]
+                    quiet(mut v,"example$i",text,if ignore { .Rules(.Append(text.clone())) } else { .Rules(.Pattern(text.clone())) })
+                }
+            }
+            v.row("controls",ui.Box { align: .Center,gap: 7.0 }) { mut v =>
+                if ignore {
+                    button(mut v,"add","+ Line",.Rules(.Insert(b.lines.len())),false)
+                    if w>380.0 { quiet(mut v,"eol",if b.final_break { "✓ Final newline" } else { "Final newline" },.Rules(.Newline)) }
+                    v.space()
+                    if b.edited()!=b.original { button(mut v,"review","Review…",.Rules(.Review),true) }
+                } else {
+                    v.field("pattern","*.psd or assets/**/*.mov",b.draft,ui.FieldSpec { style: input_style(mut v, b.draft == "", BG),h: .Fixed(32.0) }) { move text => .Rules(.Pattern(move text)) }
+                    if lizard.core.lfs_pattern(b.draft) { button(mut v,"track","Track…",.Rules(.Track),true) }
+                }
+            }
+            if !ignore && b.draft!="" && !lizard.core.lfs_pattern(b.draft) { txt(mut v,"hint","Use an extension such as *.png",12.0,GOLD) }
+        }
+        rule(mut v,"start",false)
+        v.scroll("rules",ui.Box { h: .Fill,gap: 4.0 }) { mut v =>
+            if b.lines.is_empty() { txt(mut v,"empty","No rules in $file",12.5,DIM) }
+            for i in 0..b.lines.len() {
+                let line = b.lines[i]
+                v.row_ix(i,ui.Box { h: .Fixed(32.0),gap: 6.0,align: .Center }) { mut v =>
+                    v.text_box("number","${i+1}",.Fixed(25.0),.Hug,font(mut v,11.0,DIM,ui.FACE_MONO))
+                    if ignore && !a.read_only {
+                        v.field("line","Pattern",line,ui.FieldSpec { style: input_style(mut v, line == "", BG),h: .Fixed(31.0) }) { move text => .Rules(.Change(i,move text)) }
+                        quiet(mut v,"insert","+",.Rules(.Insert(i+1)))
+                        v.describe(0,"Insert a rule after line ${i+1}")
+                        quiet(mut v,"remove","−",.Rules(.Remove(i)))
+                        v.describe(0,"Remove line ${i+1}")
+                    } else {
+                        let pattern = if ignore { "" } else { lizard.core.tracked_pattern(line) }
+                        if pattern!="" {
+                            mono(mut v,"pattern",fit(mut v,pattern,w-192.0,12.5,ui.FACE_MONO),12.5,INK)
+                            v.space()
+                            if !a.read_only { quiet(mut v,"remove","Untrack…",.Rules(.Untrack(i))) }
+                        } else { mono(mut v,"line",fit(mut v,line,w-76.0,12.0,ui.FACE_MONO),12.0,SOFT) }
+                    }
+                }
+            }
+        }
+    }
+}

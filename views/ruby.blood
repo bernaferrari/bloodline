@@ -1,0 +1,110 @@
+namespace lizard
+
+// Four weeks, starting at the back left. Keep hit targets on the floor
+// plane so a tile can rise under the pointer without losing hover.
+priv const WEEK_STEP: f32 = 19.0
+priv const SKEW: f32 = 7.0
+priv const FIRST_DAY: u64 = 84
+
+priv fn ruby_calendar(a: App, mut v: ui.View<Msg>, width: f32) {
+    let g = a.repo.calendar
+    if g.days.len() != 112 { return }
+    let pitch = (width-4.0*SKEW)/7.0
+    v.col("ruby",ui.Box { h: .Fixed(RUBY_HEIGHT), gap: 5.0, pad: ui.Insets.xy(6.0,5.0) }) { mut v =>
+        let id = v.scope_id().child("plot").child("hits")
+        let total = 0u64
+        let peak = 1u64
+        let hot = 28u64
+        let active = 28u64
+        for i in 0..28u64 {
+            let day = g.days[FIRST_DAY+i]
+            total += day.count
+            peak = std.num.max(peak,day.count)
+            if a.query == "date:${day.date}" { active = i }
+            if v.is_hovered(id.child("week${i/7}").child("day${i%7}")) { hot = i }
+        }
+        let at = if hot < 28 { hot } else { active }
+        let count = if at < 28 { g.days[FIRST_DAY+at].count } else { total }
+        let period = if at < 28 { g.days[FIRST_DAY+at].date.clone() } else { a.translate("28 days") }
+        let unit = if count == 1 { "commit" } else { "commits" }
+        let interest = v.spring("interest",if hot < 28 { 1.0 } else { 0.0 },ui.motion.GLIDE)
+        let look = v.spring("look",if hot < 28 { (hot%7).to_f32()/3.0-1.0 } else { 0.0 },ui.motion.SWIFT)
+        v.row("caption",ui.Box { h: .Fixed(44.0), align: .Center, gap: 5.0 }) { mut v =>
+            let face = if std.os.target_os() == 1 { ui.FACE_USER } else { ui.FACE_MEDIUM }
+            let size = if count > 999 || (width < 160.0 && count > 99) { 20.0f32 } else { 27.0f32 }
+            v.text("total","$count",font(mut v,size,INK,face))
+            txt(mut v,"unit",a.translate(unit),12.0,SOFT)
+            v.space()
+            if count < 10000 && (width >= 160.0 || count < 100) { gecko(mut v,interest,look) }
+        }
+        v.stack("plot",ui.Box { w: .Fixed(width),h: .Fixed(90.0) }) { mut v =>
+            // A canvas holds 128 triangles. Two weeks use 14 × 6 = 84.
+            for band in 0..2u64 {
+                v.canvas_static("tiles$band",ui.Size { w: width, h: 90.0 }) { mut c =>
+                    for j in 0..14u64 {
+                        let i = band*14+j
+                        let row = (i/7).to_f32()
+                        let x = (4.0-row)*SKEW + (i%7).to_f32()*pitch + 1.0
+                        let y = 13.0+row*WEEK_STEP
+                        let value = std.f32.sqrt(g.days[FIRST_DAY+i].count.to_f32()/peak.to_f32())
+                        ruby_tile(mut c,x,y,pitch-2.0,value,i == hot,i == active)
+                    }
+                }
+                v.decorative()
+            }
+            v.col("hits",ui.Box { w: .Fill,h: .Fill,pad: ui.Insets { top: 7.0 } }) { mut v =>
+                for r in 0..4u64 {
+                    let left = (3.5-r.to_f32())*SKEW
+                    v.row("week$r",ui.Box { h: .Fixed(WEEK_STEP),pad: ui.Insets { left } }) { mut v =>
+                        for d in 0..7u64 {
+                            let day = g.days[FIRST_DAY+r*7+d]
+                            v.rect("day$d",ui.Box { w: .Fixed(pitch),h: .Fill })
+                            if day.count > 0 {
+                                v.on_click(.Day(day.date.clone()))
+                                let unit_name = if day.count == 1 { "commit" } else { "commits" }
+                                v.describe(if active == r*7+d { ui.SELECTED } else { 0u8 },"${day.date}, ${day.count} $unit_name")
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        v.row("range",ui.Box { h: .Fixed(16.0), align: .Center }) { mut v =>
+            txt(mut v,"period",period,11.5,if at < 28 { INK } else { DIM })
+            v.space()
+            if active < 28 { txt(mut v,"clear",a.translate("Clear"),11.5,ACCENT); v.on_click(.Day(g.days[FIRST_DAY+active].date.clone())) }
+            else if hot == 28 { txt(mut v,"end",g.days[111].date,11.5,DIM) }
+        }
+    }
+}
+
+priv fn facet(mut c: ui.canvas.Ctx, a: ui.canvas.Pt, b: ui.canvas.Pt, d: ui.canvas.Pt, e: ui.canvas.Pt, top: ui.Color, base: ui.Color) {
+    // Only the outside perimeter needs antialiasing. Blending both
+    // halves of the shared diagonal lets the background show through.
+    c.tri(a,b,d,top,top,base,ui.engine.TRI_SHARP_CA)
+    c.tri(a,d,e,top,base,base,ui.engine.TRI_SHARP_AB)
+}
+
+priv fn ruby_tile(mut c: ui.canvas.Ctx, x: f32, y: f32, w: f32, value: f32, hot: bool, active: bool) {
+    let lift = if value == 0.0 { 0.0f32 } else { 1.0+value*4.0 }
+    let level = y-lift-(if hot { 2.0f32 } else { 0.0f32 })
+    let top = if active { color(0xffc9b5) } else if hot { color(0xff7481) } else if value == 0.0 { color(0x382a30) } else { color(0x912339).mix_srgb(color(0xff4250),value) }
+    let front = if active { color(0xff786d) } else if value == 0.0 { color(0x23191e) } else { color(0x58081c).mix_srgb(color(0xb80726),value) }
+    let edge = if value == 0.0 { color(0x493239) } else { color(0xff6770) }
+    let a = pt(x,level)
+    let b = pt(x+w,level)
+    let d = pt(x+w-SKEW,level+13.0)
+    let e = pt(x-SKEW,level+13.0)
+    let base = pt(x-SKEW,y+16.0)
+    let right = pt(x+w-SKEW,y+16.0)
+    facet(mut c,b,d,right,pt(x+w,y+3.0),front,color(0x180810))
+    facet(mut c,e,d,right,base,front,if value == 0.0 { color(0x120b0f) } else { color(0x600619) })
+    facet(mut c,a,b,d,e,top,front)
+    c.line(e,d,ui.canvas.StrokeStyle { ink: edge,width: 0.85 })
+    if value > 0.0 {
+        c.line(a,b,ui.canvas.StrokeStyle { ink: ui.Color.from_rgb(0xffc6a4,0.7), width: 0.8 })
+        c.quad_bezier(pt(x+0.4,level+2.1),pt(x+w*0.35,level+4.0),pt(x+w*0.68,level+1.4),ui.canvas.StrokeStyle { ink: ui.Color.from_rgb(0xffb39b,0.27),width: 1.1 })
+        c.line(a,e,ui.canvas.StrokeStyle { ink: ui.Color.from_rgb(0xffb796,0.55),width: 0.8 })
+    }
+}
+

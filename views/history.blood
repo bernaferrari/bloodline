@@ -1,0 +1,258 @@
+namespace lizard
+
+priv fn history_row(a: App, mut v: ui.View<Msg>, index: u64, w: f32, active_columns: u64, guest: Option<Perch>) {
+    let i = a.rows[index]
+    let c = a.repo.commits[i]
+    let head = c.id == a.repo.head
+    let flat = a.repo.search != "" || a.query != "" || a.repo.columns == 0
+    let cols = if flat { 1u64 } else { active_columns }
+    let metrics = graph_metrics(a)
+    let rail_width = metrics.x(cols-1) + metrics.gutter
+    let width = w - rail_width - 20.0
+    graph_row(mut v, a, i, cols, c.parents.len() > 1, head, flat, index == a.selected, .None, guest)
+    if a.workspace.compact {
+        txt(mut v, "subject", fit(mut v, c.subject, width-92.0, 12.5, ui.FACE_MEDIUM), 12.5, if head { ACCENT } else { INK })
+        v.space()
+        mono(mut v, "id", "  ${lizard.core.short(c.id)}    ", 10.5, DIM)
+        return
+    }
+    v.col("text", ui.Box { w: .Fixed(width), gap: 4.0 }) { mut v =>
+        let title = fit(mut v, c.subject, width, 13.0, ui.FACE_MEDIUM)
+        txt(mut v, "subject", title, 13.0, INK)
+        v.row("by", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+            let tag = if head { a.repo.branch.clone() } else { c.label.clone() }
+            let show_tag = tag != "" && width > 268.0
+            if show_tag {
+                txt(mut v, "branch", fit(mut v, tag, 120.0, 11.0, ui.FACE_MEDIUM), 11.0, lane_ink(a.repo.lanes[i].color,colors(a)))
+            } else if head { txt(mut v, "head", "HEAD", 10.5, ACCENT) }
+            let tag_width = if show_tag { std.num.min(120.0f32, v.measure_text(tag, ui.Font.sized(11.0,ui.FACE_MEDIUM))) + 8.0 } else if head { 42.0f32 } else { 0.0f32 }
+            let name_width = width - tag_width - 90.0
+            txt(mut v, "name", fit(mut v, c.author, name_width, 11.5, ui.FACE_MEDIUM), 11.5, SOFT)
+            v.space()
+            txt(mut v, "date", lizard.core.short_date(c.date,a.repo.year,a.workspace.preferences.portuguese), 11.5, DIM)
+        }
+    }
+}
+
+priv fn change_row(a: App, mut v: ui.View<Msg>, i: u64, w: f32) {
+    let c = a.repo.changes[a.visible_changes[i]]
+    let ink = match c.side { .Index => GREEN, .New => diff_action(a), .Conflict => RED, .Work => GOLD }
+    v.spacer("in", .Fixed(8.0), .Hug)
+    let width = w-16.0
+    if a.quick_commit() && c.side != .Conflict {
+        let staged = c.side == .Index
+        let style = v.style(ui.Style { radius: 4.0, border_w: 1.0, border: .Some(color(if staged { PRIMARY } else { DIM })),
+            bg: .Some(color(if staged { PRIMARY } else { BG })), hover_border: .Some(color(ACCENT)) })
+        v.row("check",ui.Box { w: .Fixed(16.0), h: .Fixed(16.0), align: .Center, justify: .Center, style }) { mut v =>
+            if staged { if std.os.target_os() == 1 { icon(mut v,"tick","checkmark",8.5,ON_PRIMARY) } else { txt(mut v,"tick","✓",12.0,ON_PRIMARY) } }
+        }
+        v.on_click(.StageRow(i))
+        v.describe(0,if staged { "Unstage ${lizard.core.display(c.path)}" } else { "Stage ${lizard.core.display(c.path)}" })
+        v.spacer("space",.Fixed(9.0),.Hug)
+    } else {
+        let status = match c.side { .Index => "Staged", .New => "New", .Conflict => "Conflict", .Work => "Unstaged" }
+        v.text_box("side",status,.Fixed(68.0),.Hug,font(mut v,11.5,ink,ui.FACE_MEDIUM))
+        width -= 43.0
+    }
+    // One letter in a fixed cell keeps every name on the same edge.
+    let cell = v.style(ui.Style { radius: 4.0, bg: .Some(ui.Color.from_rgb(ink,0.13)) })
+    v.row("code",ui.Box { w: .Fixed(18.0),h: .Fixed(18.0),align: .Center,justify: .Center,style: cell }) { mut v =>
+        v.text("name",if c.side == .New { "A" } else { c.code.clone() },font(mut v,10.5,ink,ui.FACE_SEMIBOLD))
+    }
+    v.spacer("gap",.Fixed(9.0),.Hug)
+    let name = fit(mut v,leaf(c.path),width-94.0,13.0,ui.FACE_MEDIUM)
+    txt(mut v,"title",name,13.0,INK)
+    let room = width-106.0-v.measure_text(name,ui.Font.sized(13.0,ui.FACE_MEDIUM))
+    let folder = if c.path.starts_with("//bytes:") { "" } else { std.path.parent(c.path) ?? "" }
+    if room > 36.0 && folder != "" { txt(mut v,"folder",fit(mut v,"  $folder",room,11.5,ui.FACE_MEDIUM),11.5,DIM) }
+
+}
+
+priv fn visible_changes(a: App, height: f32) -> ui.ListAt {
+    let n = a.count()
+    let y = std.num.clamp(a.offset.to_f32(),0.0,std.num.max(0.0f32,a.list_total()-height))
+    let first = 0u64
+    while first+1 < n && a.row_top(first)+CHANGE_H <= y { first += 1 }
+    let end = first
+    while end < n && a.row_top(end)-(if a.heads(end) { GROUP_H } else { 0.0f32 }) < y+height { end += 1 }
+    let top = a.row_top(first)-(if a.heads(first) { GROUP_H } else { 0.0f32 })
+    ui.ListAt { first,anchor: first,end: std.num.min(n,end+1),top: top-y,sticky: .None,count: n }
+}
+
+// One file, under the heading of its group when it is the first in it.
+priv fn change_item(a: App, mut v: ui.View<Msg>, i: u64, w: f32) {
+    let c = a.repo.changes[a.visible_changes[i]]
+    let head = a.heads(i)
+    v.col_ix(i,ui.Box { h: .Fixed(if head { GROUP_H+CHANGE_H } else { CHANGE_H }) }) { mut v =>
+        if head { change_heading(a,mut v,i,change_group(c.side)) }
+        let on = if a.picked.is_empty() { a.selected == i } else { a.picked.contains(i) }
+        v.row("file",ui.Box { h: .Fixed(CHANGE_H),align: .Center,style: clickable(mut v,on,7.0) }) { mut v =>
+            v.on_click(.Select(i))
+            change_row(a,mut v,i,w)
+        }
+        let path = c.path.clone()
+        let side = c.side
+        let travel = main_travel(a,v.height())
+        v.on_input() { move e =>
+            if asks_menu(e) { return .Send(menu_at(e,.ChangedFile(i,path.clone(),side))) }
+            if e.kind is .Down { button: .Left,.. } && (e.mods.cmd || e.mods.shift || (e.mods.ctrl && std.os.target_os() != 1)) { return .Send(.PickFile(i,e.mods.shift)) }
+            scrolled(travel,e)
+        }
+    }
+}
+
+priv fn change_heading(a: App, mut v: ui.View<Msg>, first: u64, group: ChangeGroup) {
+    let count = 0u64
+    for i in a.visible_changes { if change_group(a.repo.changes[i].side) == group { count += 1 } }
+    v.row("head",ui.Box { h: .Fixed(GROUP_H),align: .Center,gap: 7.0,pad: ui.Insets { left: 9.0,right: 1.0,top: if first == 0 { 2.0 } else { 6.0 } } }) { mut v =>
+        let (title,ink) = match group { .Conflicts => ("Conflicts",RED), .Staged => ("Staged",GREEN), .Unstaged => ("Unstaged",SOFT) }
+        v.text("title",a.translate(title),font(mut v,12.0,ink,ui.FACE_SEMIBOLD))
+        v.describe_heading()
+        txt(mut v,"count","$count",12.0,DIM)
+        v.space()
+        if a.read_only || group == .Conflicts || !a.quick_commit() { return }
+        let filtered = a.paths.trim() != ""
+        let label = if group == .Staged { if filtered { "Unstage these" } else { "Unstage all" } } else if filtered { "Stage these" } else { "Stage all" }
+        quiet(mut v,"all",a.translate(label),.Batch(group == .Staged))
+    }
+}
+
+priv fn listing(a: App, mut v: ui.View<Msg>, w: f32) {
+    let title = match a.page { .History => if a.repo.search != "" { a.repo.search.clone() } else if a.scope_id == "" { a.translate(a.label) } else { a.label.clone() }, .Changes => a.translate("Changes"), .Activity => a.translate("Activity") }
+    let more = a.page == .History && a.repo.more
+    let height = a.list_height(v.height())
+    v.col("listing", ui.Box { w: .Fixed(w), h: .Fill, style: pane(mut v, BG, true, false) }) { mut v =>
+        v.col("head", ui.Box { h: .Fixed(82.0), gap: 5.0, pad: ui.Insets.xy(14.0, 8.0) }) { mut v =>
+            v.row("title", ui.Box { align: .Center, gap: 8.0, h: .Fixed(29.0) }) { mut v =>
+                v.text("label", fit(mut v, title, if more { w - 197.0 } else { w - 151.0 }, 15.0, ui.FACE_SEMIBOLD), font(mut v, 15.0, INK, ui.FACE_SEMIBOLD))
+                v.describe_heading()
+                let suffix = if more && a.query == "" { "+" } else { "" }
+                txt(mut v, "count", "${a.count()}$suffix", 13.0, DIM)
+                v.space()
+                if a.page == .History {
+                    if a.repo.columns > 6 && w > 510.0 { badge(mut v, "overflow", "+${a.repo.columns-6} lanes", GOLD) }
+                    if a.repo.columns == 0 { badge(mut v, "overflow", "Flat", GOLD) }
+                }
+                if more { quiet(mut v, "more", a.translate("Load older"), .More) }
+                if a.quick_commit() && a.picked.len() > 1 { txt(mut v,"picked","${a.picked.len()} selected",12.0,ACCENT) }
+            }
+            match a.page {
+                .History => v.row("search", ui.Box { align: .Center, gap: 6.0 }) { mut v =>
+                    search_box(mut v, "query", a.translate("Filter history"), a.query, false) { move text => .Search(move text) }
+                    if a.query != "" { button(mut v, "go", a.translate("Search all"), .Global, false) }
+                    else if a.repo.search != "" { button(mut v, "reset", "Clear", .Global, false) }
+                }
+                .Changes => change_filters(a, mut v, w)
+                .Activity => txt(mut v, "info", a.translate("Safety timeline for this worktree"), 12.0, SOFT)
+            }
+        }
+        rule(mut v, "hairline", false)
+        if a.resuming() { recovery_bar(a,mut v,w) }
+        if a.count() == 0 {
+            let empty = match a.page { .History => if a.repo.search != "" { a.translate("No matching commits") } else if a.query == "" { a.translate("No commits yet") } else { a.translate("No matches in loaded history") }, .Changes => if a.paths != "" { a.translate("No matching paths") } else { a.translate("Your working tree is clean") }, .Activity => a.translate("No actions yet") }
+            v.col("empty", ui.Box { h: .Fill, justify: .Center, align: .Center, gap: 10.0, pad: ui.Insets.all(20.0) }) { mut v =>
+                icon(mut v,"art",match a.page { .Changes => "checkmark.circle", .History => "magnifyingglass", .Activity => "clock.arrow.circlepath" },24.0,DIM)
+                txt(mut v, "msg", empty, 13.0, SOFT)
+            }
+        } else {
+            let at = if a.page == .Changes { visible_changes(a,height) } else { visible(a.count(), a.offset, height, a.row_height()) }
+            let columns = if a.page == .History && a.query == "" && a.repo.search == "" {
+                lizard.core.visible_columns(a.repo.lanes, at.first, at.end)
+            } else { 1u64 }
+            let guest: Option<Perch> = if a.page == .History { perch(a,mut v,columns,a.repo.search != "" || a.query != "" || a.repo.columns == 0) } else { .None }
+            v.list("list", ui.Box { h: .Fill, pad: if a.page == .Changes { ui.Insets { left: 7.0, right: 7.0 } } else { ui.Insets {} }, style: surface(mut v, BG) }, at) { mut v =>
+                for i in at.first..at.end {
+                    if a.page == .Changes { change_item(a,mut v,i,w); continue }
+                    v.row_ix(i, ui.Box { h: .Fixed(a.row_height()), align: .Center, style: clickable(mut v, a.selected == i, 0.0) }) { mut v =>
+                        v.on_click(.Select(i))
+                        if a.page == .History { history_row(a, mut v, i, w, columns, guest) }
+                        else { mono(mut v, "action", fit(mut v, "  ${activity_label(a, i)}", w-12.0, 12.0, ui.FACE_MONO), 12.0, ACCENT) }
+                    }
+                    if a.page == .History && i < a.rows.len() {
+                        let id = a.repo.commits[a.rows[i]].id.clone()
+                        let travel = main_travel(a,v.height())
+                        v.on_input() { move e => if asks_menu(e) { .Send(menu_at(e,.Commit(i,id.clone()))) } else { scrolled(travel,e) } }
+                    }
+                }
+            }
+            wheel(mut v, .Main, a.offset, a.list_total() - height)
+        }
+        if a.quick_commit() {
+            quick_commit(a,mut v,w)
+        }
+    }
+}
+
+priv fn change_filters(a: App, mut v: ui.View<Msg>, w: f32) {
+    v.row("search", ui.Box { align: .Center, gap: 6.0 }) { mut v =>
+        search_box(mut v,"query",a.translate("Filter files"),a.paths,false) { move text => .Paths(move text) }
+        if a.picked.len() > 1 && a.quick_commit() {
+            let row = a.picked[0]
+            let add = a.reach(row,false).len()
+            let remove = a.reach(row,true).len()
+            if add > 0 { button(mut v,"add","Stage $add",.StagePicked(false),false) }
+            if remove > 0 && (add == 0 || w > 370.0) { button(mut v,"remove","Unstage $remove",.StagePicked(true),false) }
+        }
+    }
+}
+
+// Says what the commit will hold directly, supports Committing all unstaged
+// files in one click, live char count, Cmd+Enter submit and inline description.
+priv fn quick_commit(a: App, mut v: ui.View<Msg>, w: f32) {
+    rule(mut v,"commit-divider",false)
+    let box_h = a.commit_height()
+    v.col("commit",ui.Box { h: .Fixed(box_h), pad: ui.Insets.xy(14.0,9.0), gap: 6.0, style: surface(mut v,NAV) }) { mut v =>
+        let branch = if a.repo.branch == "" { "detached HEAD" } else { a.repo.branch.clone() }
+        let staged = a.repo.count(.Index)
+        let unstaged = a.repo.count(.Work) + a.repo.count(.New)
+        let conflicts = a.repo.count(.Conflict)
+        let subj_len = a.message.subject.trim().len()
+        v.row("scope",ui.Box { h: .Fixed(22.0),align: .Center, gap: 6.0 }) { mut v =>
+            let hint = if conflicts > 0 { "$conflicts conflicts" }
+                else if staged == 0 && unstaged > 0 { "Nothing staged yet" }
+                else if staged == 0 { "No changes yet" }
+                else if staged == 1 { "1 file staged" }
+                else { "$staged files staged" }
+            txt(mut v,"branch",hint,11.5,if staged == 0 && unstaged == 0 { DIM } else { SOFT })
+            if subj_len > 0 {
+                let c_ink = if subj_len > 72 { RED } else if subj_len > 50 { GOLD } else { DIM }
+                mono(mut v,"chars","$subj_len/72",10.5,c_ink)
+            }
+            v.space()
+            if a.assist_ready() && (staged > 0 || unstaged > 0) && conflicts == 0 { quiet(mut v,"suggest",a.translate("Suggest…"),.Assist(.Message)); v.describe(0,a.translate("Suggest a commit message with AI")) }
+            quiet(mut v,"description",a.translate(if a.description_open { "Hide description" } else if a.message.body == "" { "Add description" } else { "Description" }),.ToggleDescription)
+            if a.repo.head != "" && w > 315.0 { quiet(mut v,"amend",if a.message.amend { "✓ Amend" } else { "Amend" },.Amend) }
+            if w > 395.0 { quiet(mut v,"options","Options…",.Compose(.Commit)) }
+        }
+        v.row("subject-row", ui.Box { align: .Center }) { mut v =>
+            v.key(.Enter, ui.Mods { cmd: true }, .QuickCommit)
+            input(mut v,"subject","Commit summary",a.message.subject,PANEL) { move text => .Subject(move text) }
+        }
+        if a.description_open {
+            let lines = a.message.body.split("\n")
+            v.row("desc-head", ui.Box { h: .Fixed(20.0), align: .Center }) { mut v =>
+                txt(mut v,"label","Description",11.0,DIM)
+                v.space()
+                quiet(mut v,"add-line","+ Line",.AddLine)
+            }
+            v.scroll("desc", ui.Box { h: .Fixed(50.0), gap: 4.0 }) { mut v =>
+                for i in 0..lines.len() {
+                    v.row_ix(i, ui.Box { h: .Fixed(28.0), gap: 4.0, align: .Center }) { mut v =>
+                        input(mut v,"body",if i == 0 { "Details (optional)" } else { "Continue…" },lines[i],PANEL) { move text => .Body(i,.Some(move text)) }
+                        if lines.len() > 1 { quiet(mut v,"rm","−",.Body(i,.None)) }
+                    }
+                }
+            }
+        }
+        let ready = a.repo.branch != "" && subj_len > 0 && conflicts == 0 && (staged > 0 || unstaged > 0 || a.message.amend)
+        let title = if conflicts > 0 { "Resolve $conflicts conflicts first" }
+            else if a.message.amend { "Amend on $branch" }
+            else if staged > 0 { if staged == 1 { "Commit 1 file to $branch" } else { "Commit $staged files to $branch" } }
+            else if unstaged > 0 { if unstaged == 1 { "Stage and commit 1 file" } else { "Stage and commit $unstaged files" } }
+            else { "Commit to $branch" }
+        let st = ui.Style { radius: 8.0,bg: .Some(color(if ready { PRIMARY } else { BUTTON })),hover_bg: .Some(color(if ready { PRIMARY_HOVER } else { BUTTON_HOVER })),
+            pressed_bg: .Some(color(if ready { PRIMARY_HOVER } else { SELECTED })),color: .Some(color(if ready { ON_PRIMARY } else { DIM })),
+            font: ui.Font.sized(12.5,ui.FACE_SEMIBOLD),text_align: .Some(.Center),text_trim: .Cap,pad: ui.Insets.xy(12.0,4.0) }
+        v.button_box("review",fit(mut v,title,w-56.0,12.5,ui.FACE_SEMIBOLD),.Fill,.Fixed(32.0),v.style(st),.QuickCommit)
+    }
+}

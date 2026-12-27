@@ -1,0 +1,125 @@
+namespace lizard.git
+
+priv service ReviewWire {
+    fn get(url: str) -> str fails { Problem }
+    fn send(d: lizard.core.Destination,request: lizard.core.Publication,body: str) -> str fails { Problem }
+}
+
+priv layer ReviewHTTPS(auth: str): ReviewWire needs { std.sys.Env,std.sys.Process,Interest } {
+    fn get(url: str) -> str fails { Problem } { https(url,auth,true)? }
+    fn send(d: lizard.core.Destination,request: lizard.core.Publication,body: str) -> str fails { Problem } {
+        submit_json(d,request,auth,body)?
+    }
+}
+
+// Fixed API routes, no links taken from provider responses, no redirects,
+// and exactly one write after verification. A lost response is ambiguous.
+pub fn publish(root: str, request: lizard.core.Publication, read_only: bool) -> str needs { std.sys.Process,std.sys.Env,Interest } fails { Problem } {
+    let p = request.proposal
+    let d = lizard.core.destination(p.project)
+    let body = request.payload()
+    let bad = Problem { message: "Check the origin, branch tips and review details before sending." }
+    if read_only || body=="" || body.len()>60000 || d.host=="" || !valid_oid(p.tip) || !valid_oid(p.base) || project(root)!=p.project { fail bad }
+    if request.number==0 { let _ = composer_link(root,p)? }
+    let auth = review_header(d.host)?
+    provide { ReviewHTTPS(auth) } { deliver_review(root,request)? }
+}
+
+priv fn deliver_review(root: str,request: lizard.core.Publication) -> str needs { std.sys.Env,std.sys.Process,Interest,ReviewWire } fails { Problem } {
+    let p=request.proposal
+    let d=lizard.core.destination(p.project)
+    let body=request.payload()
+    let bad=Problem { message:"Origin or publication changed." }
+    if d.host=="" || body=="" || project(root)!=p.project { fail bad }
+    if request.number==0 {
+        for pair in [(p.source.clone(),p.tip.clone()),(p.target.clone(),p.base.clone())] {
+            let (branch,id)=pair
+            let raw = ReviewWire.get(d.branch_endpoint(branch))?
+            if (d.remote_tip(branch,raw) ?? "")!=id { fail Problem { message: "Origin moved. Fetch and compare again." } }
+        }
+        let _ = composer_link(root,p)?
+    } else {
+        if request.thread is .Some(post) {
+            let cursor=lizard.core.DiscussionCursor {page:post.page,token:post.token.clone(),general:false}
+            let page=fetch_posts(d,request.number,cursor)?
+            if post.general || !page.posts.contains(post) { fail Problem { message:"The conversation changed. Refresh the discussion before posting." } }
+        }
+        let raw = ReviewWire.get(d.api("/${request.number}"))?
+        if !request.matches_remote(raw) || (d.host=="gitlab.com" && !valid_oid(request.start)) {
+            fail Problem { message: "The pull request changed. Reload before submitting." }
+        }
+    }
+    if project(root)!=p.project { fail bad }
+    let raw = ReviewWire.send(d,request,body)?
+    let uncertain = Problem { message: "Check ${d.label} before retrying. Could not confirm the response." }
+    let number = confirm_publication(request,raw) ?? fail uncertain
+    if number==0 { fail uncertain }
+    if request.number==0 { return "Created ${p.project}#$number" }
+    "${request.title()}   ·   ${p.project}#$number"
+}
+
+priv fn confirm_publication(p: lizard.core.Publication,raw: str) -> u64 fails { std.json.Bad } {
+    let doc=std.json.Cursor.new(raw)
+    let d=lizard.core.destination(p.proposal.project)
+    if p.number==0 {
+        let key=match d.host { "gitlab.com" => "iid","bitbucket.org" => "id","dev.azure.com" => "pullRequestId",_ => "number" }
+        return doc.u64_or(key,0)?
+    }
+    let ok = if p.toggle && p.thread is .Some(item) {
+        if d.host=="dev.azure.com" {
+            let id=doc.u64_or("id",0)?
+            "$id"==item.thread && doc.str_or("status","")?==if item.resolved { "active" } else { "fixed" }
+        } else {
+            let notes=doc.field("notes")?
+            let first=notes.next_elem()? ?? return 0
+            doc.str_or("id","")?==item.thread && first.field("resolved")?.as_bool()?!=item.resolved
+        }
+    } else if p.thread.is_some() { doc.u64_or("id",0)?>0 }
+    else if d.host=="github.com" { doc.u64_or("id",0)?>0 && doc.str_or("commit_id","")?==p.proposal.tip }
+    else if d.host=="gitlab.com" && p.verdict==.Approve { doc.u64_or("iid",0)?==p.number }
+    else if d.host=="gitlab.com" { let notes=doc.field("notes")?; doc.str_or("id","")?!="" && notes.next_elem()?.is_some() }
+    else if d.host=="bitbucket.org" && p.verdict==.Approve { doc.bool_or("approved",false)? }
+    else { doc.u64_or("id",0)?>0 }
+    if ok { p.number } else { 0 }
+}
+
+// Match the credential type to the provider before quoting it for curl's
+// stdin-only config. No header, request body or response goes into argv.
+priv fn hosted_input(d: lizard.core.Destination,auth: str,body: str) -> str fails { Problem } {
+    if d.host=="github.com" { return github_input(auth,body)? }
+    let bad=Problem { message:"Check the saved credential and review size." }
+    let prefix=if d.host=="gitlab.com" { "PRIVATE-TOKEN: " } else { "Authorization: Basic " }
+    if !auth.starts_with(prefix) || !auth.ends_with("\n") || auth.len()<=prefix.len()+1 || auth.len()>8192 ||
+        !body.starts_with("{") || !body.ends_with("}") || body.len()>60000 || body.contains("\r") || body.contains("\n") || body.contains("\x00") { fail bad }
+    for c in auth[prefix.len()..auth.len()-1].chars() {
+        if !(c>='a' && c<='z') && !(c>='A' && c<='Z') && !(c>='0' && c<='9') && c!='_' && c!='-' && c!='.' && c!='=' && c!='+' && c!='/' { fail bad }
+    }
+    let safe=body.replace("\\","\\\\").replace("\"","\\\"")
+    "header = \"${auth.trim()}\"\ndata-binary = \"$safe\"\n"
+}
+
+priv fn submit_json(d: lizard.core.Destination,p: lizard.core.Publication,auth: str,body: str) -> str needs { std.sys.Process,std.sys.Env,Interest } fails { Problem } {
+    let url=p.endpoint()
+    let bad=Problem { message:"Submission not confirmed. Check ${d.label} before retrying." }
+    if d.host=="" || !url.starts_with(d.requests()) { fail bad }
+    let input=hosted_input(d,auth,body)?
+    let cmd=account_cmd(if std.os.target_os()==2 { "C:\\Windows\\System32\\curl.exe" } else { "/usr/bin/curl" })
+    cmd.args=["-q","--globoff","--silent","--fail","--proto","=https","--connect-timeout","8","--max-time","18",
+        "--max-filesize","4194304","--header","Content-Type: application/json","--config","-","--write-out","%{http_code}",
+        "--request",p.method(),"--url",url]
+    let data=collect(cmd,"Provider",input,false,false,false) ?? fail bad
+    let text=data.to_str() ?? fail bad
+    if !text.ends_with("201") && !text.ends_with("200") { fail bad }
+    text[0..text.len()-3].clone()
+}
+
+test "GitHub input keeps the credential and quoted content on two independent stdin lines" {
+    let auth = "Authorization: Bearer example_token\n"
+    let json = "{\"body\":\"text\\nnext\\\"line\"}"
+    let result = github_input(auth,json)?
+    assert result.starts_with("header = \"Authorization: Bearer example_token\"\ndata-binary = \"{")
+    assert result.contains("text\\\\nnext") && result.split("\n").len() == 3
+    assert (try github_input("Authorization: Bearer token\nurl = other\n",json)).is_err()
+    assert (try github_input(auth,"@file")).is_err()
+    assert (try github_input(auth,"{\n}")).is_err()
+}

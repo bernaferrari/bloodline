@@ -1,0 +1,136 @@
+namespace lizard.core
+
+// A window of adjacent history rows keeps projection and picking independent
+// of repository size. Missing parents remain open ends, never guessed links.
+pub const SPAN: u64 = 18
+@derive(Copy) pub struct Camera { yaw: f32 = 0.09, pitch: f32 = 0.19, zoom: f32 = 1.0 }
+@derive(Copy) pub struct Bead {
+    x: f32, y: f32, z: f32, r: f32, tint: u64, row: u64, merge: bool
+}
+@derive(Copy) pub struct Vessel { parent: u64, child: u64, tint: u64, z: f32 }
+pub struct Lineage { nodes: Vec<Bead> = [], links: Vec<Vessel> = [], order: Vec<u64> = [] }
+
+priv fn project(t: f32, lane: u64, branch: u64, camera: Camera, row: u64, merge: bool) -> Bead {
+    // Time runs along X. Give independent rails space around that axis.
+    let side = if branch%2 == 0 { 1.0f32 } else { -1.0f32 }
+    let reach = if lane == 0 { 0.0f32 } else { 0.32+0.075*std.num.min(3u64,lane).to_f32() }
+    let y = 0.20*t + 0.085*std.f32.sin(t*4.8+0.4) + reach*side
+    let z = 0.23*std.f32.cos(t*3.9+0.7) + reach*std.f32.sin(branch.to_f32()*2.4)
+    let span = 1.48*t
+    let x = span*std.f32.cos(camera.yaw)+z*std.f32.sin(camera.yaw)
+    let back = z*std.f32.cos(camera.yaw)-span*std.f32.sin(camera.yaw)
+    let depth = back*std.f32.cos(camera.pitch)+y*std.f32.sin(camera.pitch)
+    let up = y*std.f32.cos(camera.pitch)-back*std.f32.sin(camera.pitch)
+    let scale = 4.2/(4.2-depth)
+    Bead { x: x*scale,y: -up*scale,z: depth,r: scale,tint: if lane == 0 { 0 } else { 1+((branch+3)%4) },row,merge }
+}
+
+pub fn lineage(s: Snapshot, rows: Vec<u64>, start: u64, camera: Camera, w: f32, h: f32) -> Lineage {
+    let g = Lineage {}
+    if start >= rows.len() { return g }
+    let n = std.num.min(SPAN,rows.len()-start)
+    let left = 10.0f32
+    let right = -10.0f32
+    let top = 10.0f32
+    let bottom = -10.0f32
+    for i in 0..n {
+        let index = rows[start+i]
+        let t = if n == 1 { 0.0f32 } else { 1.0-2.0*i.to_f32()/(n-1).to_f32() }
+        let lane = if index < s.lanes.len() { s.lanes[index].lane } else { 0u64 }
+        let branch = if index < s.lanes.len() { s.lanes[index].color } else { 0u64 }
+        let p = project(t,lane,branch,camera,start+i,s.commits[index].parents.len()>1)
+        // Frame the rest pose once. Rotating the model must never chase
+        // the current silhouette or switch pivots as extremities cross.
+        let rest = project(t,lane,branch,Camera {},start+i,p.merge)
+        left = std.num.min(left,rest.x)
+        right = std.num.max(right,rest.x)
+        top = std.num.min(top,rest.y)
+        bottom = std.num.max(bottom,rest.y)
+        g.nodes.push(p)
+        g.order.push(i)
+        let j = i
+        while j > 0 && g.nodes[g.order[j-1]].z > p.z { g.order.swap(j,j-1); j -= 1 }
+    }
+    let size = std.num.min(w*0.815/std.num.max(2.75f32,right-left),h*0.655/std.num.max(0.72f32,bottom-top))
+    let radius = std.num.clamp(w/(n.to_f32()*4.3),13.0f32,26.0f32)
+    // A long timeline can turn vertical. Ease the camera back as its
+    // axis rises, independent of which commits are visible or selected.
+    let rise = std.f32.sin(camera.yaw)*std.f32.sin(camera.pitch)*size*3.7/h
+    let fit = 1.0/std.f32.sqrt(1.0+rise*rise)
+    for p in mut g.nodes {
+        p.x = w*0.5+(p.x*fit-(left+right)*0.5)*size*camera.zoom
+        p.y = h*0.5+(p.y*fit-(top+bottom)*0.5)*size*camera.zoom
+        if n == 1 { p.x = w*0.5; p.y = h*0.5 }
+        p.r *= std.f32.sqrt(fit)
+        p.r *= radius*std.f32.sqrt(camera.zoom)*(if p.merge { 1.20f32 } else { 1.0f32 })
+    }
+    for i in 0..n {
+        let c = s.commits[rows[start+i]]
+        for j in 0..n {
+            if i == j || !c.parents.contains(s.commits[rows[start+j]].id) { continue }
+            let a = g.nodes[j]
+            let b = g.nodes[i]
+            let depth = (a.z+b.z)*0.5
+            let k = g.links.len()
+            g.links.push(Vessel { parent: j,child: i,z: depth,tint: if b.tint == 0 { a.tint } else { b.tint } })
+            while k > 0 && g.links[k-1].z > depth { g.links.swap(k,k-1); k -= 1 }
+        }
+    }
+    move g
+}
+
+// Walk only real parent links, including secondary parents of a merge.
+pub fn Lineage.ancestors(g: Lineage, index: u64) -> Vec<u64> {
+    let found: Vec<u64> = [index]
+    let cursor = 0u64
+    while cursor < found.len() {
+        for edge in g.links {
+            if edge.child == found[cursor] && !found.contains(edge.parent) { found.push(edge.parent) }
+        }
+        cursor += 1
+    }
+    move found
+}
+
+
+pub struct Impact { id: str, added: u64 = 0, removed: u64 = 0, binary: u64 = 0 }
+
+// Bound *area* before converting to radius. A sweep through the chart
+// keeps the scale constant, even when the largest commit leaves the page.
+pub fn Impact.scale(s: Impact) -> f32 {
+    std.f32.sqrt(0.56+1.28*s.energy())
+}
+
+// Use one bounded measure for size and timeline bars. A two-line change has
+// only 1/16 the energy of a large change. Binary sizes are unknown.
+pub fn Impact.energy(s: Impact) -> f32 {
+    let lines = std.num.min(512u64,s.added)+std.num.min(512u64,s.removed)
+    std.f32.sqrt(std.num.min(512u64,lines).to_f32()/512.0)
+}
+
+// Overlapping nodes are drawn back to front. A face must never show
+// through a nearer glass sphere when the projected rails cross.
+pub fn Lineage.face_size(g: Lineage, index: u64, focus: u64, replay: bool) -> f32 {
+    let p = g.nodes[index]
+    if replay && p.row < focus { return 0.0 }
+    let diameter = p.r*1.54
+    if diameter<18.0 { return 0.0 }
+    for i in g.order {
+        if i==index { continue }
+        let q = g.nodes[i]
+        if q.z<p.z || (q.z==p.z && i<index) || (replay && q.row<focus) { continue }
+        let dx = q.x-p.x
+        let dy = q.y-p.y
+        let space = q.r+diameter*0.5+1.0
+        if dx*dx+dy*dy<space*space { return 0.0 }
+    }
+    diameter
+}
+
+test "Bloodline area increases with churn and saturates at 512 lines" {
+    let low = Impact { id: "" }.scale()
+    let mid = Impact { id: "",added: 22,removed: 10 }.scale()
+    let high = Impact { id: "",removed: 512 }.scale()
+    assert low > 0.74 && low < mid && mid < high && high < 1.36
+    assert high == Impact { id: "",added: 80000 }.scale()
+}

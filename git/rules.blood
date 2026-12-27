@@ -1,0 +1,70 @@
+namespace lizard.git
+
+pub fn rule_book(root: str,kind: lizard.core.RuleKind) -> lizard.core.RuleBook needs { std.sys.Fs,std.sys.Env,std.sys.Process,Interest } fails { Problem } {
+    let path = kind.file()
+    let file = std.path.join(root,path)
+    let bad = Problem { message: "Use a regular UTF-8 $path with up to 500 lines and 64 KiB." }
+    if run(root,["ls-files","-u","-z","--",path.clone()])? != "" { fail Problem { message: "Resolve conflicts in $path first." } }
+    regular_or_missing(file)?
+    let creating = false
+    let text = try {
+        std.sys.Fs.read_regular_bounded_nofollow(file,65536)?.to_str()?
+    } catch {
+        std.sys.IoError { kind: .NotFound, .. } => { creating = true; "" }
+        std.sys.IoError { .. } | std.Malformed { .. } => fail bad
+    }
+    let normal = text.replace("\r\n","\n")
+    if normal.contains("\r") || normal.contains("\x00") || (text!=normal && normal.replace("\n","\r\n")!=text) { fail bad }
+    let lines = normal.lines()
+    if lines.len()>500 { fail bad }
+    let stamp = std.enc.hex_32(std.crypto.sha256("$path\x00$creating\x00$text"))
+    let book = lizard.core.RuleBook { root: root.clone(),kind,stamp,creating,original:text.clone(),lines,
+        final_break: text=="" || text.ends_with("\n"),eol: if text==normal { "\n" } else { "\r\n" } }
+    if book.edited()!=text { fail bad }
+    move book
+}
+
+priv fn attribute_edit(book: lizard.core.RuleBook,pattern: str) -> str fails { Problem } {
+    if !lizard.core.lfs_pattern(pattern) { fail Problem { message: "Use an extension like *.psd or assets/**/*.mov." } }
+    let rule = "$pattern${lizard.core.LFS_ATTRIBUTES}"
+    let updated = ""
+    let found = false
+    for i in 0..book.lines.len() {
+        let line = book.lines[i]
+        if line==rule {
+            if found || book.kind==.Track { fail Problem { message: "Already tracked or duplicate pattern." } }
+            found = true
+            continue
+        }
+        let trimmed = line.trim()
+        if trimmed.starts_with("$pattern ") || trimmed.starts_with("$pattern\t") || trimmed==pattern {
+            fail Problem { message: "Review existing custom attributes for this pattern in Git." }
+        }
+        updated.push(line)
+        if i+1<book.lines.len() || book.final_break { updated.push(book.eol) }
+    }
+    if book.kind==.Track {
+        if updated!="" && !book.final_break { updated.push(book.eol) }
+        updated.push("$rule${book.eol}")
+    } else if !found { fail Problem { message: "This standard LFS rule is no longer present." } }
+    updated
+}
+
+priv fn rules_operation(root: str,kind: lizard.core.RuleKind,r: lizard.core.Request) -> Invocation needs { std.sys.Env,std.sys.Process,std.sys.Fs,Interest } fails { Problem } {
+    let book = rule_book(root,kind)?
+    let path = kind.file()
+    if book.stamp!=r.id { fail Problem { message: "$path changed. Reopen it before editing." } }
+    let changed = if kind==.Ignore { r.value.clone() } else { attribute_edit(book,r.value)? }
+    if changed==book.original || changed.len()>65536 || changed.lines().len()>500 || changed.contains("\x00") || changed.replace("\r\n","\n").contains("\r") {
+        fail Problem { message: "Make a change of at most 500 lines and 64 KiB." }
+    }
+    screen_filters(root)?
+    let (minus,a) = revision_lines(book.original,"-")
+    let (plus,b) = revision_lines(changed,"+")
+    let old = if a==0 { "0" } else { "1" }
+    let new = if b==0 { "0" } else { "1" }
+    let from = if book.creating { "new file mode 100644\n--- /dev/null" } else { "--- a/$path" }
+    let patch = "diff --git a/$path b/$path\n$from\n+++ b/$path\n@@ -$old,$a +$new,$b @@\n$minus$plus"
+    let _ = invoke(root,["apply","--check","--whitespace=nowarn","--include=$path"],false,patch)?
+    Invocation { args: ["apply","--whitespace=nowarn","--include=$path"],evidence: patch }
+}

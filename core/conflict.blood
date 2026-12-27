@@ -1,0 +1,125 @@
+namespace lizard.core
+
+@derive(Eq,Copy) pub enum PickSide { Current, Incoming, Base, Both, Reversed }
+@derive(Eq,Copy) pub struct Block { first: u64, ancestor: u64, split: u64, last: u64 }
+pub struct BeforeChoice { lines: Vec<str>, focus: u64, newline: bool }
+
+priv fn marker_width(line: str) -> u64 {
+    if line.len()<7 { return 0 }
+    let ch = line.byte(0)
+    if ch != '<' && ch != '>' && ch != '=' && ch != '|' { return 0 }
+    let n = 1u64
+    while n < line.len() && line.byte(n)==ch { n += 1 }
+    if n < 7 || (n < line.len() && (ch == '=' || line.byte(n) != ' ')) { return 0 }
+    n
+}
+
+// Require matched marker widths and exact ordering. An ambiguous or nested
+// conflict stays editable as text, with no automatic range replacement.
+pub fn Resolution.blocks(r: Resolution) -> Vec<Block> {
+    let out: Vec<Block> = []
+    let width = 0u64
+    let start = 0u64
+    let ancestor = 0u64
+    let split = 0u64
+    for i in 0..r.lines.len() {
+        let line = r.lines[i]
+        let n = marker_width(line)
+        if n == 0 { continue }
+        let ch = line.byte(0)
+        if width == 0 {
+            if ch != '<' { continue }
+            width = n
+            start = i
+            ancestor = 0
+            split = 0
+        } else if n != width || ch == '<' { return [] }
+        else if ch == '|' && ancestor == 0 && split == 0 { ancestor = i }
+        else if ch == '=' && split == 0 { split = i }
+        else if ch == '>' && split != 0 {
+            out.push(Block { first: start, ancestor: if ancestor == 0 { split } else { ancestor }, split, last: i })
+            width = 0
+        } else { return [] }
+    }
+    if width > 0 { return [] }
+    out
+}
+
+pub fn Resolution.decide(mut r: Resolution, block: Block, choice: PickSide) {
+    let blocks = r.blocks()
+    if r.manual || r.focus >= blocks.len() || blocks[r.focus] != block { return }
+    let keep: Vec<str> = []
+    for i in 0..r.lines.len() {
+        if i < block.first || i > block.last {
+            keep.push(r.lines[i].clone())
+        } else {
+            match choice {
+                .Current => if i > block.first && i < block.ancestor { keep.push(r.lines[i].clone()) }
+                .Incoming => if i > block.split && i < block.last { keep.push(r.lines[i].clone()) }
+                .Base => if block.ancestor < block.split && i > block.ancestor && i < block.split { keep.push(r.lines[i].clone()) }
+                .Both => if (i > block.first && i < block.ancestor) || (i > block.split && i < block.last) { keep.push(r.lines[i].clone()) }
+                .Reversed => if i == block.first {
+                    for j in block.split+1..block.last { keep.push(r.lines[j].clone()) }
+                    for j in block.first+1..block.ancestor { keep.push(r.lines[j].clone()) }
+                }
+            }
+        }
+    }
+    r.undo.push(BeforeChoice { lines: std.mem.replace(mut r.lines,move keep),focus: r.focus,newline: r.newline })
+    if r.lines.is_empty() { r.newline = false; r.lines.push("") }
+    if r.focus+1 == blocks.len() { r.focus = 0 }
+}
+
+pub fn Resolution.undo_choice(mut r: Resolution) {
+    let entry = r.undo.pop() ?? return
+    r.focus = entry.focus
+    r.lines = entry.lines
+    r.newline = entry.newline
+    r.manual = false
+}
+
+test "conflict blocks preserve diff3 context CRLF and reversible choices" {
+    let raw = "intro\r\n<<<<<<< HEAD\r\napple\r\n||||||| base\r\nold\r\n=======\r\npear\r\n>>>>>>> patch\r\nbetween\r\n<<<<<<< left\r\n=======\r\nplum\r\n>>>>>>> right\r\nend"
+    let r = resolution("a",raw)
+    let blocks = r.blocks()
+    assert blocks.len() == 2
+    r.focus = 1
+    r.decide(blocks[1],.Current)
+    assert r.blocks().len() == 1 && r.focus == 0
+    r.decide(blocks[0],.Both)
+    assert r.output() == "intro\r\napple\r\npear\r\nbetween\r\nend"
+    r.undo_choice()
+    r.undo_choice()
+    assert r.output() == raw && r.focus == 1
+    r.focus = 0
+    r.decide(blocks[0],.Incoming)
+    r.decide(blocks[1],.Both)
+    assert r.blocks().len() == 1
+    r.decide(r.blocks()[0],.Incoming)
+    assert r.output() == "intro\r\npear\r\nbetween\r\nplum\r\nend"
+}
+
+test "conflict blocks decline malformed input and distinguish a deletion from a blank line" {
+    for raw in ["<<<<<<< HEAD\nleft\n=======\nright\n", "<<<<<<< A\n<<<<<<< B\n=======\n>>>>>>> B\n>>>>>>> A", "<<<<<<< A\n========\n>>>>>>> B"] {
+        assert resolution("a",raw).blocks().is_empty()
+    }
+    let r = resolution("a","<<<<<<<<< A\nleft\n=========\n>>>>>>>>> B\n")
+    r.decide(r.blocks()[0],.Incoming)
+    assert r.output() == ""
+    r.undo_choice()
+    r.decide(r.blocks()[0],.Current)
+    assert r.output() == "left\n"
+    r.replace(0,.Some("edited"),false)
+    r.undo_choice()
+    assert r.output() == "edited\n"
+}
+
+test "conflict blocks support keep base and keep reversed choices" {
+    let raw = "<<<<<<< HEAD\nours\n||||||| base\norigin\n=======\ntheirs\n>>>>>>> topic\n"
+    let r = resolution("b", raw)
+    r.decide(r.blocks()[0], .Base)
+    assert r.output() == "origin\n"
+    r.undo_choice()
+    r.decide(r.blocks()[0], .Reversed)
+    assert r.output() == "theirs\nours\n"
+}

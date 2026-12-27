@@ -1,0 +1,46 @@
+namespace lizard.git
+
+test "LFS inventory reads staged blobs offline and exports only reviewed, verified content" {
+    provide { std.sys.Host,Always } {
+        std.r#test.with_temp_dir("lfs-index") { tmp =>
+            let base = std.sys.Fs.resolve(tmp)?
+            let root = "$base/checkout"
+            std.sys.Fs.create_dir(root)?
+            let _ = seed(root)?
+            let (common,dir) = locations(root)?
+            let oid = std.enc.hex_32(std.crypto.sha256("pixels"))
+            let cache = "$common/lfs/objects/${oid[0..2]}/${oid[2..4]}"
+            std.sys.Fs.make_dir_all(cache)?
+            std.sys.write_text("$cache/$oid","pixels")?
+            let pointer = "version https://git-lfs.github.com/spec/v1\noid sha256:$oid\nsize 6\n"
+            let missing = std.enc.hex_32(std.crypto.sha256("other"))
+            std.sys.write_text("$root/art\tboard",pointer)?
+            std.sys.write_text("$root/bad", "${pointer}extra\n")?
+            std.sys.write_text("$root/missing","version https://git-lfs.github.com/spec/v1\noid sha256:$missing\nsize 5\n")?
+            std.sys.write_text("$root/wrong","version https://git-lfs.github.com/spec/v1\noid sha256:$oid\nsize 9\n")?
+            let _ = run(root,["add","--","art\tboard","missing","bad","wrong"])?
+            std.sys.write_text("$root/art\tboard","unstaged")?
+            let _ = run(root,["config","filter.test.smudge","false"])?
+            let inv = lfs_inventory(root)?
+            assert inv.items.len()==3 && inv.cached==1
+            assert inv.items[0].path=="art\tboard" && inv.items[0].size==6 && inv.items[0].state==.Cached
+            assert inv.items[1].state==.Missing && inv.items[2].state==.Invalid
+            let req = LfsExport { root: root.clone(), common: common.clone(), dir: dir.clone(), item: inv.items[0].clone(), destination: "$base/export" }
+            assert (try export_lfs(req,true)).is_err()
+            req.destination = "$root/inside"
+            assert (try export_lfs(req,false)).is_err()
+            req.destination = "$base/export"
+            std.sys.write_text("$cache/$oid","broken")?
+            assert (try export_lfs(req,false)).is_err()
+            assert (try std.sys.Fs.lstat(req.destination)).is_err()
+            std.sys.write_text("$cache/$oid","pixels")?
+            export_lfs(req,false)?
+            assert std.sys.Fs.read_regular_bounded_nofollow(req.destination,6)?.to_str()?=="pixels"
+            assert (try export_lfs(req,false)).is_err()
+            req.destination = "$base/stale"
+            let _ = run(root,["add","--","art\tboard"])?
+            assert (try export_lfs(req,false)).is_err()
+            assert (try std.sys.Fs.lstat(req.destination)).is_err()
+        }?
+    }
+}

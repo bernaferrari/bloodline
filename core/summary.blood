@@ -1,0 +1,106 @@
+namespace lizard.core
+
+@derive(Copy,Eq) pub enum FileDelta { Created, Edited, Deleted, Renamed }
+pub struct SummaryFile {
+    index: u64, kind: FileDelta = .Edited, hunks: u64 = 0
+    binary: bool = false, mode: bool = false, symbols: Vec<str> = []
+}
+pub struct PatchSummary {
+    created: u64 = 0, edited: u64 = 0, deleted: u64 = 0, renamed: u64 = 0
+    binary: u64 = 0, hunks: u64 = 0, largest: Vec<SummaryFile> = []
+}
+
+// Keep identifiers only. Never echo a declaration's arguments, assigned
+// value or comment, and skip long lines such as generated or minified code.
+priv fn declaration(line: Line) -> str {
+    let text = line.text
+    if text.len() < 4 || text.len() > 512 { return "" }
+    let start = if line.tone == .Hunk { (text.find(" @@ ") ?? return "")+4 }
+        else if line.tone == .Added || line.tone == .Removed { 1u64 } else { return "" }
+    let words = text[start..text.len()].trim().replace("\t"," ").split(" ")
+    let take = false
+    for word in words {
+        if word == "" { continue }
+        if take {
+            let name = ""
+            for c in word.chars() {
+                let letter = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'
+                if !letter && (name == "" || !((c >= '0' && c <= '9') || c == '.')) { break }
+                std.text.push_char(mut name,c)
+                if name.len()>64 { return "" }
+            }
+            return name
+        }
+        match word {
+            "export" | "default" | "pub" | "priv" | "public" | "private" | "async" | "static" | "final" | "abstract" => {}
+            "fn" | "def" | "func" | "function" | "struct" | "class" | "enum" | "trait" | "interface" | "type" => take = true
+            _ => return ""
+        }
+    }
+    ""
+}
+
+priv fn Patch.symbols(p: Patch, mut item: SummaryFile) {
+    let path = p.files[item.index].name
+    let parts = path.split(".")
+    if parts.len()<2 { return }
+    match std.text.lower(parts[parts.len()-1]) {
+        "blood" | "rs" | "go" | "py" | "swift" | "js" | "jsx" | "ts" | "tsx" | "java" | "kt" | "cs" | "rb" => {}
+        _ => return
+    }
+    let start = p.files[item.index].start
+    let end = if item.index+1<p.files.len() { p.files[item.index+1].start } else { p.lines.len() }
+    // Prefer the resulting declarations when the diff renames a symbol.
+    for removed in [false,true] {
+        for i in start..end {
+            if (p.lines[i].tone == .Removed) != removed { continue }
+            let name = declaration(p.lines[i])
+            if name == "" || item.symbols.contains(name) { continue }
+            item.symbols.push(move name)
+            if item.symbols.len() == 2 { return }
+        }
+    }
+}
+
+pub fn Patch.summary(p: Patch) -> PatchSummary {
+    let result = PatchSummary {}
+    if p.plain { return result }
+    for i in 0..p.files.len() {
+        let f = p.files[i]
+        let item = SummaryFile { index: i }
+        let end = if i+1<p.files.len() { p.files[i+1].start } else { p.lines.len() }
+        for n in f.start..end {
+            let row = p.lines[n]
+            if row.tone == .Hunk { item.hunks += 1; continue }
+            if row.tone != .Note || item.hunks != 0 { continue }
+            let note = row.text
+            if note.starts_with("new file mode ") { item.kind = .Created }
+            else if note.starts_with("deleted file mode ") { item.kind = .Deleted }
+            else if note.starts_with("rename from ") { item.kind = .Renamed }
+            else if note.starts_with("old mode ") { item.mode = true }
+            else if note.starts_with("Binary files ") || note == "GIT binary patch" { item.binary = true }
+        }
+        match item.kind {
+            .Created => result.created += 1
+            .Deleted => result.deleted += 1
+            .Edited => result.edited += 1
+            .Renamed => result.renamed += 1
+        }
+        if item.binary { result.binary += 1 }
+        result.hunks += item.hunks
+        // Stable ties preserve patch order. Keep memory bounded even for
+        // thousands of metadata-only files in a single commit.
+        let at: u64 = 0
+        while at < result.largest.len() {
+            let other = p.files[result.largest[at].index]
+            if f.added+f.removed > other.added+other.removed { break }
+            at += 1
+        }
+        if at < 8 {
+            result.largest.insert(at,move item) ?? continue
+            if result.largest.len()>8 { result.largest.truncate(8) }
+        }
+    }
+    for item in mut result.largest { p.symbols(mut item) }
+    move result
+}

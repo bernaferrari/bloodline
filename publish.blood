@@ -1,0 +1,90 @@
+namespace lizard
+
+@derive(Eq) pub enum PublishAction { Create, Review(u64), Thread(u64,bool), NoteIndex(u64), FromDiff, Body(str), Draft, Decide(lizard.core.Verdict), Notes, Preview, Send, Back }
+pub struct Publishing { form: lizard.core.Publication, root: str, from_diff: bool, confirming: bool = false }
+
+pub fn App.open_review_index(a: App) -> Option<u64> {
+    if a.read_only || !a.comparison.pair.since || lizard.core.destination(a.repo.project).host=="" { return .None }
+    let .Some(.Pair { base,tip }) = a.target else { return .None }
+    let .Some(items) = a.pulls else { return .None }
+    let .Some(i) = a.pull else { return .None }
+    if i>=items.len() || items[i].head!=tip || items[i].base!=base { return .None }
+    .Some(i)
+}
+
+pub fn App.publish_action(mut a: App, move action: PublishAction) {
+    if a.read_only || a.locked || a.busy || a.plan.is_some() || lizard.core.destination(a.repo.project).host=="" { return }
+    if a.publishing.is_none() {
+        let diff = action is .FromDiff
+        if diff && a.form!=.None || !diff && a.form!=.Reviews { return }
+        let form = if action is .Create {
+            if !a.composing || a.composer.choosing { return }
+            let .Some(changes) = a.composer.changes else { return }
+            if changes.count==0 { return }
+            let .Some(proposal) = a.composer.proposal(a.repo) else { return }
+            lizard.core.Publication { proposal }
+        } else {
+            let index = match action { .Review(i) => i, .Thread(_,_) => a.pull ?? return, .FromDiff => a.open_review_index() ?? return, _ => return }
+            let .Some(items) = a.pulls else { return }
+            if index>=items.len() || a.composing { return }
+            if a.discussion is .Some(data) && data.stale && data.review.number==items[index].number { return }
+            let pr = items[index]
+            if pr.number==0 || pr.base=="" || pr.head=="" { return }
+            let proposal = lizard.core.Proposal { project:a.repo.project.clone(),title:pr.title.clone(),source:pr.source.clone(),target:pr.destination.clone(),tip:pr.head.clone(),base:pr.base.clone() }
+            let request = lizard.core.Publication { proposal,number:pr.number,start:pr.start.clone() }
+            if action is .Thread(row,toggle) {
+                let .Some(data)=a.discussion else { return }
+                if data.root!=a.repo.root || data.project!=a.repo.project || data.review.number!=pr.number ||
+                    data.review.head!=pr.head || data.review.base!=pr.base || row<data.offset || row>=data.end() { return }
+                let post=data.posts[row]
+                if (toggle && !post.resolvable) || (!toggle && !post.replyable) { return }
+                request.thread=.Some(post.clone())
+                request.toggle=toggle
+            }
+            if diff {
+                for note in a.notes.entries {
+                    if !a.matches_review(note.anchor) || note.body.trim()=="" { continue }
+                    let removed = note.anchor.new==0
+                    request.comments.push(lizard.core.InlineComment { path:note.anchor.path.clone(),line:if removed { note.anchor.old } else { note.anchor.new },
+                        side:if removed { "LEFT" } else { "RIGHT" },body:note.body.trim() })
+                }
+            }
+            move request
+        }
+        a.form = .Reviews
+        let confirming=form.toggle && form.payload()!=""
+        a.publishing = .Some(Publishing { form,confirming,root:a.repo.root.clone(),from_diff:diff })
+        return
+    }
+    let .Some(s) = std.mem.replace(mut a.publishing,.None) else { return }
+    if a.form!=.Reviews || s.root!=a.repo.root || s.form.proposal.project!=a.repo.project { a.publishing = .None; return }
+    if action is .Back {
+        if s.confirming && !s.form.toggle { s.confirming = false; a.publishing = .Some(move s); return }
+        if s.from_diff { a.form = .None }
+        a.publishing = .None
+        return
+    }
+    if s.confirming {
+        if action is .Send && s.form.payload()!="" {
+            let job = Task.Publish { root:s.root.clone(),request:s.form.clone() }
+            s.confirming = false
+            a.writing = true
+            a.queue(move job)
+        }
+        a.publishing = .Some(move s)
+        return
+    }
+    match move action {
+        .NoteIndex(i) => if i<s.form.comments.len() { s.form.note_index=i }
+        .Body(value) => if !s.form.toggle { s.form.body = move value }
+        .Draft => if s.form.number==0 && lizard.core.destination(a.repo.project).can_draft() { s.form.draft = !s.form.draft }
+        .Decide(verdict) => if s.form.number!=0 && s.form.thread.is_none() {
+            let d=lizard.core.destination(a.repo.project)
+            if verdict==.Comment || (verdict==.Approve && d.can_approve()) || d.host=="github.com" { s.form.verdict = verdict }
+        }
+        .Notes => if !s.form.comments.is_empty() { s.form.include_notes = !s.form.include_notes }
+        .Preview => s.confirming = s.form.payload()!=""
+        _ => {}
+    }
+    a.publishing = .Some(move s)
+}

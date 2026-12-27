@@ -1,0 +1,58 @@
+namespace lizard
+
+priv fn tree_view(a: App, mut v: ui.View<Msg>, w: f32) {
+    let all = a.location.all
+    let nested = !all && !a.location.folders.is_empty()
+    let header = if nested { 142.0f32 } else { 104.0f32 }
+    v.col("summary",ui.Box { h: .Fixed(header),gap: 9.0,pad: ui.Insets.xy(16.0,14.0) }) { mut v =>
+        v.row("title",ui.Box { gap: 8.0,align: .Center }) { mut v =>
+            toggle(mut v,"folder","Folders",.TreeMode(false),!all)
+            toggle(mut v,"all","All files",.TreeMode(true),all)
+            if w>=395.0 { badge(mut v,"commit",lizard.core.short(a.location.commit),ACCENT) }
+            v.space()
+            quiet(mut v,"close","Back to diff",.Back)
+        }
+        if nested {
+            let (_,prefix) = a.location.current()
+            v.row("path",ui.Box { gap: 8.0,align: .Center }) { mut v =>
+                button(mut v,"parent","‹ Up",.TreeParent,false)
+                txt(mut v,"folder",fit(mut v,prefix,w-112.0,13.0,ui.FACE_MEDIUM),13.0,INK)
+            }
+        }
+        v.row("filter",ui.Box { align: .Center,gap: 10.0 }) { mut v =>
+            field(mut v,"draft",if all { "Find a path in this commit" } else { "Filter this folder" },a.draft,false)
+            txt(mut v,"count","${a.tree_rows.len()}",12.0,DIM)
+        }
+    }
+    rule(mut v,"line",false)
+    let h = a.body_height(v.height()) - header - 1.0
+    let at = visible(a.tree_rows.len(),a.tree_offset,h,38.0)
+    v.list("tree",ui.Box { h: .Fill },at) { mut v =>
+        if a.tree_rows.is_empty() { txt(mut v,"empty",if a.draft == "" { "    No files" } else { "    No matching paths" },13.0,DIM) }
+        for pos in at.first..at.end {
+            let i = a.tree_rows[pos]
+            let entry = a.tree[i]
+            let dir = entry.mode == "040000"
+            let name = lizard.core.display(entry.path).split("/")
+            let title = name[name.len()-1]
+            let path = lizard.core.display(entry.path)
+            let prefix = if all { path[0..path.len()-title.len()].clone() } else { "" }
+            let label = match entry.mode { "120000" => "Symlink","160000" => "Submodule","100755" => "Executable",_ => "" }
+            let icon = match entry.mode { "040000" => "folder.fill","120000" => "link","160000" => "shippingbox",_ => "doc" }
+            let room = w - (if label == "" { 90.0f32 } else { 180.0f32 })
+            v.row_ix(i,ui.Box { h: .Fixed(38.0),gap: 10.0,pad: ui.Insets.xy(16.0,0.0),align: .Center,style: clickable(mut v,false,0.0) }) { mut v =>
+                v.on_click(.Blob(i))
+                if std.os.target_os() == 1 {
+                    v.icon_styled("type",icon,ui.Size { w: 16.0,h: 16.0 },ui.IconSpec {},font(mut v,14.0,if dir { ACCENT } else { DIM },ui.FACE_MEDIUM))
+                }
+                txt(mut v,"file",fit(mut v,title,if prefix=="" { room } else { room*0.55 },13.0,ui.FACE_MEDIUM),13.0,if dir { ACCENT } else { INK })
+                if prefix!="" { txt(mut v,"folder",fit(mut v,prefix,room*0.45-10.0,11.5,ui.FACE_MEDIUM),11.5,DIM) }
+                v.space()
+                if dir { chevron(mut v,"arrow",false) }
+                else if label != "" { badge(mut v,"kind",label,SOFT) }
+            }
+            v.describe(0,path)
+        }
+    }
+    wheel(mut v,.Tree,a.tree_offset,a.tree_rows.len().to_f32()*38.0-h)
+}

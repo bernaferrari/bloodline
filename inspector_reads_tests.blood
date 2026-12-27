@@ -1,0 +1,86 @@
+namespace lizard
+
+priv fn inspection_fixture() -> App {
+    let a = App {}
+    a.repo.root = "/example"
+    for i in 0..10u64 {
+        a.repo.commits.push(lizard.core.Commit { id: "id$i", parents: [], subject: "Subject $i", author: "Ada", date: "2026-12-01" })
+        a.rows.push(i)
+    }
+    let (lanes, _) = lizard.core.graph(a.repo.commits)
+    a.repo.lanes = move lanes
+    a
+}
+
+test "inspector reads open the highlighted commit without restarting or flashing stats" {
+    let a = inspection_fixture()
+    a.select(0)
+    let ticket = a.ticket
+    assert !a.advance_diff_read(1)
+    a.act(.Select(0))
+    assert a.inspecting && a.ticket == ticket && a.pending.is_some()
+    assert !a.advance_diff_read(450_000_000)
+    let scene = ui.Scene.open<Msg>(2048, 1350.0, 850.0)
+    let sh = ui.FakeShell {}
+    let key = ui.key("root").child("app").child("body").child("detail")
+    let stats = key.child("stats")
+    let _ = scene.step_with(a,mut sh,ui.OutlineText {},draw)
+    assert scene.rect_of(key.child("summary").child("title")).is_some()
+    assert scene.rect_of(key.child("empty")).is_none() && scene.rect_of(stats.child("plus")).is_none()
+    assert scene.rect_of(stats.child("slow")).is_none() && scene.rect_of(ui.key("root").child("toast-place").child("toast").child("line").child("status")).is_none()
+    assert a.advance_diff_read(450_000_001) && !a.advance_diff_read(600_000_000)
+    scene.invalidate()
+    let _ = scene.step_with(a,mut sh,ui.OutlineText {},draw)
+    assert scene.rect_of(stats.child("slow")).is_some()
+    a.pending = .None
+    a.accept(Reply {ticket,outcome:.Reviewed(lizard.core.Patch {})})
+    scene.invalidate()
+    let _ = scene.step_with(a,mut sh,ui.OutlineText {},draw)
+    assert a.diff_read == .Idle && scene.rect_of(stats.child("slow")).is_none()
+    assert scene.rect_of(key.child("empty")).is_some()
+}
+
+test "inspector reads reuse only complete commits and ignore obsolete results" {
+    let a = inspection_fixture()
+    a.select(0)
+    a.pending = .None
+    a.accept(Reply { ticket:a.ticket,outcome:.Reviewed(lizard.core.patch("one",true)) })
+    a.select(1)
+    let old = a.ticket
+    a.pending = .None
+    assert a.patch.lines.is_empty() && !a.advance_diff_read(1)
+    a.select(0)
+    assert !a.busy && a.pending.is_none() && a.patch.lines[0].text=="one"
+    a.accept(Reply { ticket:old,outcome:.Reviewed(lizard.core.patch("late",true)) })
+    assert a.patch.lines[0].text=="one" && a.recent_diffs.len()==1
+    a.select(1)
+    a.accept(Reply {ticket:a.ticket,outcome:.Reviewed(lizard.core.Patch {limited:true})})
+    a.select(1)
+    assert a.busy && a.recent_diffs.len()==1
+    a.accept(Reply {ticket:a.ticket,outcome:.Failed("Missing object")})
+    assert a.diff_read==.Idle && a.error=="Missing object"
+    a.select(0)
+    assert a.error=="" && !a.busy
+    a.open("/example")
+    a.accept(Reply {ticket:a.ticket,outcome:.Loaded { snapshot:a.repo.clone(),id:"",label:"All",limit:200 }})
+    assert a.recent_diffs.is_empty() && a.busy
+}
+
+test "inspector reads keep worktree and index selections distinct and fresh" {
+    let a = inspection_fixture()
+    a.repo.changes = [lizard.core.Change { side:.Work,code:"M",path:"file" },lizard.core.Change { side:.Index,code:"M",path:"file" }]
+    a.visible_changes = [0,1]
+    a.act(.Go(.Changes))
+    let ticket = a.ticket
+    a.act(.Select(0))
+    assert a.ticket==ticket
+    a.act(.Select(1))
+    assert a.ticket!=ticket && a.diff_read==.Queued
+    a.accept(Reply {ticket,outcome:.Reviewed(lizard.core.patch("obsolete",true))})
+    assert a.patch.lines.is_empty() && a.busy
+    a.pending = .None
+    a.accept(Reply {ticket:a.ticket,outcome:.Reviewed(lizard.core.patch("index",true))})
+    assert a.recent_diffs.is_empty()
+    a.act(.Select(0))
+    assert a.patch.lines.is_empty() && a.busy && a.pending is .Some(j) && j.task is .Review {target:.File {side:.Work,..},..}
+}

@@ -1,0 +1,113 @@
+namespace lizard
+
+@derive(Eq) pub enum BrowseAction { Open(bool), Filter(str), Pick(u64), Jump(Jump), Show, Before, Compare(bool), Name(str), Branch, Copy, Tag(lizard.core.Operation) }
+pub struct RefBrowser {
+    log: bool = false, loaded: bool = false, entries: Vec<lizard.core.RefEntry> = [], rows: Vec<u64> = []
+    filter: str = "", cursor: u64 = 0, offset: i64 = 0, room: f32 = 396.0, name: str = ""
+}
+pub const BROWSE_H: f32 = 44.0
+
+pub fn App.browsed(a: App) -> Option<lizard.core.RefEntry> {
+    if a.refs.cursor < a.refs.rows.len() { .Some(a.refs.entries[a.refs.rows[a.refs.cursor]].clone()) } else { .None }
+}
+
+pub fn App.browse_action(mut a: App, move action: BrowseAction) {
+    if action is .Open(log) {
+        if a.sheet == .None {
+            if !a.can_open_sheet() { return }
+            a.form = .None
+            a.show_sheet(.Browse)
+        } else if a.sheet != .Browse { return }
+        a.refs = RefBrowser { log,room: std.f32.round(std.num.clamp(a.height-300.0,264.0f32,528.0f32)/BROWSE_H)*BROWSE_H }
+        a.queue(.Browse { root: a.repo.root.clone(),log })
+        return
+    }
+    if a.sheet != .Browse { return }
+    let n = a.refs.rows.len()
+    match action.clone() {
+        .Filter(text) => { a.refs.filter = move text; a.filter_browser() }
+        .Pick(i) => if i < n { a.refs.cursor = i; a.refs.name = "" }
+        .Jump(to) => if n > 0 {
+            let page = std.num.max(1u64,(a.refs.room/BROWSE_H).to_u64())
+            a.refs.cursor = match to { .First => 0, .Last => n-1, .Prior => a.refs.cursor.saturating_sub(page), .Next => std.num.min(n-1,a.refs.cursor+page) }
+            a.show_browsed()
+        }
+        .Name(text) => a.refs.name = move text
+        _ => a.use_browsed(action)
+    }
+}
+
+priv fn App.use_browsed(mut a: App, action: BrowseAction) {
+    let .Some(item) = a.browsed() else { return }
+    if action == .Copy { a.copy = if a.refs.log { item.id.clone() } else { item.name.clone() }; return }
+    if action is .Tag(op) {
+        if a.read_only || a.refs.log || a.repo.session != "" { return }
+        let value = if op == .PublishTag { if a.repo.remotes.is_empty() { return }; "${if a.repo.remotes.contains("origin") { "origin" } else { a.repo.remotes[0].clone() }}/${item.name}" } else { item.name.clone() }
+        a.leave_browser()
+        a.prepare(.Run(lizard.core.Request { op,value }))
+        return
+    }
+    if !item.commit { return }
+    match action {
+        .Show => { a.leave_browser(); a.visit_commit(item.id) }
+        .Before => if item.before != "" { a.leave_browser(); a.visit_commit(item.before) }
+        .Compare(previous) => {
+            // Older on the left, so the diff reads forward in time.
+            let base = item.id.clone()
+            let tip = a.repo.head.clone()
+            if previous {
+                tip = item.id.clone()
+                base = if a.refs.log { item.before.clone() } else { a.older_tag() }
+            }
+            if base == "" || tip == "" || base == tip { a.sheet_problem = "Both sides are the same commit."; return }
+            a.leave_browser()
+            a.page = .History
+            a.inspecting = true
+            a.review(.Pair { base,tip })
+        }
+        .Branch => if !a.read_only && a.repo.session == "" {
+            let name = a.refs.name.trim()
+            if name == "" { name = "recovered-${lizard.core.short(item.id)}" }
+            a.leave_browser()
+            a.prepare(.Branch { name,id: item.id })
+        }
+        _ => {}
+    }
+}
+
+// The tag before this one in time, ignoring the filter.
+priv fn App.older_tag(a: App) -> str {
+    for i in a.refs.rows[a.refs.cursor]+1..a.refs.entries.len() {
+        if a.refs.entries[i].commit { return a.refs.entries[i].id.clone() }
+    }
+    ""
+}
+priv fn App.leave_browser(mut a: App) {
+    a.sheet_interrupted = false
+    a.close_sheet()
+}
+
+pub fn App.filter_browser(mut a: App) {
+    let needle = std.text.lower(a.refs.filter.trim())
+    a.refs.rows = []
+    for i in 0..a.refs.entries.len() { if a.refs.entries[i].matches(needle) { a.refs.rows.push(i) } }
+    a.refs.cursor = 0
+    a.refs.offset = 0
+    a.refs.name = ""
+}
+priv fn App.show_browsed(mut a: App) {
+    let y = a.refs.cursor.to_i64()*BROWSE_H.to_i64()
+    a.refs.offset = std.num.clamp(a.refs.offset,std.num.max(0i64,y+BROWSE_H.to_i64()-a.refs.room.to_i64()),y)
+    a.refs.name = ""
+}
+pub fn App.step_browser(mut a: App, down: bool) {
+    if a.refs.rows.is_empty() { return }
+    a.refs.cursor = if down { std.num.min(a.refs.rows.len()-1,a.refs.cursor+1) } else { a.refs.cursor.saturating_sub(1) }
+    a.show_browsed()
+}
+pub fn App.accept_browse(mut a: App, move entries: Vec<lizard.core.RefEntry>) {
+    if a.sheet != .Browse { return }
+    a.refs.entries = move entries
+    a.refs.loaded = true
+    a.filter_browser()
+}

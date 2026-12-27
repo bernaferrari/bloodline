@@ -1,0 +1,15 @@
+namespace lizard.git
+
+test "external comparison uses private independent copies and clears both files" {
+    provide { std.sys.Host, Always } {
+        if std.os.target_os()==2 { return }
+        let dir = comparison_files("old\n","new\n")?
+        defer clear_comparison(dir)
+        let meta = std.sys.Fs.lstat(dir)?
+        assert meta.kind == .Dir && meta.mode & 63u16 == 0
+        assert std.sys.Fs.read_text("$dir/Before")? == "old\n"
+        assert std.sys.Fs.read_text("$dir/After")? == "new\n"
+        clear_comparison(dir)
+        assert !std.sys.Fs.exists(dir)?
+    }
+}

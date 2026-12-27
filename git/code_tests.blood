@@ -1,0 +1,64 @@
+namespace lizard.git
+
+test "content search covers tracked and new files, literal text, case, words and unreadable bytes" {
+    provide { std.sys.Host,Always } {
+        std.r#test.with_temp_dir("code") { root =>
+            let _ = seed(root)?
+            std.sys.Fs.create_dir("$root/src")?
+            std.sys.write_text("$root/src/a.ts","const x = rain[0].*\n// Rainfall\n")?
+            std.sys.write_text("$root/new file.txt","rain\n")?
+            std.sys.write_text("$root/.gitignore","skip.txt\n")?
+            std.sys.write_text("$root/skip.txt","rain\n")?
+            let latin = std.bytes.Bytes.new()
+            let _ = latin.push_hex_decoded("7261696e20e90a")?
+            std.sys.Fs.write_atomic("$root/latin.txt",latin.view_of())?
+            let _ = run(root,["add","src",".gitignore"])?
+            let _ = run(root,["commit","-m","Add source"])?
+            // A filter or a text converter must never run for a search.
+            std.sys.write_text("$root/.gitattributes","*.ts filter=evil diff=evil\n")?
+            let _ = run(root,["config","--local","filter.evil.clean","touch $root/ran"])?
+            let _ = run(root,["config","--local","diff.evil.textconv","touch $root/ran"])?
+            let all = search_code(root,lizard.core.CodeQuery { text: "rain" })?
+            assert all.total == 4 && all.groups.len() == 3 && !all.cut
+            let exact = search_code(root,lizard.core.CodeQuery { text: "rain",word: true,exact_case: true })?
+            assert exact.total == 3
+            let literal = search_code(root,lizard.core.CodeQuery { text: "[0].*" })?
+            assert literal.total == 1 && literal.groups[0].path == "src/a.ts" && literal.groups[0].hits[0].line == 1
+            assert search_code(root,lizard.core.CodeQuery { text: "-e nothing" })?.total == 0
+            assert search_code(root,lizard.core.CodeQuery { text: "[0].*",history: true })?.total == 1
+            assert !(std.sys.Fs.exists("$root/ran")?)
+            assert (try search_code(root,lizard.core.CodeQuery { text: "r" })).is_err()
+        }?
+    }
+}
+
+test "history search finds removed lines on every branch and opens a file only inside the checkout" {
+    provide { std.sys.Host,Always } {
+        std.r#test.with_temp_dir("code-history") { root =>
+            let _ = seed(root)?
+            std.sys.write_text("$root/f","one\nneedle(1)\n")?
+            let _ = run(root,["add","f"])?
+            let _ = run(root,["commit","-m","Add needle"])?
+            let first = line(root,["rev-parse","HEAD"])?
+            let _ = run(root,["switch","-c","side"])?
+            std.sys.write_text("$root/f","one\n")?
+            let _ = run(root,["commit","-am","Remove needle"])?
+            let gone = line(root,["rev-parse","HEAD"])?
+            let _ = run(root,["switch","main"])?
+            let r = search_code(root,lizard.core.CodeQuery { text: "NEEDLE(1)",history: true })?
+            assert r.groups.len() == 2
+            for g in r.groups {
+                assert g.hits[0].line == 2 && g.hits[0].path == "f"
+                assert (g.id == gone && g.hits[0].removed) || (g.id == first && !g.hits[0].removed)
+            }
+            assert working_file(root,"f",2)?.lines[1].text == "needle(1)"
+            let long = ""
+            for i in 1..9001u64 { long.push("row $i\n") }
+            std.sys.write_text("$root/long",long)?
+            let p = working_file(root,"long",8000)?
+            assert p.first == 6000 && p.lines[1999].text == "row 8000"
+            let _ = run(root,["config","--local","user.name","x"])?
+            for path in ["../f","/etc/hosts","missing",""] { assert (try working_file(root,path,1)).is_err() }
+        }?
+    }
+}

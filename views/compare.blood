@@ -1,0 +1,88 @@
+namespace lizard
+
+priv fn endpoint_button(mut v: ui.View<Msg>, e: Endpoint, width: f32, base: bool, active: bool) {
+    let key = if base { "base" } else { "target" }
+    let label = if base { "Base" } else { "Target" }
+    let ink = if base { ACCENT } else { GREEN }
+    let style = v.style(ui.Style { radius: 7.0,bg: .Some(color(if active { SELECTED } else { PANEL })),hover_bg: .Some(color(BUTTON_HOVER)),
+        border: .Some(color(if active { ink } else { LINE })),border_w: 1.0 })
+    v.row(key,ui.Box { w: .Fixed(width),h: .Fixed(35.0),align: .Center,gap: 8.0,pad: ui.Insets.xy(10.0,0.0),style }) { mut v =>
+        v.on_click(.CompareTips(.Pick(base)))
+        if width >= 180.0 { txt(mut v,"label",label,11.5,DIM) }
+        let room = width - (if width >= 180.0 { 91.0f32 } else { 44.0f32 })
+        txt(mut v,"name",fit(mut v,e.title,room,13.0,ui.FACE_MEDIUM),13.0,ink)
+        v.space()
+        txt(mut v,"arrow","⌄",13.0,SOFT)
+    }
+    v.describe(if active { ui.SELECTED } else { 0u8 },"$label   ${e.title}   ${e.id}")
+}
+
+priv fn comparison_header(a: App, mut v: ui.View<Msg>, w: f32) {
+    let c = a.comparison
+    v.row("compare",ui.Box { align: .Center,gap: 7.0 }) { mut v =>
+        if !c.previous.is_empty() { quiet(mut v,"previous","‹ Back",.CompareTips(.Previous)) }
+        v.text("title","Compare",font(mut v,17.0,INK,ui.FACE_SEMIBOLD))
+        v.space()
+        if a.open_review_index().is_some() { button(mut v,"submit","Review…",.Publish(.FromDiff),false) }
+        else if w >= 514.0 && c.facts is .Some(f) {
+            txt(mut v,"left","${f.left} base only",12.0,ACCENT)
+            txt(mut v,"separator","·",12.0,DIM)
+            txt(mut v,"right","${f.right} target only",12.0,GREEN)
+        }
+        quiet(mut v,"end","End comparison",.Back)
+    }
+    v.row("endpoints",ui.Box { align: .Center,gap: 6.0 }) { mut v =>
+        let width = (w - (if std.os.target_os()==1 { 85.0f32 } else { 118.0f32 }))*0.5
+        endpoint_button(mut v,c.pair.base,width,true,c.picking_base == .Some(true))
+        tool(mut v,"reverse","arrow.left.arrow.right","Reverse",.Swap)
+        endpoint_button(mut v,c.pair.tip,width,false,c.picking_base == .Some(false))
+    }
+    v.row("mode",ui.Box { align: .Center,gap: 7.0 }) { mut v =>
+        toggle(mut v,"direct","Direct",.CompareTips(.Since(false)),!c.pair.since)
+        toggle(mut v,"since","Since split",.CompareTips(.Since(true)),c.pair.since)
+        v.space()
+        let count = a.note_count()
+        if count != 0 {
+            quiet(mut v,"copy",if count == 1 { "Copy note" } else { "Copy $count notes" },.CopyNotes)
+        } else if c.pair.since && c.facts is .Some(f) && f.ancestor != "" {
+            if w >= 420.0 { txt(mut v,"base-label","Merge base",12.0,DIM) }
+            mono(mut v,"ancestor",lizard.core.short(f.ancestor),12.0,GOLD)
+        } else if !c.pair.since && w >= 376.0 {
+            let ids = "${lizard.core.short(c.pair.base.id)} → ${lizard.core.short(c.pair.tip.id)}"
+            mono(mut v,"range",ids,11.5,DIM)
+        }
+    }
+}
+
+priv fn endpoint_picker(a: App, mut v: ui.View<Msg>, w: f32, h: f32, base: bool) {
+    let c = a.comparison
+    let n = c.choices.len()
+    let room = std.num.max(1i64,((h-90.0)/36.0).to_i64()).to_u64()
+    let start = std.num.min(c.cursor.saturating_sub(room/2),n.saturating_sub(room))
+    let end = std.num.min(n,start+room)
+    v.col("picker",ui.Box { h: .Fill,gap: 12.0,pad: ui.Insets.all(16.0) }) { mut v =>
+        v.row("search",ui.Box { align: .Center,gap: 8.0 }) { mut v =>
+            input(mut v,"query","Find a branch, tag or commit",c.filter,BG) { move text => .FilterTips(move text) }
+            quiet(mut v,"cancel","Cancel",.Cancel)
+        }
+        if n==0 { txt(mut v,"empty","No matching branches, tags or loaded commits.",13.0,SOFT); return }
+        v.col("choices",ui.Box { gap: 2.0 }) { mut v =>
+            v.on_input() { move e =>
+                match e.kind { .Wheel { dy,.. } => .Send(.CompareTips(.Move(dy>0.0))),_ => .Pass }
+            }
+            for i in start..end {
+                let item = c.choices[i]
+                let kind = match item.kind { .Some(.Local) => "Branch",.Some(.Remote) => "Remote",.Some(.Tag) => "Tag",_ => "Commit" }
+                let selected = if base { item == c.pair.base } else { item == c.pair.tip }
+                v.row_ix(i,ui.Box { align: .Center,h: .Fixed(34.0),gap: 8.0,pad: ui.Insets.xy(10.0,0.0),style: clickable(mut v,i==c.cursor,6.0) }) { mut v =>
+                    v.on_click(.CompareTips(.Select(i)))
+                    v.text_box("kind",kind,.Fixed(56.0),.Hug,font(mut v,11.5,if kind=="Tag" { GOLD } else { SOFT },ui.FACE_MEDIUM))
+                    txt(mut v,"name",fit(mut v,item.title,w-193.0,13.0,ui.FACE_MEDIUM),13.0,if selected { ACCENT } else { INK })
+                    v.space()
+                    mono(mut v,"id",lizard.core.short(item.id),11.5,DIM)
+                }
+            }
+        }
+        if n>room { txt(mut v,"position","${c.cursor+1} of $n   ·   ↑ ↓ to move   ·   Enter to choose",12.0,DIM) }
+    }
+}

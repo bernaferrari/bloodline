@@ -1,0 +1,256 @@
+namespace lizard.git
+
+// Never discover an executable through a checkout or a relative PATH entry.
+// Local inspection, rule editing and export work without this optional tool.
+priv fn lfs_client() -> str needs { std.sys.Fs } {
+    let paths: Vec<str> = if std.os.target_os()==2 { ["C:\\Program Files\\Git\\mingw64\\bin\\git-lfs.exe","C:\\Program Files\\Git LFS\\git-lfs.exe"] }
+        else { ["/opt/homebrew/bin/git-lfs","/usr/local/bin/git-lfs","/usr/bin/git-lfs"] }
+    for path in paths {
+        let resolved = std.sys.Fs.resolve(path) ?? continue
+        if std.os.target_os()!=2 && !(resolved==path || resolved.starts_with("/opt/homebrew/Cellar/git-lfs/") || resolved.starts_with("/usr/local/Cellar/git-lfs/")) { continue }
+        let meta = std.sys.Fs.lstat(resolved) ?? continue
+        if meta.kind==.File && (std.os.target_os()==2 || (meta.mode & 73u16 !=0 && meta.mode & 2u16 ==0)) { return resolved }
+    }
+    ""
+}
+
+priv fn lfs_name(value: str) -> bool {
+    if value=="" || value.len()>160 || value.starts_with("-") || value.contains("..") { return false }
+    for c in value.chars() {
+        if !(c>='a' && c<='z') && !(c>='A' && c<='Z') && !(c>='0' && c<='9') && c!='.' && c!='_' && c!='-' { return false }
+    }
+    true
+}
+
+priv fn lock_path(path: str) -> bool {
+    if path=="" || path.len()>4096 || path.starts_with("-") || path.contains("\\") || path.contains(":") || !lizard.core.printable(path) { return false }
+    for part in path.split("/") {
+        if part=="" || part=="." || part==".." || std.text.lower(part)==".git" { return false }
+    }
+    true
+}
+
+priv fn lfs_cache_guard(common: str) needs { std.sys.Fs } fails { Problem } {
+    for name in ["lfs","lfs/objects","lfs/tmp","lfs/logs","lfs/incomplete","lfs/locks"] {
+        let path = std.path.join(common,name)
+        let bad = Problem { message:"A linked or inaccessible Git LFS cache needs manual review." }
+        let st = try { std.sys.Fs.lstat(path)? } catch {
+            std.sys.IoError { kind:.NotFound,.. } => continue
+            std.sys.IoError { .. } => fail bad
+        }
+        if st.kind!=.Dir || (std.sys.Fs.resolve(path) ?? "")!=path { fail bad }
+    }
+}
+
+// Treat the remote as a review boundary. LFS also reads a separate config
+// file and custom transfer programs. Never silently change hosts or agents.
+priv fn lfs_destination(root: str,remote: str) -> str needs { std.sys.Fs,std.sys.Process,std.sys.Env,Interest } fails { Problem } {
+    let bad = Problem { message:"Choose one standard HTTPS or SSH remote. Check LFS overrides, custom transfers and local helpers in Git." }
+    if !lfs_name(remote) || !run(root,["remote"])?.lines().contains(remote) { fail bad }
+    if (std.sys.Fs.exists("$root/.lfsconfig") ?? true) || run(root,["ls-files","-z","--",".lfsconfig"])?!="" ||
+        run(root,["ls-tree","-z","HEAD","--",".lfsconfig"])?!="" { fail bad }
+    let keys = run(root,["config","--includes","--null","--name-only","--list"])?
+    for key in keys.split("\x00") {
+        let k = std.text.lower(key)
+        if k.starts_with("lfs.") && (k.ends_with(".access") || k.ends_with(".locksverify") || k=="lfs.repositoryformatversion") { continue }
+        if k=="alias.lfs" || k.starts_with("lfs.") || k.starts_with("url.") || k.starts_with("credential.") || k.starts_with("http.") ||
+            k.starts_with("include.") || k.starts_with("includeif.") || k.starts_with("filter.") || k=="core.sshcommand" || k=="core.askpass" ||
+            k.ends_with(".lfsurl") || k.ends_with(".lfspushurl") || k.ends_with(".proxy") || k.ends_with(".vcs") { fail bad }
+    }
+    let url = line(root,["remote","get-url","--all",remote.clone()])?
+    if !endpoint(url) || url.starts_with("/") || url.contains("\\") || !lizard.core.printable(url) ||
+        line(root,["remote","get-url","--push","--all",remote.clone()])?!=url { fail bad }
+    let _ = transport_destination(root,remote,false)?
+    let _ = transport_destination(root,remote,true)?
+    url
+}
+
+priv fn lfs_argv(kind: lizard.core.LfsCommand,remote: str,head: str,proof: lizard.core.LfsEvidence) -> Vec<str> fails { Problem } {
+    if !lfs_name(remote) || !valid_oid(head) { fail Problem { message:"Select a remote and commit first." } }
+    let lock = proof.lock
+    if kind==.Lock || kind==.Unlock {
+        if !lock_path(lock.path) || (kind==.Unlock && !lfs_name(lock.id)) { fail Problem { message:"Choose a valid lock and repository-relative file." } }
+    }
+    match kind {
+        .Fetch => ["lfs","fetch",remote.clone(),head.clone()]
+        .Pull => ["lfs","pull",remote.clone()]
+        .Push => ["lfs","push",remote.clone(),head.clone()]
+        .PushAll => ["lfs","push","--all",remote.clone()]
+        .Locks => ["lfs","locks","--json","--limit=200","--remote=$remote"]
+        .Lock => ["lfs","lock","--json","--remote=$remote","--",lock.path.clone()]
+        .Unlock => ["lfs","unlock","--json","--remote=$remote","--id=${lock.id}"]
+        .InspectPrune => ["lfs","prune","--dry-run","--verbose","--no-verify-remote"]
+        .Prune => ["lfs","prune","--verify-remote","--verify-unreachable","--when-unverified=halt"]
+    }
+}
+
+priv fn lfs_operation(root: str,head: str,kind: lizard.core.LfsCommand,r: lizard.core.Request) -> Invocation needs { std.sys.Fs,std.sys.Env,std.sys.Process,Interest } fails { Problem } {
+    let client = lfs_client()
+    if client=="" { fail Problem { message:"Enable Git LFS in your Git installation to use transfers and locks." } }
+    let remote = r.value
+    let args = lfs_argv(kind,remote,head,r.lfs)?
+    let url = lfs_destination(root,remote)?
+    let (common,_) = locations(root)?
+    lfs_cache_guard(common)?
+    let text = "Remote   $remote\n$url\nHEAD     $head\n\n"
+    let lock = r.lfs.lock
+    match kind {
+        .Fetch => text.push("Download LFS objects at HEAD. The working tree and branch tips stay unchanged.")
+        .Pull => {
+            clean(root,false)?
+            text.push("Download objects at HEAD and replace matching pointers in this clean checkout. No branch integration.")
+        }
+        .Push => text.push("Upload LFS objects reachable from this commit. No Git refs are pushed.")
+        .PushAll => {
+            let tips = run(root,["for-each-ref","--format=%(objectname) %(refname)","refs/heads/"])?.lines()
+            if tips.is_empty() || tips.len()>256 { fail Problem { message:"Choose a single commit for this repository." } }
+            text.push("Upload all LFS objects reachable from these local branches, including older revisions. No Git refs are pushed.\n")
+            for tip in tips {
+                let split = tip.find(" ") ?? 0
+                if split==0 || !valid_oid(tip[0..split]) { fail Problem { message:"Cannot verify branch tips." } }
+                args.push(tip[0..split].clone())
+                text.push("\n$tip")
+            }
+        }
+        .Locks => text.push("Ask this remote for up to 200 locks. Git LFS may update its local lock cache.")
+        .Lock => {
+            let indexed = run(root,["ls-files","--stage","-z","--",lock.path.clone()])?
+            if !indexed.ends_with(" 0\t${lock.path}\x00") || indexed.split("\x00").len()!=2 || !indexed.starts_with("100") || physical_file(root,lock.path).is_none() {
+                fail Problem { message:"Choose one tracked, regular file in this checkout." }
+            }
+            text.push("Request an exclusive lock on the server.\n\n${lock.path}")
+        }
+        .Unlock => text.push("Release only the reviewed lock, without force.\n\n${lock.path}\nOwner   ${lock.owner}\nSince   ${lock.since}\nID      ${lock.id}")
+        .InspectPrune => text.push("Run a local dry run of Git LFS prune. Review candidate object IDs before any deletion.")
+        .Prune => {
+            if r.lfs.objects.is_empty() || r.lfs.objects.len()>500 { fail Problem { message:"Run a fresh prune inspection before removing objects." } }
+            text.push("Delete ${r.lfs.objects.len()} local copies only after Git LFS verifies the remote, including unreachable objects. Cannot be undone locally.\n")
+            for oid in r.lfs.objects {
+                if oid.len()!=64 || !valid_oid(oid) || cache_file(common,oid).is_none() { fail Problem { message:"The cache changed. Inspect again." } }
+                text.push("\n$oid")
+            }
+        }
+    }
+    let file = std.sys.Fs.lstat(client) ?? fail Problem { message:"Git LFS changed. Refresh." }
+    let stamp = "$client ${file.inode} ${file.len}"
+    Invocation { args:move args,module_stamp:stamp,evidence: move text }
+}
+
+priv fn lfs_call(root: str,args: Vec<str>,remote: str,offline: bool) -> str needs { std.sys.Fs,std.sys.Env,std.sys.Process,Interest } fails { Problem } {
+    let bad = Problem { message:"Git LFS could not confirm completion. Check the selected remote, access and current state before retrying." }
+    if !Interest.transport() { fail Problem { message:"Transfer cancelled." } }
+    let client = lfs_client()
+    let folder = std.path.parent(client) ?? fail bad
+    let windows = std.os.target_os()==2
+    let path = if windows { "$folder;C:\\Program Files\\Git\\cmd;C:\\Windows\\System32" } else { "$folder:/usr/bin:/bin:/usr/sbin:/sbin" }
+    let cmd = command(root,["lfs"],.None)
+    let _ = cmd.args.remove(cmd.args.len()-1) ?? fail bad
+    let env: Vec<str> = ["PATH=$path","LC_ALL=C","GIT_CONFIG_NOSYSTEM=1","GIT_TERMINAL_PROMPT=0","GIT_OPTIONAL_LOCKS=0",
+        "GIT_NO_LAZY_FETCH=1","GCM_INTERACTIVE=never","GIT_NO_REPLACE_OBJECTS=1","GIT_SSH_COMMAND=ssh -o BatchMode=yes -o StrictHostKeyChecking=yes",
+        if windows { "GIT_CONFIG_GLOBAL=NUL" } else { "GIT_CONFIG_GLOBAL=/dev/null" },if offline { "GIT_ALLOW_PROTOCOL=" } else { "GIT_ALLOW_PROTOCOL=https:ssh" }]
+    for name in ["HOME","USERPROFILE","TMPDIR","SystemRoot","XDG_RUNTIME_DIR","DBUS_SESSION_BUS_ADDRESS","AppData","LOCALAPPDATA","SSH_AUTH_SOCK"] {
+        if std.sys.Env.var(name) is .Some(value) { env.push("$name=$value") }
+    }
+    cmd.env = .Some(move env)
+    cmd.timeout_ns = 120_000_000_000
+    for opt in ["lfs.basictransfersonly=true","lfs.fetchrecentalways=false","lfs.pruneremotetocheck=$remote","credential.interactive=false","credential.helper="] {
+        cmd.args.push("-c")
+        cmd.args.push(opt.clone())
+    }
+    if !offline {
+        let url = line(root,["remote","get-url",remote.clone()])?
+        if url.starts_with("https://") && url.split("/").len()>2 && (try helper(url.split("/")[2])) is .Ok(name) {
+            cmd.args.push("-c")
+            cmd.args.push("credential.helper=$name")
+        }
+    }
+    for arg in args { cmd.args.push(arg.clone()) }
+    let output = collect(cmd,"Git LFS","",true,false,false) ?? fail bad
+    output.to_str() ?? fail bad
+}
+
+priv fn lock_list(text: str) -> Vec<lizard.core.LfsLock> fails { std.json.Bad } {
+    let doc = std.json.Cursor.new(text)
+    let rows = if doc.kind()? == .Array { doc } else { doc.field("locks")? }
+    let out: Vec<lizard.core.LfsLock> = []
+    while rows.next_elem()? is .Some(row) {
+        let owner = if row.get_field("owner")? is .Some(info) && info.kind()? != .Null { info.str_or("name","")? } else { "" }
+        out.push(lizard.core.LfsLock { id:row.field("id")?.as_str()?,path:row.field("path")?.as_str()?,owner,since:row.str_or("locked_at","")? })
+        if out.len()>200 { break }
+    }
+    move out
+}
+
+priv fn parse_locks(text: str) -> Vec<lizard.core.LfsLock> fails { Problem } {
+    let bad = Problem { message:"Cannot verify the lock list. Refresh and check your Git LFS version." }
+    let rows = lock_list(text) ?? fail bad
+    if rows.len()>200 { fail bad }
+    for row in rows {
+        if !lfs_name(row.id) || !lock_path(row.path) || row.owner.len()>240 || row.since.len()>100 ||
+            (row.owner!="" && !lizard.core.printable(row.owner)) || (row.since!="" && !lizard.core.printable(row.since)) { fail bad }
+    }
+    move rows
+}
+
+priv fn prune_candidates(text: str) -> Vec<str> fails { Problem } {
+    let out: Vec<str> = []
+    let bad = Problem { message:"Could not verify the prune list. Inspect the cache in Git LFS." }
+    for raw in text.lines() {
+        let line = raw.trim()
+        if !line.starts_with("* ") { continue }
+        if line.len()<67 || line.byte(66)!=' ' { fail bad }
+        let id = line[2..66].clone()
+        if !valid_oid(id) || out.contains(id) || out.len()>=500 { fail bad }
+        let pos = 0u64
+        while pos<out.len() && out[pos]<id { pos += 1 }
+        out.insert(pos,move id) ?? fail bad
+    }
+    if out.is_empty() && !text.contains("local object") { fail bad }
+    move out
+}
+
+pub fn lfs_report(kind: lizard.core.LfsCommand,remote: str,text: str) -> lizard.core.LfsReport fails { Problem } {
+    let report = lizard.core.LfsReport { kind,remote:remote.clone() }
+    if kind==.Locks { report.locks = parse_locks(text)? }
+    if kind==.InspectPrune { report.objects = prune_candidates(text)? }
+    move report
+}
+
+priv service LfsWire {
+    fn send(root: str,args: Vec<str>,remote: str,offline: bool) -> str fails { Problem }
+}
+
+priv layer InstalledLfs: LfsWire needs { std.sys.Env,std.sys.Process,std.sys.Fs,Interest } {
+    fn send(root: str,args: Vec<str>,remote: str,offline: bool) -> str fails { Problem } {
+        lfs_call(root,args,remote,offline)?
+    }
+}
+
+priv fn publish_lfs(p: lizard.core.Plan,r: lizard.core.Request,kind: lizard.core.LfsCommand) -> str needs { std.sys.Env,std.sys.Fs,std.sys.Process,Interest } fails { Problem } {
+    provide { InstalledLfs } { checked_transfer(p,r,kind)? }
+}
+
+priv fn checked_transfer(p: lizard.core.Plan,r: lizard.core.Request,kind: lizard.core.LfsCommand) -> str needs { std.sys.Env,std.sys.Fs,std.sys.Process,Interest,LfsWire } fails { Problem } {
+    let stale = Problem { message:"Git LFS scope changed. Refresh and review again." }
+    let remote = r.value
+    let live = lfs_operation(p.root,p.head,kind,r)?
+    if p.arguments!=live.args || p.working!=live.module_stamp || p.preview!="Manual recovery only\n${live.evidence}" { fail stale }
+    if kind==.Unlock {
+        let lock = r.lfs.lock
+        let prior = LfsWire.send(p.root,["lfs","locks","--json","--remote=$remote","--id=${lock.id}"],remote,false)?
+        let locks = parse_locks(prior)?
+        if locks.len()!=1 || locks[0]!=lock { fail stale }
+    }
+    if kind==.Prune {
+        let args = lfs_argv(.InspectPrune,remote,p.head,r.lfs)?
+        let list = prune_candidates(LfsWire.send(p.root,args,remote,true)?)?
+        if list.is_empty() || list!=r.lfs.objects { fail stale }
+    }
+    if kind==.Unlock || kind==.Prune {
+        let current = plan(p.root,p.head,p.branch,p.action)?
+        if current.arguments!=p.arguments || current.preview!=p.preview || current.working!=p.working ||
+            current.index!=p.index || current.common!=p.common || current.dir!=p.dir { fail stale }
+    }
+    if identity(p.root)?!=(p.branch.clone(),p.head.clone()) { fail stale }
+    LfsWire.send(p.root,p.arguments,remote,kind==.InspectPrune)?
+}

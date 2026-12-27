@@ -1,0 +1,55 @@
+namespace lizard.git
+
+// Reads until the screen shows the text, or gives up after about ten seconds.
+priv fn wait_for(news: std.sync.Channel<lizard.core.ShellNews>, mut screen: lizard.core.Screen, run: u64, want: str) -> bool {
+    for _ in 0..400u64 {
+        match news.recv_timeout(25_000_000) {
+            .Ok(item) => if item is .Text { run: n,data } && n == run { screen.write(data.view_of()) }
+            .Err(_) => {}
+        }
+        for line in 0..screen.total() { if screen.text(line,0,screen.cols).contains(want) { return true } }
+    }
+    false
+}
+
+test "a real shell has a terminal, its size, the folder, and ends when asked" {
+    if std.os.target_os() == 2 { return }
+    provide { std.sys.Host,Always,std.tasks.Tasks = std.tasks.PoolTasks } {
+        std.r#test.with_temp_dir("bloodline-shell") { root =>
+            let asks = std.sync.Channel.unbounded<lizard.core.ShellAsk>()
+            defer (move asks).release()
+            let news = std.sync.Channel.unbounded<lizard.core.ShellNews>()
+            defer (move news).release()
+            scope {
+                let shell = fork { provide { std.sys.Env.Snapshot } { shell_loop(asks,news) } }
+                let _ = asks.try_send(.Start { run: 1,root: root.clone(),cols: 90,rows: 20 })
+                let screen = lizard.core.screen(90,20)
+                let _ = asks.try_send(.Bytes("stty size; test -t 0 && echo is-$$((40+2))-tty; pwd\r"))
+                let sized = wait_for(news,mut screen,1,"20 90")
+                let tty = wait_for(news,mut screen,1,"is-42-tty")
+                let placed = wait_for(news,mut screen,1,"bloodline-shell")
+                let _ = asks.try_send(.Resize { cols: 70,rows: 12 })
+                let _ = asks.try_send(.Bytes("stty size\r"))
+                let resized = wait_for(news,mut screen,1,"12 70")
+                // Control-C reaches the program in front, not Bloodline.
+                let _ = asks.try_send(.Bytes("sleep 60\r"))
+                let _ = asks.try_send(.Bytes("\x03"))
+                let _ = asks.try_send(.Bytes("echo after-$$((1+1))\r"))
+                let stopped = wait_for(news,mut screen,1,"after-2")
+                // A new start replaces the old shell.
+                let _ = asks.try_send(.Start { run: 2,root: root.clone(),cols: 80,rows: 10 })
+                let second = lizard.core.screen(80,10)
+                let _ = asks.try_send(.Bytes("echo again-$$((1+2)); exit\r"))
+                let again = wait_for(news,mut second,2,"again-3")
+                let ended = false
+                for _ in 0..400u64 { if news.recv_timeout(25_000_000) is .Ok(.Ended { run: 2 }) { ended = true; break } }
+                asks.close()
+                shell.join_ok()
+                assert sized && tty && placed
+                assert resized
+                assert stopped
+                assert again && ended
+            }
+        }?
+    }
+}

@@ -1,0 +1,119 @@
+namespace lizard.git
+
+pub fn new_window(read_only: bool) -> bool needs { std.sys.Process } {
+    let exe = std.sys.Process.self_path() ?? return false
+    let args: Vec<str> = if read_only { ["--read-only"] } else { [] }
+    release_child(desktop_child(exe,args) ?? return false)
+}
+
+// The chosen app first, then the usual ones. A name outside the known list
+// never reaches a command line.
+priv fn app_paths(chosen: str, usual: Vec<str>) -> Vec<str> {
+    let names: Vec<str> = []
+    if chosen != "" && usual.contains(chosen) { names.push(chosen.clone()) }
+    for name in usual { if name != chosen { names.push(name.clone()) } }
+    let paths: Vec<str> = []
+    for name in names {
+        paths.push(match name {
+            "TextEdit" => "/System/Applications/TextEdit.app"
+            "Terminal" => "/System/Applications/Utilities/Terminal.app"
+            _ => "/Applications/$name.app"
+        })
+    }
+    paths
+}
+
+pub fn open_text(path: str, chosen: str = "") -> bool needs { std.sys.Env,std.sys.Process,std.sys.Fs } {
+    if !path.starts_with("/") || (std.sys.Fs.resolve(path) ?? "") != path { return false }
+    let st = std.sys.Fs.lstat(path) ?? return false
+    if st.kind != .File || st.nlink!=1 { return false }
+    let os = std.os.target_os()
+    if os == 1 {
+        for app in app_paths(chosen,["Visual Studio Code","Cursor","Zed","TextEdit","Sublime Text","Xcode"]) {
+            if std.sys.Fs.exists(app) ?? false {
+                if release_child(desktop_child("/usr/bin/open", ["-a", app.clone(), "--", path.clone()]) ?? continue) { return true }
+            }
+        }
+        return release_child(desktop_child("/usr/bin/open", ["-t", "--", path.clone()]) ?? return false)
+    }
+    if os == 0 {
+        let editor = std.sys.Env.var("VISUAL") ?? std.sys.Env.var("EDITOR") ?? "xdg-open"
+        return release_child(desktop_child(editor, [path.clone()]) ?? return false)
+    }
+    release_child(desktop_child("cmd.exe", ["/C", "start", "", path.clone()]) ?? return false)
+}
+
+pub fn open_terminal(root: str, chosen: str = "") -> bool needs { std.sys.Process,std.sys.Fs } {
+    if !root.starts_with("/") || (std.sys.Fs.resolve(root) ?? "") != root { return false }
+    let st = std.sys.Fs.lstat(root) ?? return false
+    if st.kind != .Dir { return false }
+    let os = std.os.target_os()
+    if os == 1 {
+        for app in app_paths(chosen,["Ghostty","iTerm","Terminal","Warp"]) {
+            if std.sys.Fs.exists(app) ?? false {
+                if release_child(desktop_child("/usr/bin/open", ["-a", app.clone(), root.clone()]) ?? continue) { return true }
+            }
+        }
+        return false
+    }
+    if os == 0 {
+        for term in ["x-terminal-emulator", "ghostty", "kitty", "alacritty", "gnome-terminal"] {
+            if release_child(desktop_child(term, [root.clone()]) ?? continue) { return true }
+        }
+        return false
+    }
+    release_child(desktop_child("cmd.exe", ["/K", "cd", "/d", root.clone()]) ?? return false)
+}
+
+pub struct FileComparison { child: std.sys.IoChild, dir: str }
+
+priv fn clear_comparison(dir: str) needs { std.sys.Fs } {
+    let _ = std.sys.Fs.remove_tree(dir) ?? ()
+}
+
+priv fn comparison_files(before: [u8], after: [u8]) -> str needs { std.sys.Env,std.sys.Fs,std.sys.Random } fails { Problem } {
+    let bad = Problem { message: "Could not prepare private files for comparison." }
+    if before.len()>8388608 || after.len()>8388608 { fail bad }
+    let id = std.Uuid.v4() ?? fail bad
+    let parent = std.sys.Fs.resolve(std.sys.temp_dir()) ?? fail bad
+    let dir = std.path.join(parent,"bloodline-${id.text()}")
+    std.sys.Fs.create_dir_mode(dir,448u32) ?? fail bad
+    if (try std.sys.Fs.write_atomic("$dir/Before",before)).is_err() || (try std.sys.Fs.write_atomic("$dir/After",after)).is_err() {
+        clear_comparison(dir)
+        fail bad
+    }
+    move dir
+}
+
+pub fn file_compare(move previous: Option<FileComparison>, before: [u8], after: [u8]) -> Option<FileComparison> needs { std.sys.Fs,std.sys.Env,std.sys.Random,std.sys.Process } {
+    if move previous is .Some(item) { return .Some(move item) }
+    if std.os.target_os()!=1 { return .None }
+    let dir = comparison_files(before,after) ?? return .None
+    let exe = "/Applications/Xcode.app/Contents/Applications/FileMerge.app/Contents/MacOS/FileMerge"
+    let child = try { desktop_child(exe,["-left","$dir/Before","-right","$dir/After"])? }
+        catch { std.sys.IoError { .. } => { clear_comparison(dir); return .None } }
+    .Some(FileComparison { child,dir })
+}
+
+pub fn reap_comparison(move active: Option<FileComparison>) -> Option<FileComparison> needs { std.sys.Fs,std.sys.Process } {
+    let .Some(item) = move active else { return .None }
+    if (try item.child.try_wait()) is .Ok(.None) { return .Some(move item) }
+    let FileComparison { child,dir } = move item
+    let _ = release_child(move child)
+    clear_comparison(dir)
+    .None
+}
+
+pub fn close_comparison(move active: Option<FileComparison>) needs { std.sys.Fs,std.sys.Process } {
+    if move active is .Some(item) {
+        let FileComparison { child,dir } = move item
+        let _ = release_child(move child)
+        clear_comparison(dir)
+    }
+}
+
+test "a chosen app comes first and an unknown name is ignored" {
+    let known: Vec<str> = ["Zed","TextEdit"]
+    assert app_paths("TextEdit",known) == ["/System/Applications/TextEdit.app","/Applications/Zed.app"]
+    assert app_paths("../evil",known) == ["/Applications/Zed.app","/System/Applications/TextEdit.app"]
+}

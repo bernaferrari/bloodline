@@ -1,0 +1,130 @@
+namespace lizard.core
+
+// Every route starts with the canonical origin. Never follow a returned link.
+pub fn Destination.requests(d: Destination) -> str { d.endpoint.split("?")[0].clone() }
+pub fn Destination.api(d: Destination, path: str) -> str {
+    let url = "${d.requests()}$path"
+    if d.host=="dev.azure.com" { "$url?api-version=7.1" } else { url }
+}
+pub fn Destination.branch_endpoint(d: Destination, branch: str) -> str {
+    let ref = component(branch)
+    match d.host {
+        "github.com" => "https://api.github.com/repos/${d.path}/git/ref/heads/$ref"
+        "gitlab.com" => "https://gitlab.com/api/v4/projects/${component(d.path)}/repository/branches/$ref"
+        "bitbucket.org" => "https://api.bitbucket.org/2.0/repositories/${d.path}/refs/branches/$ref"
+        "dev.azure.com" => {
+            let parts = d.path.split("/")
+            "https://dev.azure.com/${parts[0]}/${parts[1]}/_apis/git/repositories/${parts[3]}/refs?filter=heads%2F$ref&api-version=7.1"
+        }
+        _ => ""
+    }
+}
+
+pub fn Destination.remote_tip(d: Destination, branch: str, text: str) -> str fails { std.json.Bad } {
+    let doc = std.json.Cursor.new(text)
+    match d.host {
+        "github.com" => doc.field("object")?.field("sha")?.as_str()?
+        "gitlab.com" => if doc.str_or("name","")?==branch { doc.field("commit")?.field("id")?.as_str()? } else { "" }
+        "bitbucket.org" => if doc.str_or("name","")?==branch { doc.field("target")?.field("hash")?.as_str()? } else { "" }
+        "dev.azure.com" => {
+            let refs = doc.field("value")?
+            while refs.next_elem()? is .Some(item) {
+                if item.str_or("name","")?=="refs/heads/$branch" { return item.str_or("objectId","")? }
+            }
+            ""
+        }
+        _ => ""
+    }
+}
+
+pub fn remote_info(raw: str, host: str) -> PullRequest fails { std.json.Bad } {
+    let doc = std.json.Cursor.new(raw)
+    let item = pair(doc,host)?
+    let open = match host {
+        "github.com" => doc.str_or("state","")?=="open"
+        "gitlab.com" => {
+            let refs = doc.field("diff_refs")?
+            doc.str_or("state","")?=="opened" && refs.str_or("head_sha","")?==item.head && item.start!=""
+        }
+        "bitbucket.org" => doc.str_or("state","")?=="OPEN"
+        "dev.azure.com" => doc.str_or("status","")?=="active"
+        _ => false
+    }
+    if !open { item.number=0 }
+    move item
+}
+
+pub fn Destination.can_approve(d: Destination) -> bool {
+    d.host=="github.com" || d.host=="gitlab.com" || d.host=="bitbucket.org"
+}
+pub fn Destination.can_draft(d: Destination) -> bool {
+    d.host=="github.com" || d.host=="gitlab.com" || d.host=="dev.azure.com"
+}
+
+pub fn Publication.endpoint(p: Publication) -> str {
+    let d = destination(p.proposal.project)
+    let n = p.number
+    if n==0 { return d.api("") }
+    if p.thread is .Some(item) {
+        let id = component(item.thread)
+        if d.host=="github.com" { return d.api("/$n/comments/$id/replies") }
+        if d.host=="gitlab.com" { return d.api(if p.toggle { "/$n/discussions/$id" } else { "/$n/discussions/$id/notes" }) }
+        if d.host=="dev.azure.com" { return d.api(if p.toggle { "/$n/threads/$id" } else { "/$n/threads/$id/comments" }) }
+    }
+    if d.host=="github.com" { return d.api("/$n/reviews") }
+    if p.verdict==.Approve { return d.api("/$n/approve") }
+    if d.host=="gitlab.com" { return d.api("/$n/discussions") }
+    d.api(if d.host=="dev.azure.com" { "/$n/threads" } else { "/$n/comments" })
+}
+
+pub fn Publication.method(p: Publication) -> str {
+    if !p.toggle { "POST" } else if destination(p.proposal.project).host=="gitlab.com" { "PUT" } else { "PATCH" }
+}
+
+pub fn Publication.hosted_payload(p: Publication,d: Destination) -> str {
+    let q = p.proposal
+    let msg = std.json.encode(p.body.trim())
+    if p.number==0 {
+        if q.title.trim()=="" || q.url()=="" || p.draft && !d.can_draft() || p.include_notes || p.verdict!=.Comment { return "" }
+        let prefix = if p.draft && d.host=="gitlab.com" { "Draft: " } else { "" }
+        let title = std.json.encode("$prefix${q.title}")
+        let source = std.json.encode(q.source)
+        let target = std.json.encode(q.target)
+        if d.host=="gitlab.com" { return "{\"title\":$title,\"description\":$msg,\"source_branch\":$source,\"target_branch\":$target}" }
+        if d.host=="bitbucket.org" { return "{\"title\":$title,\"description\":$msg,\"source\":{\"branch\":{\"name\":$source}},\"destination\":{\"branch\":{\"name\":$target}}}" }
+        let src = std.json.encode("refs/heads/${q.source}")
+        let dst = std.json.encode("refs/heads/${q.target}")
+        return "{\"title\":$title,\"description\":$msg,\"sourceRefName\":$src,\"targetRefName\":$dst,\"isDraft\":${p.draft}}"
+    }
+    if p.verdict==.Changes || p.draft { return "" }
+    if p.verdict==.Approve {
+        if p.include_notes || p.body.trim()!="" || !d.can_approve() { return "" }
+        return if d.host=="gitlab.com" { "{\"sha\":${std.json.encode(q.tip)}}" } else { "{}" }
+    }
+    let body = msg.clone()
+    let context = ""
+    if p.include_notes {
+        if p.note_index>=p.comments.len() || p.body.trim()!="" { return "" }
+        let c=p.comments[p.note_index]
+        if c.line==0 || c.body.trim()=="" || c.body.len()>8192 || (c.side!="LEFT" && c.side!="RIGHT") || !printable(c.path) || c.path=="" { return "" }
+        let path=std.json.encode(c.path)
+        let right=c.side=="RIGHT"
+        body = std.json.encode(c.body)
+        if d.host=="gitlab.com" {
+            if p.start=="" { return "" }
+            let key = if right { "new_line" } else { "old_line" }
+            context = ",\"position\":{\"position_type\":\"text\",\"base_sha\":${std.json.encode(q.base)},\"start_sha\":${std.json.encode(p.start)},\"head_sha\":${std.json.encode(q.tip)},\"new_path\":$path,\"old_path\":$path,\"$key\":${c.line}}"
+        } else if d.host=="bitbucket.org" {
+            let key = if right { "to" } else { "from" }
+            context = ",\"inline\":{\"path\":$path,\"$key\":${c.line}}"
+        } else {
+            let side=if right { "right" } else { "left" }
+            let point="{\"line\":${c.line},\"offset\":1}"
+            let file=std.json.encode("/${c.path}")
+            context=",\"threadContext\":{\"filePath\":$file,\"${side}FileStart\":$point,\"${side}FileEnd\":$point}"
+        }
+    } else if p.body.trim()=="" { return "" }
+    if d.host=="gitlab.com" { return "{\"body\":$body$context}" }
+    if d.host=="bitbucket.org" { return "{\"content\":{\"raw\":$body}$context}" }
+    "{\"comments\":[{\"parentCommentId\":0,\"content\":$body,\"commentType\":1}],\"status\":\"active\"$context}"
+}

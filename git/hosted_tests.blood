@@ -1,0 +1,161 @@
+namespace lizard.git
+
+// This transport has neither credential access nor network access. All writes
+// go through the same guarded dispatcher that owns the desktop confirmation.
+priv layer ReviewFixture(tip: str, base: str, writes: std.sync.Atomic<u64>, lost: bool): ReviewWire {
+    fn get(url: str) -> str fails { Problem } {
+        let repo="https://gitlab.com/api/v4/projects/team%2Frepo"
+        if url=="$repo/repository/branches/feature" { return "{\"name\":\"feature\",\"commit\":{\"id\":\"$tip\"}}" }
+        if url=="$repo/repository/branches/main" { return "{\"name\":\"main\",\"commit\":{\"id\":\"$base\"}}" }
+        if url=="$repo/merge_requests/4" {
+            return "{\"iid\":4,\"state\":\"opened\",\"author\":{},\"title\":\"Example\",\"sha\":\"$tip\",\"source_branch\":\"feature\",\"target_branch\":\"main\",\"diff_refs\":{\"base_sha\":\"$base\",\"start_sha\":\"$base\",\"head_sha\":\"$tip\"}}"
+        }
+        if url=="$repo/merge_requests/4/discussions?per_page=100" {
+            return "[{\"id\":\"ab12\",\"notes\":[{\"id\":7,\"body\":\"Hello\",\"author\":{\"username\":\"A\"},\"resolvable\":true,\"resolved\":false}]}]"
+        }
+        if url=="$repo/merge_requests/4/discussions?per_page=100&page=2" {
+            return "[{\"id\":\"ab34\",\"notes\":[{\"id\":8,\"body\":\"Later\",\"author\":{\"username\":\"B\"},\"resolvable\":true,\"resolved\":false}]}]"
+        }
+        fail Problem { message:"Unexpected fixture read." }
+    }
+    fn send(d: lizard.core.Destination,request: lizard.core.Publication,body: str) -> str fails { Problem } {
+        let _=writes.fetch_add(1,.Relaxed)
+        if lost { fail Problem {message:"Response lost."} }
+        let url=request.endpoint()
+        if url==d.api("") && request.method()=="POST" && body.contains("source_branch") { return "{\"iid\":4}" }
+        if url==d.api("/4/approve") && body.contains(tip) { return "{\"iid\":4}" }
+        if url==d.api("/4/discussions/ab12") && request.method()=="PUT" && body=="{\"resolved\":true}" {
+            return "{\"id\":\"ab12\",\"notes\":[{\"resolved\":true}]}"
+        }
+        if url==d.api("/4/discussions/ab12/notes") && body=="{\"body\":\"Thanks\"}" { return "{\"id\":9}" }
+        if url==d.api("/4/discussions/ab34/notes") && body=="{\"body\":\"Later reply\"}" { return "{\"id\":10}" }
+        fail Problem {message:"Unexpected fixture submission."}
+    }
+}
+
+priv fn exercise_wire(root: str,tip: str,base: str,writes: std.sync.Atomic<u64>) needs { std.sys.Env,std.sys.Process,Interest } fails { Problem } {
+    let q=lizard.core.Proposal { project:"gitlab.com:team/repo",source:"feature",target:"main",tip:tip.clone(),base:base.clone(),title:"Example" }
+    let create=lizard.core.Publication { proposal:q.clone(),draft:true }
+    let approval=lizard.core.Publication { proposal:q.clone(),start:base.clone(),number:4,verdict:.Approve }
+    provide { ReviewFixture(base,base,writes,false) } {
+        assert (try deliver_review(root,create)).is_err()
+        assert (try deliver_review(root,approval)).is_err()
+        assert writes.load(.Acquire)==0
+    }
+    provide { ReviewFixture(tip,base,writes,false) } {
+        assert deliver_review(root,create)?.ends_with("#4")
+        assert deliver_review(root,approval)?.ends_with("#4")
+        let posts=fetch_posts(lizard.core.destination(q.project),4,lizard.core.DiscussionCursor {})?.posts
+        let reply=lizard.core.Publication { proposal:q.clone(),number:4,start:base.clone(),thread:.Some(posts[0].clone()),body:"Thanks" }
+        assert deliver_review(root,reply)?.ends_with("#4")
+        reply.toggle=true
+        reply.body=""
+        assert deliver_review(root,reply)?.ends_with("#4")
+        let changed=posts[0].clone()
+        changed.resolved=true
+        reply.thread=.Some(changed)
+        assert (try deliver_review(root,reply)).is_err()
+        assert writes.load(.Acquire)==4
+        let later=fetch_posts(lizard.core.destination(q.project),4,lizard.core.DiscussionCursor {page:2})?.posts
+        let page_two=lizard.core.Publication {proposal:q.clone(),number:4,start:base.clone(),thread:.Some(later[0].clone()),body:"Later reply"}
+        assert deliver_review(root,page_two)?.ends_with("#4")
+        let stale=later[0].clone()
+        stale.page=1
+        page_two.thread=.Some(stale)
+        assert (try deliver_review(root,page_two)).is_err()
+        assert writes.load(.Acquire)==5
+    }
+    provide { ReviewFixture(tip,base,writes,true) } {
+        assert (try deliver_review(root,approval)).is_err()
+        assert writes.load(.Acquire)==6
+    }
+}
+
+test "hosted GitLab creation approval reply and resolution recheck both server refs with no retry" {
+    provide { std.sys.Host,Always } {
+        std.r#test.with_temp_dir("provider") { root =>
+            let base=seed(root)?
+            let _=run(root,["switch","-c","feature"])?
+            let tip=add_step(root,"two")?
+            let _=run(root,["remote","add","origin","https://gitlab.com/team/repo.git"])?
+            let _=run(root,["update-ref","refs/remotes/origin/feature",tip.clone()])?
+            let _=run(root,["update-ref","refs/remotes/origin/main",base.clone()])?
+            let writes=std.sync.Atomic.new(0u64)
+            exercise_wire(root,tip,base,writes)?
+        }?
+    }
+}
+
+test "hosted credential types never cross origins or accept injected curl directives" {
+    let bb=lizard.core.destination("bitbucket.org:a/b")
+    let gl=lizard.core.destination("gitlab.com:a/b")
+    let token="PRIVATE-TOKEN: example.token\n"
+    assert hosted_input(gl,token,"{}")?.split("\n").len()==3
+    assert hosted_input(bb,"Authorization: Basic YTpC\n","{}")?.starts_with("header = ")
+    assert (try hosted_input(bb,token,"{}")).is_err()
+    assert (try hosted_input(gl,"PRIVATE-TOKEN: token\nurl = other\n","{}")).is_err()
+    assert (try hosted_input(gl,token,"@file")).is_err()
+    assert (try hosted_input(gl,token,"{\n}")).is_err()
+}
+
+priv layer HostedCloudFixture(host: str,tip: str,base: str): ReviewWire {
+    fn get(url: str) -> str fails { Problem } {
+        let feature=url.contains("feature")
+        let ref=if feature { "feature" } else { "main" }
+        let id=if feature { tip.clone() } else { base.clone() }
+        if host=="bitbucket.org" {
+            if url.ends_with("/pullrequests/9") {
+                return "{\"id\":9,\"title\":\"Draft\",\"state\":\"OPEN\",\"author\":{},\"source\":{\"branch\":{\"name\":\"feature\"},\"commit\":{\"hash\":\"$tip\"}},\"destination\":{\"branch\":{\"name\":\"main\"},\"commit\":{\"hash\":\"$base\"}}}"
+            }
+            if url.ends_with("/refs/branches/$ref") { return "{\"name\":\"$ref\",\"target\":{\"hash\":\"$id\"}}" }
+        } else {
+            if url.ends_with("/pullrequests/9?api-version=7.1") {
+                return "{\"pullRequestId\":9,\"title\":\"Draft\",\"status\":\"active\",\"createdBy\":{},\"sourceRefName\":\"refs/heads/feature\",\"targetRefName\":\"refs/heads/main\",\"lastMergeSourceCommit\":{\"commitId\":\"$tip\"},\"lastMergeTargetCommit\":{\"commitId\":\"$base\"}}"
+            }
+            if url.ends_with("/refs?filter=heads%2F$ref&api-version=7.1") { return "{\"value\":[{\"name\":\"refs/heads/$ref\",\"objectId\":\"$id\"}]}" }
+        }
+        fail Problem {message:"Unexpected remote ref."}
+    }
+    fn send(d: lizard.core.Destination,request: lizard.core.Publication,body: str) -> str fails { Problem } {
+        let url=request.endpoint()
+        if d.host==host && request.method()=="POST" {
+            if host=="bitbucket.org" {
+                if url.ends_with("/pullrequests") && body.contains("destination") { return "{\"id\":9}" }
+                if url.ends_with("/9/comments") && body.contains("inline") { return "{\"id\":11}" }
+                if url.ends_with("/9/approve") && body=="{}" { return "{\"approved\":true}" }
+            } else {
+                if url.ends_with("/pullrequests?api-version=7.1") && body.contains("refs/heads/feature") { return "{\"pullRequestId\":9}" }
+                if url.ends_with("/9/threads?api-version=7.1") && body.contains("threadContext") { return "{\"id\":11}" }
+            }
+        }
+        fail Problem {message:"Unexpected cloud mutation."}
+    }
+}
+
+test "hosted Bitbucket and Azure creation and inline writes use exact remote identities" {
+    provide { std.sys.Host,Always } {
+        for origin in ["https://bitbucket.org/org/repo.git","https://dev.azure.com/org/project/_git/repo"] {
+            std.r#test.with_temp_dir("cloud") { root =>
+                let base=seed(root)?
+                let _=run(root,["switch","-c","feature"])?
+                let tip=add_step(root,"two")?
+                let _=run(root,["remote","add","origin",origin.clone()])?
+                let _=run(root,["update-ref","refs/remotes/origin/feature",tip.clone()])?
+                let _=run(root,["update-ref","refs/remotes/origin/main",base.clone()])?
+                let key=project(root)
+                let host=lizard.core.destination(key).host
+                let q=lizard.core.Proposal { project:key.clone(),source:"feature",target:"main",tip:tip.clone(),base:base.clone(),title:"Draft" }
+                provide { HostedCloudFixture(host,tip,base) } {
+                    assert deliver_review(root,lizard.core.Publication {proposal:q.clone()})?.ends_with("#9")
+                    if host=="dev.azure.com" { q.source="refs/heads/feature"; q.target="refs/heads/main" }
+                    let p=lizard.core.Publication {proposal:q.clone(),number:9,include_notes:true,comments:[lizard.core.InlineComment {path:"two",line:1,side:"RIGHT",body:"Which case?"}]}
+                    assert deliver_review(root,p)?.ends_with("#9")
+                    p.verdict=.Approve
+                    p.include_notes=false
+                    if host=="dev.azure.com" { assert (try deliver_review(root,p)).is_err() }
+                    else { assert deliver_review(root,p)?.ends_with("#9") }
+                }
+            }?
+        }
+    }
+}

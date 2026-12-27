@@ -1,0 +1,71 @@
+namespace lizard
+
+test "submodule inspector opens from Settings and returns without changing the selection" {
+    let a=orbit_demo()
+    a.form=.Settings
+    a.config=.Some(lizard.core.RepositorySettings { modules:[lizard.core.Setting {key:"lib",value:"a"}] })
+    a.act(.Submodule(.Inspect("lib")))
+    assert a.pending is .Some(job) && job.task is .Submodule {path:"lib",..}
+    a.pending=.None
+    a.accept(Reply {ticket:a.ticket,outcome:.Submodule(lizard.core.Submodule {root:"/example",path:"lib",recorded:"a",indexed:"b"})})
+    assert a.form==.Submodule
+    a.act(.Submodule(.Copy("b")))
+    assert a.copy=="b"
+    a.act(.Cancel)
+    assert a.form==.Settings && a.module_info.is_none()
+}
+
+test "submodule maintenance passes through trust and returns to the original inspector on cancel" {
+    let a = orbit_demo()
+    a.form = .Submodule
+    a.module_info = .Some(lizard.core.Submodule { root:"/example",path:"my lib",indexed:"pin",checkout:"old",status:.Ready })
+    a.patch.gitlink = true
+    a.act(.Submodule(.Maintain))
+    assert a.pending.is_none()
+    a.read_only = false
+    a.act(.Submodule(.Maintain))
+    assert a.pending is .Some(job) && job.task is .Prepare { action:.Run(r),.. } && r.op==.UpdateModule && r.value=="my lib" && r.id=="pin"
+    let p = lizard.core.Plan { dir:"/example/.git",root:"/example",head:"head",branch:"main",action:.Run(lizard.core.Request { op:.UpdateModule,value:"my lib",id:"pin" }),preview:"",command:"",index:"" }
+    a.pending = .None
+    a.accept(Reply { ticket:a.ticket,outcome:.Prepared { plan:p.clone(),patch:lizard.core.Patch {} } })
+    a.act(.Apply)
+    assert a.plan.is_some() && a.pending.is_none()
+    a.act(.Cancel)
+    assert a.form==.Submodule && a.plan.is_none() && a.patch.gitlink
+    a.act(.Submodule(.Maintain))
+    a.pending = .None
+    a.accept(Reply { ticket:a.ticket,outcome:.Prepared { plan:p,patch:lizard.core.Patch {} } })
+    a.act(.Trust)
+    a.act(.Apply)
+    assert a.pending is .Some(Job { task:.Apply(_),.. }) && a.locked
+}
+
+test "submodule addition renders, refuses read-only requests and reopens the inspected path after approval" {
+    let a=orbit_demo()
+    a.form=.Settings
+    a.config=.Some(lizard.core.RepositorySettings {})
+    a.act(.Submodule(.Add))
+    assert a.module_input.is_none()
+    a.read_only=false
+    a.act(.Submodule(.Add))
+    a.act(.Submodule(.Url("https://example.invalid/repo.git")))
+    a.act(.Submodule(.Path("vendor/repo")))
+    a.act(.Submodule(.Branch("main")))
+    assert a.module_input is .Some(fields) && fields.branch=="main" && fields.path=="vendor/repo"
+    let scene=ui.Scene.open<Msg>(2048,1350.0,850.0)
+    let shell=ui.FakeShell {}
+    let _=scene.step_with(a,mut shell,ui.OutlineText {},draw)
+    a.act(.Submodule(.Preview))
+    assert a.pending is .Some(j) && j.task is .Prepare {action:.Run(r),..} && r.op==.AddModule && r.value=="vendor/repo"
+    a.pending=.None
+    let p=lizard.core.Plan {dir:"/example/.git",root:"/example",head:"a",branch:"main",action:.Run(lizard.core.Request {op:.AddModule,value:"vendor/repo"}),preview:"",command:"",index:""}
+    a.accept(Reply {ticket:a.ticket,outcome:.Prepared {plan:p,patch:lizard.core.Patch {}}})
+    a.act(.Apply)
+    assert !a.writing
+    a.act(.Trust)
+    a.act(.Apply)
+    assert a.writing && a.transport && a.resume_module=="vendor/repo"
+    a.accept(Reply {ticket:a.ticket,outcome:.Applied("Add")})
+    a.accept(Reply {ticket:a.ticket,outcome:.Loaded {snapshot:lizard.core.Snapshot {root:"/example"},id:"",label:"All",limit:200}})
+    assert a.pending is .Some(Job {task:.Submodule {root:"/example",path:"vendor/repo",..},..}) && a.resume_module==""
+}

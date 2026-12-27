@@ -1,0 +1,46 @@
+namespace lizard
+
+test "issues on a commit are found, linked by keyboard, opened and removed" {
+    let a = sample()
+    a.pending = .None
+    a.busy = false
+    a.locked = false
+    a.repo.project = "owner/project"
+    a.repo.commits[0].subject = "Fix rain (#12)"
+    let id = a.repo.commits[0].id.clone()
+    let scene = ui.Scene.open<Msg>(8192,1440.0,860.0)
+    let sh = ui.FakeShell {}
+    let _ = scene.step_with(a,mut sh,ui.OutlineText {},draw)
+    let menu: Vec<Msg> = []
+    for item in context_menu_items(a,.Commit(0,id.clone())) { if item.label == "Issues…" { menu.push(item.msg.clone()) } }
+    assert menu.len() == 1
+    let _ = update(mut a,menu[0].clone(),ui.Cmds.new<Msg>())
+    assert a.sheet == .Issues && a.issue_rows().len() == 1 && a.issue_rows()[0].url == "https://github.com/owner/project/issues/12"
+    a.act(.Issue(.Type("https://linear.app/team/issue/ENG-4/x")))
+    scene.invalidate()
+    let _ = scene.step_with(a,mut sh,ui.OutlineText {},draw)
+    scene.input_with(mut a,.Key { key: .Enter },draw,update)
+    assert a.issue_rows().len() == 2 && a.issue_rows()[0].own && a.dirty && a.issues.text == ""
+    a.act(.Issue(.Visit("javascript:x")))
+    assert a.browser == ""
+    let _ = scene.step_with(a,mut sh,ui.OutlineText {},draw)
+    let .Some(r) = scene.rect_of(sheet_key().child("body").child("rows").index(0).child("open")) else { assert false; return }
+    scene.input_with(mut a,.Down { x: r.x+r.w*0.5,y: r.y+r.h*0.5 },draw,update)
+    scene.input_with(mut a,.Up { x: r.x+r.w*0.5,y: r.y+r.h*0.5 },draw,update)
+    assert a.browser == "https://linear.app/team/issue/ENG-4/x"
+    // Plain words search only after Enter, never while typing.
+    a.act(.Issue(.Type("rain gauge")))
+    assert a.pending.is_none()
+    a.act(.Issue(.Add))
+    assert a.pending is .Some(job) && job.task is .FindIssues { words: "rain gauge",.. } && !a.locked
+    a.accept_issues([lizard.core.IssueHit { key: "#5",title: "Rain",url: "https://github.com/owner/project/issues/5",open: true }])
+    a.act(.Issue(.Take(0)))
+    assert a.workspace.linked("/example",id).len() == 2
+    a.act(.Issue(.Remove("ENG-4")))
+    a.act(.Issue(.Address("http://bad")))
+    a.act(.Issue(.SaveAddress))
+    assert a.sheet_problem != "" && a.workspace.trackers.is_empty()
+    a.act(.Issue(.Address("https://x.example/{key}")))
+    a.act(.Issue(.SaveAddress))
+    assert a.workspace.tracker("/example") == "https://x.example/{key}" && a.workspace.linked("/example",id).len() == 1
+}

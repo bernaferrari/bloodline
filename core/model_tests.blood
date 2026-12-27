@@ -1,0 +1,14 @@
+namespace lizard.core
+
+test "merge lanes meet a shared parent once" {
+    let commits: Vec<Commit> = [
+        Commit { id: "m", parents: ["a", "b"], author: "Ana", date: "", subject: "merge" },
+        Commit { id: "a", parents: ["b"], author: "Bo", date: "", subject: "A" },
+        Commit { id: "b", parents: [], author: "Cy", date: "", subject: "B" }
+    ]
+    let (rows, width) = graph(commits)
+    assert rows.len() == 3 && width == 2
+    assert rows[0].edges.len() == 2 && rows[1].edges[0].to == rows[1].edges[1].to
+    assert rows[2].edges.is_empty()
+    assert filter(commits, "ana").len() == 1
+}

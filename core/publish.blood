@@ -1,0 +1,63 @@
+namespace lizard.core
+
+@derive(Eq,Copy) pub enum Verdict { Comment, Approve, Changes }
+@derive(std.Json) pub struct InlineComment { path: str, line: u64, side: str, body: str }
+pub struct Publication {
+    proposal: Proposal, number: u64 = 0, draft: bool = false, verdict: Verdict = .Comment
+    start: str = "", thread: Option<ReviewPost> = .None, toggle: bool = false, note_index: u64 = 0
+    body: str = "", comments: Vec<InlineComment> = [], include_notes: bool = false
+}
+
+@derive(std.Json) priv struct NewPull { title: str, head: str, base: str, body: str, draft: bool }
+@derive(std.Json) priv struct NewReview { commit_id: str, event: str, body: str, comments: Vec<InlineComment> }
+
+pub fn Publication.title(p: Publication) -> str {
+    if p.thread is .Some(post) { return if !p.toggle { "Send reply" } else if post.resolved { "Reopen thread" } else { "Resolve thread" } }
+    if p.include_notes && destination(p.proposal.project).host!="github.com" { return "Send line comment" }
+    if p.number==0 && destination(p.proposal.project).host=="gitlab.com" && !p.draft { return "Create merge request" }
+    if p.number==0 { return if p.draft { "Create draft" } else { "Create pull request" } }
+    match p.verdict { .Comment => "Comment", .Approve => "Approve", .Changes => "Request changes" }
+}
+
+pub fn Publication.payload(p: Publication) -> str {
+    let q = p.proposal
+    let body = p.body.trim()
+    let d = destination(q.project)
+    if d.host=="" || body.len()>8192 || q.tip=="" || q.base=="" || q.tip==q.base { return "" }
+    if p.thread.is_some() { return p.thread_payload(d) }
+    if p.toggle { return "" }
+    if d.host!="github.com" { return p.hosted_payload(d) }
+    if p.number == 0 {
+        if q.title.trim() == "" || q.url() == "" { return "" }
+        return std.json.encode(NewPull { title:q.title.clone(),head:q.source.clone(),base:q.target.clone(),body,draft:p.draft })
+    }
+    if p.verdict != .Approve && body == "" { return "" }
+    let event = match p.verdict { .Comment => "COMMENT",.Approve => "APPROVE",.Changes => "REQUEST_CHANGES" }
+    let comments: Vec<InlineComment> = []
+    let bytes = 0u64
+    if p.include_notes {
+        for c in p.comments {
+            bytes += c.body.len()
+            if bytes>32768 || c.line==0 || c.path=="" || !printable(c.path) || (c.side!="LEFT" && c.side!="RIGHT") { return "" }
+            comments.push(c.clone())
+        }
+    }
+    std.json.encode(NewReview { commit_id:q.tip.clone(),event,body,comments })
+}
+
+pub fn Publication.matches_remote(p: Publication, raw: str) -> bool {
+    if p.number==0 { return false }
+    let host = destination(p.proposal.project).host
+    if host!="github.com" {
+        let request = remote_info(raw,host) ?? return false
+        let q = p.proposal
+        return request.number==p.number && request.source==q.source && request.destination==q.target &&
+            request.base==q.base && request.head==q.tip && request.start==p.start
+    }
+    let doc = std.json.Cursor.new(raw)
+    if (doc.u64_or("number",0) ?? 0) != p.number || (doc.str_or("state","") ?? "") != "open" { return false }
+    let head = doc.field("head") ?? return false
+    let base = doc.field("base") ?? return false
+    (head.str_or("sha","") ?? "") == p.proposal.tip && (base.str_or("sha","") ?? "") == p.proposal.base &&
+        (head.str_or("ref","") ?? "") == p.proposal.source && (base.str_or("ref","") ?? "") == p.proposal.target
+}

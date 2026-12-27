@@ -1,0 +1,127 @@
+namespace lizard
+
+// The same vertical rail represents draft replays and verified cherry-picks.
+// Only a rebase row can focus an editor step. No node is a Git selection.
+priv fn result_rail(mut v: ui.View<Msg>, rows: Vec<lizard.core.ResultRow>, w: f32, focus: Option<u64>) {
+    v.scroll("result-rail",ui.Box { h: .Fill }) { mut v =>
+        for i in 0..rows.len() {
+            let item = rows[i]
+            let existing = item.role == .Existing
+            let staged = item.role == .Stage
+            let blocked = item.role == .Conflict
+            let ink = if existing { DIM } else if blocked { GOLD } else if staged { GREEN } else { ACCENT }
+            let active = item.role == .Replay && focus == .Some(item.source)
+            let style = if item.role == .Replay { clickable(mut v,active,7.0) } else { surface(mut v,BG) }
+            v.row_ix(i,ui.Box { align: .Center,gap: 8.0,h: .Fixed(56.0),pad: ui.Insets.xy(8.0,0.0),style }) { mut v =>
+                if item.role == .Replay { v.on_click(.Join(.Focus(item.source))) }
+                v.canvas_static("node",ui.Size { w: 24.0,h: 56.0 }) { mut c =>
+                    if i>0 { c.line(pt(12.0,0.0),pt(12.0,28.0),stroke(ink,2.0)) }
+                    if i+1<rows.len() {
+                        let below = if rows[i+1].role == .Existing { DIM } else { ink }
+                        c.line(pt(12.0,28.0),pt(12.0,56.0),stroke(below,2.0))
+                    }
+                    let bg = if active { SELECTED } else { BG }
+                    if existing { dot(mut c,12.0,28.0,4.5,ink) }
+                    else {
+                        dot(mut c,12.0,28.0,8.0,bg)
+                        if staged || blocked {
+                            for j in 0..6u64 {
+                                let start = j.to_f32()*1.047198
+                                c.arc(pt(12.0,28.0),6.0,start,start+0.65,stroke(ink,2.0))
+                            }
+                        } else {
+                            c.arc(pt(12.0,28.0),6.0,0.0,6.283185,stroke(ink,2.2))
+                            if i==0 || active { dot(mut c,12.0,28.0,2.8,ink) }
+                        }
+                    }
+                }
+                v.col("content",ui.Box { gap: 5.0,w: .Fill }) { mut v =>
+                    let title = if item.subject=="" { "Untitled commit" } else { item.subject.clone() }
+                    txt(mut v,"subject",fit(mut v,title,w-88.0,13.0,ui.FACE_MEDIUM),13.0,if existing { SOFT } else { INK })
+                    v.row("info",ui.Box { gap: 7.0,align: .Center }) { mut v =>
+                        let id = lizard.core.short(item.id)
+                        let note = if existing { id.clone() } else if blocked { "Conflict · $id" } else if staged { "Staged · $id" }
+                            else if item.combined>0 { "${item.combined+1} combined" }
+                            else if item.role==.Copy { "Copy of $id" } else { "From $id" }
+                        mono(mut v,"source",note,11.0,ink)
+                        if item.pauses>0 { badge(mut v,"pause",if w<265.0 { "Ⅱ" } else { "Pause" },GOLD) }
+                        if existing && (i==0 || rows[i-1].role != .Existing) { badge(mut v,"tip",if focus.is_some() { "Base" } else { "Now" },SOFT) }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn pick_history(a: App, mut v: ui.View<Msg>, w: f32, p: lizard.core.Plan, result: lizard.core.PickResult) {
+    let .Run(request) = p.action else { return }
+    let stage = request.options == .NoCommit
+    let conflict = !result.conflicts.is_empty()
+    let count = result.sources.len()
+    let rows = lizard.core.pick_rows(result,stage)
+    v.col("pick-result",ui.Box { w: .Fixed(w),h: .Fill,gap: 13.0,pad: ui.Insets.all(18.0),style: surface(mut v,BG) }) { mut v =>
+        v.row("title",ui.Box { align: .Center,gap: 9.0 }) { mut v =>
+            v.text("name",if stage { "After staging" } else if conflict { "Where Git stops" } else { "After cherry-pick" },font(mut v,17.0,INK,ui.FACE_SEMIBOLD))
+            v.space()
+            badge(mut v,"count",if stage { "No commit" } else if conflict { "Conflict" } else if count==1 { "+1 commit" } else { "+$count commits" },if conflict { GOLD } else { ACCENT })
+        }
+        branch_name(mut v,"dest",p.branch,ACCENT,w-80.0)
+        if request.mainline is .Some(m) { mono(mut v,"parent","From parent ${m.number}   ${lizard.core.short(m.id)}",12.0,SOFT) }
+        rule(mut v,"before",false)
+        result_rail(mut v,rows,w,.None)
+        rule(mut v,"line",false)
+        if conflict {
+            let file = result.conflicts[0]
+            txt(mut v,"risk",fit(mut v,"${result.conflicts.len()} to resolve   ·   $file",w-42.0,13.0,ui.FACE_MEDIUM),13.0,GOLD)
+            v.text_box("stop","Git will stop for resolution in Changes. Continue or abort there.",.Fill,.Hug,font(mut v,12.5,SOFT,ui.FACE_MEDIUM))
+        } else {
+            badge(mut v,"clean","✓  No conflicts in trial",GREEN)
+            let note = if stage { "HEAD stays at ${lizard.core.short(p.head)}. Review the staged changes before committing." }
+                else if count==1 { "The original stays in place. The copy gets a new commit ID." }
+                else { "Newest first. If Git stops, continue or abort the sequence in Changes." }
+            v.text_box("original",note,.Fill,.Hug,font(mut v,12.5,SOFT,ui.FACE_MEDIUM))
+        }
+        v.row("actions",ui.Box { gap: 8.0,align: .Center }) { mut v =>
+            button(mut v,"back","Edit selection",.Cancel,false)
+            v.space()
+            if a.patch.files.len()>1 { quiet(mut v,"files","${a.patch.files.len()} files",.Files) }
+        }
+    }
+}
+
+priv fn draft_history(a: App, mut v: ui.View<Msg>, w: f32) {
+    let s = a.studio
+    let (current,onto) = a.pair(true)
+    let active = s.cursor
+    if active<s.steps.len() && (s.steps[active].verb==.Squash || s.steps[active].verb==.Fixup) {
+        active = lizard.core.fold_parent(s.steps,active) ?? std.u64.MAX
+    }
+    let rows = if s.folds is .Some(review) {
+        // The right rail still navigates the original, untouched editor.
+        let projected = lizard.core.replay_rows(review.proposed)
+        for i in 0..projected.len() {
+            for j in 0..s.steps.len() { if projected[i].id==s.steps[j].id { projected[i].source=j; break } }
+        }
+        for fold in review.folds { if fold.selected && s.cursor==fold.source { active=fold.target; break } }
+        move projected
+    } else { lizard.core.replay_rows(s.steps) }
+    let count = rows.len()
+    let dropped = s.cursor<s.steps.len() && s.steps[s.cursor].verb == .Drop
+    let base = onto.name.clone()
+    for c in a.repo.commits { if c.id==onto.id { base = c.subject.clone(); break } }
+    rows.push(lizard.core.ResultRow { id: onto.id.clone(),subject: base,role: .Existing })
+    v.col("draft-history",ui.Box { w: .Fixed(w),h: .Fill,gap: 13.0,pad: ui.Insets.xy(12.0,18.0),style: surface(mut v,BG) }) { mut v =>
+        v.row("title",ui.Box { gap: 8.0,align: .Center }) { mut v =>
+            v.text("label","After rebase",font(mut v,15.0,INK,ui.FACE_SEMIBOLD))
+            v.space()
+            quiet(mut v,"now","Now",.TimelineView(false))
+        }
+        branch_name(mut v,"name",current.name,ACCENT,w-63.0)
+        rule(mut v,"start",false)
+        result_rail(mut v,rows,w-4.0,.Some(if dropped { std.u64.MAX } else { active }))
+        rule(mut v,"end",false)
+        let label = if dropped { "Omitted   ${lizard.core.short(s.steps[s.cursor].id)}" } else { "${if s.steps.len()==1 { "1 step" } else { "${s.steps.len()} steps" }}   →   ${commit_count(count)}" }
+        txt(mut v,"steps",label,12.5,if dropped { GOLD } else { SOFT })
+        branch_name(mut v,"onto",onto.name,GREEN,w-65.0)
+    }
+}

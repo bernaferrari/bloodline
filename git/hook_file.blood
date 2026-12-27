@@ -1,0 +1,90 @@
+namespace lizard.git
+
+// Script content is loaded only for an explicitly selected local file.
+// Configuration commands, external paths, linked files and binaries stay opaque.
+pub fn hook_file(root: str,event: str) -> lizard.core.HookFile needs { std.sys.Env,std.sys.Process,std.sys.Fs,Interest } fails { Problem } {
+    let bad = Problem { message:"Select a local UTF-8 hook under 64 KiB with no links." }
+    let (common,_) = locations(root)?
+    let info = hook_inventory(root,common)?
+    let source = for option in info.choices {
+        if option.event==event { break option.source }
+    } else { lizard.core.HookSource.Installed }
+    if source==.Template {
+        let text = "#!/bin/sh\n# $event · Add your own steps here before enabling this hook.\nexit 0\n"
+        return lizard.core.HookFile { root:root.clone(),event:event.clone(),source,text,stamp:"",parked:false,toggle:true }
+    }
+    let parked = if source==.Sample { false } else {
+        for hook in info.entries {
+            if hook.event==event && hook.label=="" && hook.state!=.Unchecked { break hook.parked }
+        } else { fail bad }
+    }
+    let name = if source==.Sample { "$event.sample" } else if parked { "$event.bloodline-disabled" } else { event.clone() }
+    let path = physical_file(info.directory,name) ?? fail bad
+    if path!=std.path.join(info.directory,name) { fail bad }
+    let meta = std.sys.Fs.lstat(path) ?? fail bad
+    let data = std.sys.Fs.read_regular_bounded_nofollow(path,65536) ?? fail bad
+    let text = data.to_str() ?? fail bad
+    if text.contains("\x00") || text.lines().len()>800 { fail bad }
+    let stamp = std.enc.hex_32(std.crypto.sha256("$path\x00${meta.inode}\x00${meta.mode}\x00$text"))
+    let toggle = info.standard && std.os.target_os()!=2 && meta.nlink==1 && meta.mode & 3584u16 == 0 &&
+        (if source==.Sample { text.starts_with("#!") } else { meta.mode & 73u16 !=0 })
+    lizard.core.HookFile { root:root.clone(),event:event.clone(),text,stamp,parked,toggle,source }
+}
+
+priv fn hook_change(root: str,r: lizard.core.Request) -> Invocation needs { std.sys.Env,std.sys.Process,std.sys.Fs,Interest } fails { Problem } {
+    let file = hook_file(root,r.value)?
+    reviewed_hook(root,r,file)?
+}
+
+priv fn reviewed_hook(root: str,r: lizard.core.Request,file: lizard.core.HookFile) -> Invocation needs { std.sys.Env,std.sys.Process,std.sys.Fs,Interest } fails { Problem } {
+    if file.stamp!=r.id || !file.toggle || r.op!=file.operation() { fail Problem { message:"Hook changed. Inspect the file again." } }
+    let (common,_) = locations(root)?
+    let name = file.event
+    if r.op==.CreateSample || r.op==.EnableSample {
+        canonical_new("$common/hooks/$name")?
+        canonical_new("$common/hooks/$name.bloodline-disabled")?
+        if r.op==.CreateSample {
+            canonical_new("$common/hooks/$name.sample")?
+            return Invocation { args:["hook-template",name.clone(),"$name.sample"],evidence:"Create an inactive $name.sample in the shared hooks folder. Enabling it requires another review.\n\n${file.text}" }
+        }
+        return Invocation { args:["hook-sample","$name.sample",name.clone()],evidence:"Install an executable copy of $name.sample for all linked worktrees. Git may run this script. Enable only if you trust it.\n\n${file.text}" }
+    }
+    let enable = file.parked
+    let from = if enable { "$name.bloodline-disabled" } else { name.clone() }
+    let to = if enable { name.clone() } else { "$name.bloodline-disabled" }
+    canonical_new("$common/hooks/$to")?
+    let note = if enable { "Subsequent Git commands may run this script. Enable only if you trust its full contents." }
+        else { "Other worktrees share this hook. A disabled copy can be restored here." }
+    Invocation { args: ["hook-file",from,to],evidence: "$note\n\n${file.text}" }
+}
+
+priv fn publish_hook(p: lizard.core.Plan,r: lizard.core.Request) -> str needs { std.sys.Env,std.sys.Process,std.sys.Fs,Interest } fails { Problem } {
+    let file = hook_file(p.root,r.value)?
+    let step = reviewed_hook(p.root,r,file)?
+    if step.args!=p.arguments || p.preview!="Manual recovery only\n${step.evidence}" { fail Problem { message:"Review the current hook first." } }
+    let source = "${p.common}/hooks/${step.args[1]}"
+    let target = "${p.common}/hooks/${step.args[2]}"
+    if file.source!=.Installed {
+        // Publish exactly the reviewed bytes, never a second copy from a path
+        // that can change. The exclusive link exposes only a complete file.
+        let mode = if file.source==.Template { 384u32 } else { 448u32 }
+        let blocked = Problem { message:"Could not publish the hook. Use a filesystem with hard links and an unused destination." }
+        let staged = std.sys.AtomicFile.create(target,mode) ?? fail blocked
+        defer std.sys.AtomicFile.abort(move staged)
+        staged.write_all(file.text) ?? fail blocked
+        std.sys.Fs.link_os(staged.temp_path(),std.path.OsPath.from_str(target)) ?? fail blocked
+        return p.command.clone()
+    }
+    // A platform rename can overwrite an existing hook. Publish exclusively
+    // with the original permissions, then recheck both files before cleanup.
+    let _ = std.sys.Fs.copy_file_with(source,target,std.sys.CopyOptions { overwrite:.FailIfExists }) ?? fail Problem { message:"Could not create the new hook file. No existing file was replaced." }
+    let partial = Problem { message:"Both hook names may exist. Check the hooks directory before continuing." }
+    let before = std.sys.Fs.lstat(source) ?? fail partial
+    let after = std.sys.Fs.lstat(target) ?? fail partial
+    let original = (std.sys.Fs.read_regular_bounded_nofollow(source,65536) ?? fail partial).to_str() ?? fail partial
+    let copy = (std.sys.Fs.read_regular_bounded_nofollow(target,65536) ?? fail partial).to_str() ?? fail partial
+    if before.nlink!=1 || after.nlink!=1 || before.mode!=after.mode || original!=copy ||
+        std.enc.hex_32(std.crypto.sha256("$source\x00${before.inode}\x00${before.mode}\x00$original"))!=r.id { fail partial }
+    std.sys.Fs.remove(source) ?? fail partial
+    p.command.clone()
+}

@@ -1,0 +1,65 @@
+namespace lizard
+
+priv fn picker_demo() -> App {
+    let a = orbit_demo()
+    a.read_only = false
+    a.repo.branch = "main"
+    a.repo.head = "m"
+    a.repo.refs = [
+        lizard.core.Ref { kind: .Local,name: "main",id: "m" },
+        lizard.core.Ref { kind: .Remote,name: "upstream/next",id: "b" },
+        lizard.core.Ref { kind: .Local,name: "preview",id: "x" },
+        lizard.core.Ref { kind: .Local,name: "release",id: "a" },
+        lizard.core.Ref { kind: .Tag,name: "v1",id: "b" }
+    ]
+    move a
+}
+
+test "branch dialog filters only local destinations and consumes background actions and escape" {
+    let a = picker_demo()
+    a.act(.Select(2))
+    a.act(.Choose(.Pick))
+    let scene = ui.Scene.open<Msg>(4096,1020.0,620.0)
+    let sh = ui.FakeShell {}
+    let _ = scene.step_with(a,mut sh,ui.OutlineText {},draw)
+    let key = ui.key("root").child("app").child("body").child("detail").child("cherry").child("target").child("branch")
+    let .Some(rect) = scene.rect_of(key) else { assert false; return }
+    let x = rect.x+rect.w*0.5
+    let y = rect.y+rect.h*0.5
+    scene.input_with(mut a,.Down { x,y },draw,update)
+    scene.input_with(mut a,.Up { x,y },draw,update)
+    assert a.picker.open && a.picker.rows==[0u64,2,3]
+    let _ = scene.step_with(a,mut sh,ui.OutlineText {},draw)
+    let .Some(field) = scene.rect_of(branch_field_key()) else { assert false; return }
+    assert field.x>100.0 && field.y>30.0 && field.x+field.w<1020.0
+    a.act(.Go(.Changes))
+    a.act(.Cherry(true))
+    assert a.choosing_pick() && !a.cherry_staged && a.page == .History
+    a.act(.BranchPicker(.Query("RELE")))
+    assert a.picker.rows==[3u64]
+    scene.input_with(mut a,.Key { key: .Escape,mods: ui.Mods {} },draw,update)
+    assert !a.picker.open && a.choosing_pick() && a.pick_destination().name=="main"
+    a.act(.BranchPicker(.Open))
+    scene.invalidate()
+    let _ = scene.step_with(a,mut sh,ui.OutlineText {},draw)
+    scene.input_with(mut a,.Key { key: .Down,mods: ui.Mods {} },draw,update)
+    let _ = scene.step_with(a,mut sh,ui.OutlineText {},draw)
+    scene.input_with(mut a,.Key { key: .Enter,mods: ui.Mods {} },draw,update)
+    assert !a.picker.open && a.pick_destination().name=="preview" && !a.writing && a.plan.is_none()
+}
+
+test "branch dialog preserves rebase mode and rejects changed identities" {
+    let a = picker_demo()
+    a.act(.Join(.Open))
+    a.act(.Join(.Choice(1)))
+    a.act(.BranchPicker(.Open))
+    assert a.picker.open && a.picker.rows == [1u64,2,3]
+    a.act(.BranchPicker(.Query("preview")))
+    a.act(.BranchPicker(.Select(0,"refs/heads/preview","x")))
+    assert a.studio.choice==1 && a.studio.peer==2 && !a.picker.open && a.pending.is_none()
+    a.act(.BranchPicker(.Open))
+    a.act(.BranchPicker(.Query("release")))
+    a.repo.refs[3].id = "moved"
+    a.act(.BranchPicker(.Select(0,"refs/heads/release","a")))
+    assert a.studio.peer==2 && a.error.contains("changed") && !a.picker.open
+}

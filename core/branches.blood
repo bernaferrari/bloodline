@@ -1,0 +1,84 @@
+namespace lizard.core
+
+// Keep repository indices stable even when current branch promotion and
+// namespace grouping change the visible order.
+pub struct Group { name: str, refs: Vec<u64> = [] }
+
+pub fn groups(refs: Vec<Ref>, section: Kind, branch: str) -> Vec<Group> {
+    let plain = Group { name: "" }
+    let folders: Vec<Group> = []
+    let positions: Map<str, u64> = Map.new()
+    for i in 0..refs.len() {
+        let r = refs[i]
+        if r.kind != section { continue }
+        if section == .Local && r.name == branch { try { plain.refs.insert(0, i)? } catch { std.NotFound {} => plain.refs.push(i) }
+            continue }
+        if (section == .Local || section == .Remote) && (try r.name.find("/")) is .Ok(slash) {
+            let prefix = r.name[0..slash].clone()
+            let pos = positions.lookup(prefix) ?? folders.len()
+            if pos == folders.len() {
+                positions.insert(prefix.clone(), pos)
+                folders.push(Group { name: prefix })
+            }
+            folders[pos].refs.push(i)
+        } else { plain.refs.push(i) }
+    }
+    let list: Vec<Group> = [plain]
+    for group in folders { list.push(group.clone()) }
+    list
+}
+
+pub fn initials(author: str, email: str = "") -> str {
+    let name = author.trim()
+    if name == "" { name = email[0..email.find("@") ?? email.len()].clone() }
+    let words = ""
+    for ch in name.chars() {
+        if ch == '<' || ch == '>' || ch == '(' || ch == ')' || ch == '[' || ch == ']' || ch == 34 || ch == 39 { continue }
+        if ch == '.' || ch == '_' || ch == '-' || ch <= 32 {
+            if words != "" && !words.ends_with(" ") { words.push(" ") }
+        } else { std.text.push_char(mut words,ch) }
+    }
+    let parts = words.trim().split(" ")
+    let result = ""
+    for i in 0..parts.len() {
+        if i == 0 || i+1 == parts.len() {
+            for ch in parts[i].chars() { std.text.push_char(mut result,ch); break }
+        }
+    }
+    if result == "" { return "?" }
+    std.text.upper(result)
+}
+
+// Same FNV-1a over UTF-16 code units, as in Git Lizard, so a person keeps one colour.
+pub fn author_color(name: str, email: str) -> u64 {
+    let key = std.text.lower(if email.trim() != "" { email.trim() } else { name.trim() })
+    let hash = 0x811c9dc5u32
+    for ch in key.chars() {
+        let code: u32 = ch
+        if code >= 65536 {
+            let pair = code-65536
+            hash = (hash ^ (0xd800 + pair/1024)).wrapping_mul(0x01000193)
+            code = 0xdc00 + pair%1024
+        }
+        hash = (hash ^ code).wrapping_mul(0x01000193)
+    }
+    hash.to_u64()%10
+}
+
+test "author color is stable over email case and display name changes" {
+    assert author_color("A","Ana@Example.invalid ") == 2 && author_color("Another","ana@example.invalid") == 2
+    assert initials("","jo-kim@example.invalid") == "JK" && initials("Ana [de] Lima") == "AL"
+}
+
+
+test "current branch promotion and folders retain source identity" {
+    let refs: Vec<Ref> = [
+        Ref { kind: .Local, name: "plain", id: "a" },
+        Ref { kind: .Local, name: "team/feature", id: "b" },
+        Ref { kind: .Local, name: "team/current", id: "c" },
+        Ref { kind: .Local, name: "team/docs", id: "d" }
+    ]
+    let folders = groups(refs, .Local, "team/current")
+    assert folders[0].refs[0] == 2 && folders[1].name == "team" && folders[1].refs[1] == 3
+    assert initials("Álvaro de Souza") == "ÁS"
+}

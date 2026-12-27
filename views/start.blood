@@ -1,0 +1,75 @@
+namespace lizard
+
+priv fn recent_row(mut v: ui.View<Msg>, path: str, i: u64) {
+    v.row_ix(i,ui.Box { h: .Fixed(48.0), gap: 12.0, align: .Center, pad: ui.Insets.xy(10.0,0.0), style: clickable(mut v,false,7.0) }) { mut v =>
+        v.on_click(.Recent(i))
+        if std.os.target_os() == 1 {
+            v.icon_styled("folder","folder",ui.Size { w: 18.0,h: 18.0 },ui.IconSpec {},font(mut v,17.0,SOFT,ui.FACE_MEDIUM))
+        }
+        txt(mut v,"name",fit(mut v,leaf(path),182.0,14.0,ui.FACE_MEDIUM),14.0,INK)
+        v.space()
+        let parent = std.path.parent(path) ?? ""
+        let face = ui.Font.sized(12.0,ui.FACE_REGULAR)
+        let start = 0u64
+        while start < parent.len() && v.measure_text(parent[start..parent.len()],face) > 228.0 {
+            let suffix = parent[start..parent.len()].clone()
+            let next = suffix.find("/") ?? suffix.find("\\") ?? suffix.len()-1
+            start += next+1
+        }
+        let trail = if start == 0 { parent.clone() } else { "…/${parent[start..parent.len()]}" }
+        v.text("foldername",trail,font(mut v,12.0,DIM,ui.FACE_REGULAR))
+        chevron(mut v,"next",false)
+    }
+}
+
+priv fn welcome(a: App, mut v: ui.View<Msg>) {
+    if a.form == .Account { let width = v.width(); account_view(a,mut v,width); return }
+    let title = match a.start { .Open => a.translate("Open a repository"), .Clone => a.translate("Clone a repository"), .Init => a.translate("Create a repository") }
+    v.col("welcome",ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v =>
+        v.col("start",ui.Box { w: .Fixed(514.0), gap: 18.0 }) { mut v =>
+            v.row("heading",ui.Box { gap: 12.0, align: .Center }) { mut v =>
+                mark(mut v,colors(a))
+                headline(mut v,if a.busy { a.translate("Opening repository…") } else { title })
+                v.space()
+                if a.busy || a.repo.root != "" { quiet(mut v,"back",if a.busy { a.translate("Cancel") } else { a.translate("Back") },.Cancel) }
+            }
+            if a.busy {
+                if std.os.target_os() == 1 && a.requested_root != "" {
+                    txt(mut v,"access",a.translate("If macOS asks for folder access, respond to the prompt."),13.0,SOFT)
+                }
+                return
+            }
+            if a.requested_root != "" && a.error != "" && a.start == .Open {
+                txt(mut v,"access",a.translate("Choose the repository folder again or retry after checking access."),13.0,SOFT)
+            }
+            let src_style = input_style(mut v, a.source == "", NAV)
+            let dst_style = input_style(mut v, a.destination == "", NAV)
+            if a.start == .Clone {
+                v.field("source",a.translate("HTTPS, SSH or absolute path · no credentials"),a.source,ui.FieldSpec { w: .Fill, h: .Fixed(32.0), style: src_style }) { move text => .Source(move text) }
+            }
+            v.row("path",ui.Box { gap: 10.0, align: .Center }) { mut v =>
+                v.field("destination",if a.start == .Open { a.translate("Repository path") } else { a.translate("Absolute path to a new folder") },a.destination,ui.FieldSpec { w: .Fill, h: .Fixed(32.0), style: dst_style }) { move text => .Destination(move text) }
+                if a.start == .Open && a.destination == "" { button(mut v,"pick",a.translate("Choose folder…"),.Open,true) }
+                else if a.destination != "" { button(mut v,"continue",match a.start { .Open => a.translate("Open"), .Clone => a.translate("Clone"), .Init => a.translate("Create") },.Launch,true) }
+            }
+            if a.start != .Open { txt(mut v,"note",a.translate("Use a trusted folder. Git may run configured programs."),12.0,GOLD) }
+            v.row("modes",ui.Box { gap: 6.0, align: .Center }) { mut v =>
+                if a.start == .Open && (a.read_only || a.requested_root == "") { quiet(mut v,"paste",a.translate("Use copied folder…"),.Desktop(.PasteFolder)) }
+                if a.start != .Open { quiet(mut v,"open",a.translate("Open existing"),.Start(.Open)) }
+                if !a.read_only {
+                    if a.start != .Clone { quiet(mut v,"clone",a.translate("Clone repository…"),.Start(.Clone)) }
+                    if a.start != .Init { quiet(mut v,"init",a.translate("Initialize…"),.Start(.Init)) }
+                    if a.start == .Clone { v.space(); quiet(mut v,"login",a.translate("GitHub sign-in…"),.Account) }
+                }
+                if a.requested_root != "" { quiet(mut v,"retry",a.translate("Retry"),.Refresh) }
+            }
+            if a.start == .Open && !a.workspace.recent.is_empty() {
+                rule(mut v,"line",false)
+                txt(mut v,"recent",a.translate("Recent repositories"),12.0,DIM)
+                v.col("items",ui.Box {}) { mut v =>
+                    for i in 0..std.num.min(4u64,a.workspace.recent.len()) { recent_row(mut v,a.workspace.recent[i],i) }
+                }
+            }
+        }
+    }
+}

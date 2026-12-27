@@ -1,0 +1,82 @@
+namespace lizard.git
+
+priv fn check_tip(root: str, reference: str, id: str) needs { std.sys.Process,std.sys.Env,Interest } fails { Problem } {
+    if reference == "" { return }
+    if !reference.starts_with("refs/heads/") && !reference.starts_with("refs/remotes/") { fail Problem { message: "Choose a branch." } }
+    let _ = run(root,["check-ref-format",reference.clone()])?
+    if line(root,["rev-parse","--revs-only","--end-of-options",reference.clone()])? != id {
+        fail Problem { message: "The selected branch moved. Refresh and preview again." }
+    }
+}
+
+pub fn replay_steps(root: str, head: str, target: lizard.core.Request) -> Vec<lizard.core.ReplayStep> needs { std.sys.Process,std.sys.Env,Interest } fails { Problem } {
+    let other = target.id
+    let reference = target.reference
+    if !valid_oid(head) || !valid_oid(other) { fail Problem { message: "Choose two commits." } }
+    check_tip(root,reference,other)?
+    let rows = run(root,["log","--reverse","--topo-order","--max-count=61","--format=%H%x09%P%x09%s","$other..$head","--"])?.lines()
+    if rows.len() > 60 { fail Problem { message: "Preview supports up to 60 local commits." } }
+    let steps: Vec<lizard.core.ReplayStep> = []
+    for row in rows {
+        let parts = row.split("\t")
+        if parts.len() < 3 || !valid_oid(parts[0]) || !valid_oid(parts[1]) {
+            fail Problem { message: "This range includes a merge or root. Choose Merge or a linear range." }
+        }
+        let at = parts[0].len()+parts[1].len()+2
+        steps.push(lizard.core.ReplayStep { id: parts[0].clone(),parent: parts[1].clone(),subject: row[at..row.len()].clone() })
+    }
+    move steps
+}
+
+priv fn checked_order(originals: Vec<lizard.core.ReplayStep>, edits: Vec<lizard.core.ReplayStep>) -> Vec<lizard.core.ReplayStep> fails { Problem } {
+    if edits.is_empty() { return originals.clone() }
+    let seen: Vec<str> = []
+    if edits.len() != originals.len() { fail Problem { message: "The replay range changed. Reopen the editor." } }
+    for edit in edits {
+        let copy = edit.clone()
+        copy.verb = .Pick
+        copy.message = ""
+        copy.pause_after = false
+        if !originals.contains(copy) || seen.contains(edit.id) {
+            fail Problem { message: "Invalid or repeated commit in replay order." }
+        }
+        seen.push(edit.id.clone())
+    }
+    let problem = lizard.core.replay_error(edits)
+    if problem != "" { fail Problem { message: problem } }
+    edits.clone()
+}
+
+// Construct a normal single-parent commit with a different subject.
+// Git's sequencer sees only "pick <oid>", so no untrusted text reaches
+// a script, and a reword after a conflict survives a process restart.
+// Preview computes the same object ID without adding it to the database.
+priv fn reword_id(root: str, step: lizard.core.ReplayStep, write: bool) -> str needs { std.sys.Env, std.sys.Process, Interest } fails { Problem } {
+    let c = original(root,step.id)?
+    if c.parent != step.parent || c.title != step.subject {
+        fail Problem { message: "Reword requires a single subject line followed by a blank line." }
+    }
+    let old = body(c)
+    let prefix = c.raw.len()-old.len()
+    let raw = "${c.raw[0..prefix]}${step.message}${old[c.title.len()..old.len()]}"
+    let args: Vec<str> = ["hash-object","-t","commit","--stdin"]
+    if write { args.push("-w") }
+    let oid = invoke(root,args,false,raw)?.trim()
+    if !valid_oid(oid) { fail Problem { message: "Cannot prepare the reworded commit." } }
+    oid
+}
+
+priv fn sequence(root: str, steps: Vec<lizard.core.ReplayStep>) -> str needs { std.sys.Env, std.sys.Process, Interest } fails { Problem } {
+    let problem = lizard.core.replay_error(steps)
+    if problem != "" { fail Problem { message: problem } }
+    let text = ""
+    for step in steps {
+        if !valid_oid(step.id) { fail Problem { message: "Invalid replay commit." } }
+        if step.verb == .Reword {
+            let id = reword_id(root,step,true)?
+            text.push("pick $id\n")
+        } else { text.push("${step.verb.word()} ${step.id}\n") }
+        if step.pause_after { text.push("break\n") }
+    }
+    text
+}

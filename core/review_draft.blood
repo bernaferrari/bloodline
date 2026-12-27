@@ -1,0 +1,91 @@
+namespace lizard.core
+
+pub struct Proposal {
+    project: str, source: str, tip: str, target: str, base: str, title: str = ""
+}
+pub struct ReviewRange {
+    count: u64, commits: Vec<Commit>, files: Vec<File> = [], total: u64 = 0, added: u64 = 0, removed: u64 = 0
+}
+
+pub struct Composer {
+    choosing: bool = false, changes: Option<ReviewRange> = .None
+    targets: Vec<Ref> = [], selected: u64 = 0, title: str = "", filter: str = "", problem: str = ""
+}
+
+// Use only published, distinct tips observed in this checkout. A local branch
+// with the same name on another remote is not evidence of a push to origin.
+pub fn composer(repo: Snapshot) -> Composer {
+    let c = Composer {}
+    if repo.head == "" || repo.branch == "" {
+        c.problem = "Check out the branch you want to publish."
+        return c
+    }
+    let pushed = false
+    for r in repo.refs {
+        if r.kind != .Remote || !r.name.starts_with("origin/") || !r.on_graph() { continue }
+        if r.name == "origin/${repo.branch}" { pushed = r.id == repo.head; continue }
+        if r.id == repo.head { continue }
+        let name = r.name[7..r.name.len()].clone()
+        if name == "main" || (name == "master" && (c.targets.is_empty() || c.targets[c.selected].name != "main")) { c.selected = c.targets.len() }
+        c.targets.push(Ref { kind: .Remote, name, id: r.id.clone() })
+    }
+    if !pushed { c.problem = "Fetch or push so the branch on origin matches this commit." }
+    else if c.targets.is_empty() { c.problem = "Fetch another branch from origin with a different tip." }
+    c
+}
+
+pub fn Composer.proposal(c: Composer, repo: Snapshot) -> Option<Proposal> {
+    if c.problem != "" || c.selected >= c.targets.len() { return .None }
+    let t = c.targets[c.selected]
+    .Some(Proposal { project: repo.project.clone(),source: repo.branch.clone(),tip: repo.head.clone(),
+        target: t.name.clone(),base: t.id.clone(),title: c.title.trim().clone() })
+}
+
+pub fn Destination.prefill(d: Destination) -> bool { d.host == "github.com" || d.host == "gitlab.com" }
+
+pub fn component(value: str) -> str {
+    let out = ""
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' || b == '_' || b == '.' || b == '~' {
+            std.text.push_char(mut out,std.text.Char(b.to_u32()))
+        } else { out.push("%"); out.push(std.text.upper(std.enc.hex_str([b]))) }
+    }
+    out
+}
+
+pub fn Proposal.url(p: Proposal) -> str {
+    let d = destination(p.project)
+    if d.host == "" || p.source == p.target || p.source == "" || p.target == "" || p.tip == p.base || p.title.len() > 256 { return "" }
+    for i in 0..p.title.len() { if p.title.byte(i) < 32 || p.title.byte(i) == 127 { return "" } }
+    let src = component(p.source)
+    let dst = component(p.target)
+    let title = component(p.title)
+    let root = "https://${d.host}/${d.path}"
+    match d.host {
+        "github.com" => {
+            let extra = if title == "" { "" } else { "&title=$title" }
+            "$root/compare/$dst...$src?expand=1$extra"
+        }
+        "gitlab.com" => {
+            let extra = if title == "" { "" } else { "&merge_request[title]=$title" }
+            "$root/-/merge_requests/new?merge_request[source_branch]=$src&merge_request[target_branch]=$dst$extra"
+        }
+        "bitbucket.org" => "$root/pull-requests/new?source=$src&dest=$dst"
+        "dev.azure.com" => "$root?path=/pullrequestcreate&sourceRef=refs%2Fheads%2F$src&targetRef=refs%2Fheads%2F$dst"
+        _ => ""
+    }
+}
+
+test "review composer encodes all four provider destinations and rejects unknown hosts" {
+    let p = Proposal { project: "org/repo", source: "feat/å#1", tip: "1", target: "fix/a&x", base: "2", title: "Use 5% + B" }
+    assert p.url() == "https://github.com/org/repo/compare/fix%2Fa%26x...feat%2F%C3%A5%231?expand=1&title=Use%205%25%20%2B%20B"
+    p.project = "gitlab.com:a/b/c"
+    assert p.url() == "https://gitlab.com/a/b/c/-/merge_requests/new?merge_request[source_branch]=feat%2F%C3%A5%231&merge_request[target_branch]=fix%2Fa%26x&merge_request[title]=Use%205%25%20%2B%20B"
+    p.project = "bitbucket.org:a/b"
+    assert p.url() == "https://bitbucket.org/a/b/pull-requests/new?source=feat%2F%C3%A5%231&dest=fix%2Fa%26x"
+    p.project = "dev.azure.com:a/b/_git/c"
+    assert p.url() == "https://dev.azure.com/a/b/_git/c?path=/pullrequestcreate&sourceRef=refs%2Fheads%2Ffeat%2F%C3%A5%231&targetRef=refs%2Fheads%2Ffix%2Fa%26x"
+    p.project = "elsewhere.invalid:a/b"
+    assert p.url() == ""
+}

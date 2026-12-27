@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Bloodline
+GenericName=Git Client
+Comment=Explore history and review Git changes
+Exec=bloodline %f
+Icon=bloodline
+Terminal=false
+Categories=Development;RevisionControl;
+StartupWMClass=Bloodline

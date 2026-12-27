@@ -1,0 +1,49 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <title>Bloodline</title>
+  <desc>A luminous ruby branch folds back onto three commits to form the letter B.</desc>
+  <defs>
+    <path id="tile" d="M375 100H649C744 100 791 100 841 129C865 143 881 159 895 183C924 233 924 280 924 375V649C924 744 924 791 895 841C881 865 865 881 841 895C791 924 744 924 649 924H375C280 924 233 924 183 895C159 881 143 865 129 841C100 791 100 744 100 649V375C100 280 100 233 129 183C143 159 159 143 183 129C233 100 280 100 375 100Z"/>
+    <linearGradient id="enamel" x2=".23" y2="1">
+      <stop stop-color="#391224"/><stop offset=".44" stop-color="#180d19"/><stop offset="1" stop-color="#100916"/>
+    </linearGradient>
+    <linearGradient id="rim" x2=".3" y2="1">
+      <stop stop-color="#a66d81"/><stop offset=".35" stop-color="#553145"/><stop offset=".86" stop-color="#241125"/><stop offset="1" stop-color="#47152a"/>
+    </linearGradient>
+    <radialGradient id="backlight" cx=".49" cy=".5" r=".53">
+      <stop stop-color="#d0164c" stop-opacity=".46"/><stop offset=".64" stop-color="#a10938" stop-opacity=".23"/><stop offset="1" stop-color="#a10938" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="ruby" x1=".1" y1="0" x2=".6" y2="1">
+      <stop stop-color="#ff8271"/><stop offset=".18" stop-color="#ff385b"/><stop offset=".45" stop-color="#e60742"/><stop offset=".66" stop-color="#ff1745"/><stop offset=".88" stop-color="#fe3e5a"/><stop offset="1" stop-color="#ff7866"/>
+    </linearGradient>
+    <linearGradient id="light" x2=".6" y2="1">
+      <stop stop-color="#ffe1b5"/><stop offset=".3" stop-color="#ff8598"/><stop offset=".58" stop-color="#ff334a"/><stop offset=".84" stop-color="#ffb094"/><stop offset="1" stop-color="#fff1c3"/>
+    </linearGradient>
+    <radialGradient id="pearl" cx=".36" cy=".25" r=".82">
+      <stop stop-color="#fff"/><stop offset=".54" stop-color="#fff7ee"/><stop offset=".86" stop-color="#ffccc0"/><stop offset="1" stop-color="#ff7e83"/>
+    </radialGradient>
+    <filter id="shade" x="-.3" y="-.3" width="1.6" height="1.6"><feGaussianBlur stdDeviation="13"/></filter>
+    <filter id="bloom" x="-.5" y="-.5" width="2" height="2"><feGaussianBlur stdDeviation="32"/></filter>
+    <path id="line" d="M350 274V750M350 274H545C728 274 728 500 545 500H350M350 500H574C786 500 786 750 574 750H350"/>
+    <g id="commit">
+      <circle r="80" fill="#740221"/>
+      <circle r="76" fill="url(#ruby)"/>
+      <circle r="56" fill="#ce1033"/>
+      <circle r="48" fill="url(#pearl)"/>
+      <circle r="48" fill="none" stroke="#fff7ee" stroke-width="3"/>
+    </g>
+  </defs>
+  <use xlink:href="#tile" transform="translate(0 17)" filter="url(#shade)" fill="#180419" opacity=".32"/>
+  <use xlink:href="#tile" fill="url(#enamel)" stroke="url(#rim)" stroke-width="5"/>
+  <use xlink:href="#tile" fill="url(#backlight)"/>
+  <g fill="none" stroke-linecap="round" stroke-linejoin="round">
+    <use xlink:href="#line" stroke="#ff003d" stroke-width="122" opacity=".5" filter="url(#bloom)"/>
+    <use xlink:href="#line" stroke="#6e011e" stroke-width="105" transform="translate(0 7)"/>
+    <use xlink:href="#line" stroke="#ff7996" stroke-width="97"/>
+    <use xlink:href="#line" stroke="url(#ruby)" stroke-width="93"/>
+    <use xlink:href="#line" stroke="url(#light)" stroke-width="25" opacity=".44" transform="translate(-10 -16)" filter="url(#shade)"/>
+    <path d="M398 240H538C637 240 691 303 691 377M400 466H532M591 468C688 468 766 533 766 625M318 347V430M318 573V677" stroke="url(#light)" stroke-width="6" opacity=".82"/>
+  </g>
+  <use xlink:href="#commit" x="350" y="274"/>
+  <use xlink:href="#commit" x="350" y="500"/>
+  <use xlink:href="#commit" x="350" y="750"/>
+</svg>

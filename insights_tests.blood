@@ -1,0 +1,38 @@
+namespace lizard
+
+test "statistics open from the palette, change pages by key and continue as a search" {
+    let a = sample()
+    a.pending = .None
+    a.busy = false
+    a.locked = false
+    let scene = ui.Scene.open<Msg>(8192,1440.0,860.0)
+    let sh = ui.FakeShell {}
+    let _ = scene.step_with(a,mut sh,ui.OutlineText {},draw)
+    scene.input_with(mut a,.Key { key: .Char { ch: 'k' },mods: ui.Mods { cmd: true } },draw,update)
+    let _ = scene.step_with(a,mut sh,ui.OutlineText {},draw)
+    scene.input_with(mut a,.Commit { text: "statistics" },draw,update)
+    let _ = scene.step_with(a,mut sh,ui.OutlineText {},draw)
+    scene.input_with(mut a,.Key { key: .Enter },draw,update)
+    assert a.sheet == .Stats && a.pending is .Some(job) && job.task is .Stats { span: .Quarter,.. }
+    a.pending = .None
+    a.busy = false
+    a.locked = false
+    a.accept_stats(lizard.core.insights("\x1eAna\x00ana@x\x002026-01-10\x00One\x00\n\n3\t1\tsrc/a.ts\n\x1eJo\x00jo@x\x002026-01-07\x00Two\x00\n",false))
+    scene.invalidate()
+    let _ = scene.step_with(a,mut sh,ui.OutlineText {},draw)
+    scene.input_with(mut a,.Key { key: .Right },draw,update)
+    scene.input_with(mut a,.Key { key: .Right },draw,update)
+    assert a.stats.page == .People
+    let _ = scene.step_with(a,mut sh,ui.OutlineText {},draw)
+    let .Some(r) = scene.rect_of(sheet_key().child("page").child("rows").index(1)) else { assert false; return }
+    scene.input_with(mut a,.Down { x: r.x+r.w*0.5,y: r.y+r.h*0.5 },draw,update)
+    scene.input_with(mut a,.Up { x: r.x+r.w*0.5,y: r.y+r.h*0.5 },draw,update)
+    assert a.sheet == .None && a.query == "author:jo@x" && a.page == .History
+    a.act(.Stats(.Open))
+    assert a.sheet == .Stats
+    a.act(.Stats(.Span(.All)))
+    assert a.stats.span == .All && !a.stats.loaded
+    a.act(.Cancel)
+    a.accept_stats(lizard.core.Insights {})
+    assert a.sheet == .None && !a.stats.loaded
+}

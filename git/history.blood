@@ -1,0 +1,183 @@
+namespace lizard.git
+
+priv fn stamp(root: str, scope: str) -> str needs { std.sys.Env, std.sys.Process, Interest } fails { Problem } {
+    if scope != "" { return scope.clone() }
+    let refs = run(root, ["for-each-ref", "--format=%(refname) %(objectname)", "refs/heads", "refs/tags", "refs/remotes"])?
+    let (_, id) = identity(root)?
+    fingerprint(root, "$id\n$refs")?
+}
+
+pub fn page(root: str, request: lizard.core.PageQuery) -> lizard.core.Slice needs { std.sys.Env, std.sys.Process, Interest } fails { Problem } {
+    let scope = request.scope
+    let query = request.query
+    let cursor = request.cursor
+    let limit = request.limit
+    let key = stamp(root, scope)?
+    if cursor != "" && cursor != key { fail Problem { message: "History changed. Refresh to load the latest graph." } }
+    let args = history_args(root,request,false)?
+    let commits = history(run(root, args)?, true)?
+    if key != stamp(root, scope)? { fail Problem { message: "History changed during the read. Refresh to retry." } }
+    let more = commits.len() > limit
+    if more { commits.truncate(limit) }
+    lizard.core.Slice { commits, more, cursor: key, query: query.clone() }
+}
+
+priv const LOG_FORMAT: str = "--format=%H%x00%P%x00%an%x00%as%x00%s%x00%b%x00%ae"
+priv fn history_args(root: str, request: lizard.core.PageQuery, ids: bool) -> Vec<str> needs { std.sys.Env, std.sys.Process, Interest } fails { Problem } {
+    let scope = request.scope
+    let query = request.query
+    let args: Vec<str> = ["log","--no-ext-diff","--no-textconv","--topo-order"]
+    if ids { args.push("--format=%H"); args.push("--max-count=100001") }
+    else { args.push("-z"); args.push(LOG_FORMAT.clone()); args.push("--max-count=${request.limit+1}"); args.push("--skip=${request.skip}") }
+    let path = ""
+    if query != "" {
+        let value = if (try query.find(":")) is .Ok(i) { query[i+1..query.len()].trim() } else { query.clone() }
+        if value == "" { fail Problem { message: "Enter a value after the search prefix." } }
+        if query.starts_with("path:") { path = value.clone() }
+        else if query.starts_with("code:") { args.push("-S$value") }
+        else {
+            args.push("--fixed-strings")
+            args.push("--regexp-ignore-case")
+            if query.starts_with("author:") { args.push("--author=$value") }
+            else if query.starts_with("since:") { args.push("--since=$value") }
+            else { args.push("--grep=$query") }
+        }
+    }
+    if scope != "" {
+        if !valid_oid(scope) { fail Problem { message: "Invalid history target." } }
+        args.push(scope.clone())
+    } else {
+        args.push("--branches")
+        args.push("--remotes")
+        args.push("--tags")
+        let (_, id) = identity(root)?
+        if id != "" { args.push(id) }
+    }
+    args.push("--")
+    if path != "" { args.push(path) }
+    args
+}
+
+// An opaque byte key encodes the complete repository path. Join components
+// before display so an invalid byte in any ancestor survives History and Blame.
+priv fn path_hex(path: str) -> str {
+    if path.starts_with("//bytes:") { path[8..path.len()].clone() } else { std.enc.hex_str(path) }
+}
+
+priv fn under(prefix: str, name: str) -> str {
+    if prefix == "" { return name.clone() }
+    if prefix.starts_with("//bytes:") || name.starts_with("//bytes:") {
+        return "//bytes:${path_hex(prefix)}2f${path_hex(name)}"
+    }
+    "$prefix/$name"
+}
+
+// Both directory and flat reads address immutable objects. The prefix is
+// metadata for downstream path operations, never a local filesystem path.
+pub fn entries(root: str, id: str, prefix: str = "", recursive: bool = false) -> Vec<lizard.core.Entry> needs { std.sys.Env, std.sys.Process, Interest } fails { Problem } {
+    if !valid_oid(id) { fail Problem { message: "Choose a commit first." } }
+    let bad = Problem { message: "Malformed tree record." }
+    let items: Vec<lizard.core.Entry> = []
+    let args: Vec<str> = ["ls-tree","-z","--full-tree"]
+    if recursive { args.push("-r") }
+    args.push(id.clone())
+    let keys: Vec<str> = []
+    let positions: Map<str,u64> = Map.new()
+    for record in run(root,args)?.split("\x00") {
+        if record == "" { continue }
+        let tab = record.find("\t") ?? fail bad
+        let f = record[0..tab].clone().split(" ")
+        if tab+1 >= record.len() || f.len() != 3 || !valid_oid(f[2]) { fail bad }
+        let kind = match f[0] { "040000" => "tree", "100644" | "100755" | "120000" => "blob", "160000" => "commit", _ => fail bad }
+        if f[1] != kind { fail bad }
+        let name = record[tab+1..record.len()].clone()
+        if !recursive {
+            let rank = if kind == "tree" { "0" } else { "1" }
+            let key = "$rank${lizard.core.display(name)}\x00$name"
+            positions.insert(key.clone(),items.len())
+            keys.push(move key)
+        }
+        items.push(lizard.core.Entry { path: under(prefix,name),oid: f[2].clone(),mode: f[0].clone() })
+    }
+    if recursive { return move items }
+    keys.sort()
+    let sorted: Vec<lizard.core.Entry> = []
+    for key in keys { sorted.push(items[positions.lookup(key) ?? fail bad].clone()) }
+    move sorted
+}
+
+priv fn blob(root: str, item: lizard.core.Entry) -> str needs { std.sys.Env, std.sys.Process, Interest } fails { Problem } {
+    if !valid_oid(item.oid) { fail Problem { message: "Invalid object name." } }
+    if item.mode == "160000" { return "Submodule at ${item.oid}" }
+    let size = line(root, ["cat-file", "-s", item.oid.clone()])?
+    if (std.num.parse_u64(size) ?? 8388609) > 8388608 { return "Large blob   $size bytes\n${item.oid}" }
+    let bytes = capture(root, ["cat-file", "blob", item.oid.clone()], false, "", .None)?
+    let data = decode_text(bytes) ?? return "Binary or non-UTF-8   $size bytes\n${item.oid}"
+    if item.mode == "120000" { return "Symbolic link to $data" }
+    if data.starts_with("version https://git-lfs.github.com/spec/v1") { return "Git LFS pointer\n$data" }
+    data
+}
+
+
+pub fn containing(root: str, id: str) -> Vec<lizard.core.Ref> needs { std.sys.Env, std.sys.Process, Interest } fails { Problem } {
+    if !valid_oid(id) { fail Problem { message: "Choose a commit first." } }
+    let refs: Vec<lizard.core.Ref> = []
+    let raw = run(root, ["for-each-ref", "--contains=$id", "--format=%(refname)%00%(objectname)%00%(symref)", "refs/heads", "refs/remotes"])?
+    for record in raw.lines() {
+        let fields = record.split("\x00")
+        if fields.len() != 3 || fields[2] != "" || !valid_oid(fields[1]) { continue }
+        let remote = fields[0].starts_with("refs/remotes/")
+        let skip = if remote { 13u64 } else { 11u64 }
+        refs.push(lizard.core.Ref { name: fields[0][skip..fields[0].len()].clone(), id: fields[1].clone(), kind: if remote { .Remote } else { .Local } })
+    }
+    refs
+}
+
+pub fn raster_bytes(root: str, item: lizard.core.Entry) -> std.bytes.Bytes needs { std.sys.Env, std.sys.Process, Interest } fails { Problem } {
+    if !valid_oid(item.oid) || (item.mode != "100644" && item.mode != "100755") {
+        fail Problem { message: "Choose a regular file in the selected commit." }
+    }
+    let size = line(root, ["cat-file", "-s", item.oid.clone()])?
+    if (std.num.parse_u64(size) ?? 8388609) > 8388608 { fail Problem { message: "Image exceeds the preview budget." } }
+    capture(root, ["cat-file", "blob", item.oid.clone()], false, "", .None)?
+}
+
+// Decode only explicitly marked Unicode. Never feed the transcoded preview
+// to git apply, blame or the conflict writer.
+priv fn decode_text(bytes: std.bytes.Bytes) -> Option<str> {
+    if bytes.len() >= 2 {
+        let le = bytes.byte(0) == 255 && bytes.byte(1) == 254
+        let be = bytes.byte(0) == 254 && bytes.byte(1) == 255
+        if le || be {
+            if bytes.len() % 2 != 0 { return .None }
+            let units: Vec<u16> = []
+            let i = 2u64
+            while i < bytes.len() {
+                let a = bytes.byte(i).to_u16()
+                let b = bytes.byte(i+1).to_u16()
+                let unit = if le { a + b*256 } else { b + a*256 }
+                if unit == 0 { return .None }
+                units.push(unit)
+                i += 2
+            }
+            return .Some(std.sys.utf16_to_utf8(units) ?? return .None)
+        }
+    }
+    let s = bytes.to_str() ?? return .None
+    if s.contains("\x00") { return .None }
+    if bytes.len() >= 3 && bytes.byte(0) == 239 && bytes.byte(1) == 187 && bytes.byte(2) == 191 { return .Some(s[3..s.len()].clone()) }
+    .Some(move s)
+}
+
+test "UTF-16 preview requires a BOM and complete scalar values" {
+    for sample in ["fffe41003dd80ade","feff0041d83dde0a"] {
+        let b = std.bytes.Bytes.new()
+        let _ = b.push_hex_decoded(sample)?
+        assert decode_text(b) == .Some("A😊")
+    }
+    for sample in ["fffe41003dd8","feff41","4100","fffe0000"] {
+        let b = std.bytes.Bytes.new()
+        let _ = b.push_hex_decoded(sample)?
+        assert decode_text(b).is_none()
+    }
+}

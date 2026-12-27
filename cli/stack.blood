@@ -1,0 +1,63 @@
+namespace lizard.cli
+
+@derive(std.Json) priv struct BranchInfo {
+    id: str, name: str, parentId: Option<str>, parent: Option<str>, baseBranch: Option<str>
+    status: str, exists: bool, tip: Option<str>, ahead: u64 = 0, behind: u64 = 0
+    worktree: Option<str>, pullRequest: Option<lizard.core.ReviewLink>, lastUpdated: Option<u64>
+}
+@derive(std.Json) priv struct StackInfo {
+    kind: str = "stack", repository: str, updatedAt: u64, activeRestack: Option<lizard.core.Restack>
+    branches: Vec<BranchInfo> = [], truncated: bool
+}
+@derive(std.Json) priv struct Pull {
+    branch: str, target: Option<str>, number: Option<u64>, url: Option<str>, state: Option<str>
+    checks: str = "unknown", review: str = "unknown", mergeable: str = "unknown", lastUpdated: Option<u64>
+}
+@derive(std.Json) priv struct Pulls {
+    kind: str = "pull-requests", repository: str, pullRequests: Vec<Pull> = [], liveProviderState: bool = false
+    note: str = "This standalone interface exposes repository-owned PR links only. Open Work Hub for authenticated live checks, reviews, and mergeability."
+}
+
+priv fn nonempty(value: str) -> Option<str> { if value == "" { .None } else { .Some(value.clone()) } }
+
+priv fn inspect_stack(root: str, pulls: bool, json: bool) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process, lizard.git.Interest } fails { lizard.git.Problem } {
+    let (common, _) = lizard.git.locations(root)?
+    let refs: Vec<lizard.core.Ref> = []
+    for t in tips(root)? {
+        if !t.remote { refs.push(lizard.core.Ref { name: t.name.clone(), id: t.oid.clone(), kind: .Local }) }
+    }
+    let stack = lizard.git.read_stack(common, refs)?
+    let report = StackInfo { repository: root.clone(), updatedAt: stack.updated, activeRestack: stack.active.clone(), truncated: stack.truncated }
+    let reviews = Pulls { repository: root.clone() }
+    let paths: Map<str, str> = Map.new()
+    if !pulls {
+        for tree in trees(root)? { if tree.branch is .Some(name) { paths.insert(name.clone(), tree.path.clone()) } }
+    }
+    let text = ""
+    for layer in stack.layers {
+        if pulls {
+            if layer.link is .Some(pr) {
+                let target = if layer.base == "" { layer.stored_base.clone() } else { nonempty(layer.base) }
+                reviews.pullRequests.push(Pull { branch: layer.name.clone(), target, number: pr.number, url: pr.url.clone(),
+                    state: pr.state.clone(), lastUpdated: layer.updated })
+                text.push("${layer.name}   ${layer.review}   ${pr.url.clone() ?? ""}\n")
+            }
+            continue
+        }
+        let entry = BranchInfo { id: layer.id.clone(), name: layer.name.clone(), parentId: nonempty(layer.parent_id),
+            parent: nonempty(layer.base), baseBranch: layer.stored_base.clone(), status: layer.stored_status.clone(),
+            exists: layer.tip != "", tip: nonempty(layer.tip), worktree: nonempty(paths.lookup(layer.name) ?? ""),
+            pullRequest: layer.link.clone(), lastUpdated: layer.updated }
+        if layer.tip != "" && layer.parent != "" {
+            let counts = lizard.git.line(root, ["rev-list", "--left-right", "--count", "${layer.parent}...${layer.tip}", "--"])?.split("\t")
+            if counts.len() != 2 { fail lizard.git.Problem { message: "Invalid stack divergence." } }
+            entry.behind = std.num.parse_u64(counts[0]) ?? 0
+            entry.ahead = std.num.parse_u64(counts[1]) ?? 0
+        }
+        text.push("${layer.name} ← ${layer.base}    +${entry.ahead} −${entry.behind}    ${layer.status}\n")
+        report.branches.push(move entry)
+    }
+    if json { if pulls { std.json.encode(reviews) } else { std.json.encode(report) } }
+    else if pulls { "${reviews.note}\n${text.trim()}" }
+    else if text == "" { "No stacked branches." } else { text.trim() }
+}

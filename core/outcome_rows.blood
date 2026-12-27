@@ -1,0 +1,66 @@
+namespace lizard.core
+
+// Presentation-only. Each row links to an original operand. Prospective
+// copies have no Git identity and cannot be passed back to the executor.
+@derive(Eq,Copy) pub enum ResultRole { Existing, Copy, Stage, Conflict, Replay }
+pub struct ResultRow {
+    id: str, subject: str, role: ResultRole, source: u64 = 0, combined: u64 = 0, pauses: u64 = 0
+}
+
+// Group in execution order so a fixup following a drop joins the previous
+// retained commit. The visual history shows the new tip first.
+pub fn replay_rows(steps: Vec<ReplayStep>) -> Vec<ResultRow> {
+    let rows: Vec<ResultRow> = []
+    for i in 0..steps.len() {
+        let step = steps[i]
+        if step.verb == .Drop { continue }
+        if step.verb == .Fixup || step.verb == .Squash {
+            if rows.is_empty() { return [] }
+            rows[rows.len()-1].combined += 1
+        } else {
+            let title = if step.verb == .Reword { step.message.trim() } else { step.subject.clone() }
+            rows.push(ResultRow { id: step.id.clone(),subject: title,role: .Replay,source: i })
+        }
+        if step.pause_after || step.verb == .Edit { rows[rows.len()-1].pauses += 1 }
+    }
+    let result: Vec<ResultRow> = []
+    for _ in 0..rows.len() { result.push(rows.pop() ?? break) }
+    move result
+}
+
+pub fn pick_rows(result: PickResult, stage: bool) -> Vec<ResultRow> {
+    let rows: Vec<ResultRow> = []
+    for i in 0..result.sources.len() {
+        let c = result.sources[result.sources.len()-1-i]
+        let role: ResultRole = if !result.conflicts.is_empty() { .Conflict } else if stage { .Stage } else { .Copy }
+        rows.push(ResultRow { id: c.id.clone(),subject: c.subject.clone(),role })
+    }
+    for c in result.destination {
+        rows.push(ResultRow { id: c.id.clone(),subject: c.subject.clone(),role: .Existing })
+    }
+    move rows
+}
+
+test "outcome rows distinguish staged copies stopped picks and first parent history" {
+    let a = PickSource { id: "1",parent: "",subject: "A" }
+    let b = PickSource { id: "2",parent: "1",subject: "B" }
+    let p = PickResult { sources: [a.clone(),b],destination: [a],patch_bytes: 20 }
+    let rows = pick_rows(p,false)
+    assert rows.len()==3 && rows[0].id=="2" && rows[1].role==.Copy && rows[2].role==.Existing
+    p.sources.truncate(1)
+    assert pick_rows(p,true)[0].role==.Stage
+    p.conflicts.push("a")
+    assert pick_rows(p,false)[0].role==.Conflict
+}
+
+test "outcome rows reflect edits drops combined groups and pauses immediately" {
+    let steps: Vec<ReplayStep> = [
+        ReplayStep { id: "a",parent: "base",subject: "old",verb: .Reword,message: "new" },
+        ReplayStep { id: "b",parent: "a",subject: "skip",verb: .Drop },
+        ReplayStep { id: "c",parent: "b",subject: "fold",verb: .Fixup,pause_after: true },
+        ReplayStep { id: "d",parent: "c",subject: "last" }
+    ]
+    let rows = replay_rows(steps)
+    assert rows.len()==2 && rows[0].id=="d" && rows[0].source==3
+    assert rows[1].subject=="new" && rows[1].combined==1 && rows[1].pauses==1
+}

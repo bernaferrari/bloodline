@@ -1,0 +1,117 @@
+namespace lizard
+
+@derive(Eq) pub enum CustomAction { Open, Add, Edit(u64), Name(str), Line(str), Save, Remove(u64), Review(u64), With(u64,lizard.core.CommandPlace), Trust, Run, Back }
+@derive(Copy, Eq) pub enum CustomStage { List, Edit, Review }
+pub struct CustomPanel {
+    stage: CustomStage = .List, cursor: u64 = 0, editing: Option<u64> = .None
+    draft: lizard.core.CustomCommand = lizard.core.CustomCommand {}
+    // The reviewed command. Run uses these arguments and nothing newer.
+    name: str = "", args: Vec<str> = [], root: str = "", run: Option<lizard.core.CommandRun> = .None
+}
+
+// The starters show until the person saves a list of their own.
+pub fn App.custom_list(a: App) -> Vec<lizard.core.CustomCommand> {
+    if a.workspace.custom_saved { a.workspace.custom.clone() } else { lizard.core.starter_commands() }
+}
+
+pub fn App.command_place(a: App) -> lizard.core.CommandPlace {
+    let place = lizard.core.CommandPlace { repository: a.repo.root.clone(),worktree: a.repo.root.clone(),branch: a.repo.branch.clone(),commit: a.oid() }
+    if a.navigation.focus is .Some(r) && r.kind == .Local { place.branch = r.name.clone() }
+    match a.target {
+        .Some(.File { path,.. }) | .Some(.Working { path,.. }) => place.file = path.clone()
+        .Some(.Stash(id)) => { place.stash = id.clone(); place.commit = "" }
+        _ => {}
+    }
+    place
+}
+
+pub fn App.custom_action(mut a: App, move action: CustomAction) {
+    if a.read_only { return }
+    if a.sheet == .None {
+        if !a.can_open_sheet() { return }
+        a.form = .None
+        a.show_sheet(.Custom)
+        a.custom = CustomPanel {}
+    }
+    if a.sheet != .Custom { return }
+    a.sheet_problem = ""
+    match move action {
+        .Open => a.custom = CustomPanel {}
+        .Add => a.custom = CustomPanel { stage: .Edit,cursor: a.custom.cursor }
+        .Edit(i) => {
+            let list = a.custom_list()
+            if i < list.len() { a.custom = CustomPanel { stage: .Edit,cursor: i,editing: .Some(i),draft: list[i].clone() } }
+        }
+        .Name(text) => if a.custom.stage == .Edit { a.custom.draft.name = move text }
+        .Line(text) => if a.custom.stage == .Edit { a.custom.draft.line = move text }
+        .Save => if a.custom.stage == .Edit { a.save_custom() }
+        .Remove(i) => {
+            let list = a.custom_list()
+            if i >= list.len() { return }
+            let keep: Vec<lizard.core.CustomCommand> = []
+            for j in 0..list.len() { if j != i { keep.push(list[j].clone()) } }
+            a.workspace.custom = move keep
+            a.workspace.custom_saved = true
+            a.dirty = true
+            a.custom.cursor = a.custom.cursor.saturating_sub(1)
+        }
+        .Review(i) => a.review_custom(i,a.command_place())
+        .With(i,place) => a.review_custom(i,place)
+        .Trust => if a.custom.stage == .Review && a.custom.root == a.repo.root { a.trusted_commands = a.repo.root.clone() }
+        .Run => if a.custom.stage == .Review && a.custom.root == a.repo.root && a.trusted_commands == a.repo.root && a.custom.run.is_none() {
+            a.writing = true
+            a.transport = true
+            a.queue(.Custom { root: a.custom.root.clone(),args: a.custom.args.clone() })
+        }
+        .Back => a.custom_back()
+    }
+}
+
+priv fn App.save_custom(mut a: App) {
+    let name = a.custom.draft.name.trim()
+    let line = a.custom.draft.line.trim()
+    if name == "" || name.len() > 80 { a.sheet_problem = "Enter a name with at most 80 characters."; return }
+    // Every placeholder has a value here, so only a mistake in the line fails.
+    let any = lizard.core.CommandPlace { repository: "x",branch: "x",commit: "x",file: "x",stash: "x",worktree: "x" }
+    if (try lizard.core.CustomCommand { name: name.clone(),line: line.clone() }.arguments(any)) is .Err(lizard.core.Unusable { reason }) { a.sheet_problem = reason.clone(); return }
+    let list = a.custom_list()
+    let item = lizard.core.CustomCommand { name,line }
+    let at = list.len()
+    if a.custom.editing is .Some(i) && i < list.len() { list[i] = move item; at = i }
+    else if list.len() >= lizard.core.COMMAND_LIMIT { a.sheet_problem = "Remove a command before adding another."; return }
+    else { list.push(move item) }
+    a.workspace.custom = move list
+    a.workspace.custom_saved = true
+    a.dirty = true
+    a.custom = CustomPanel { cursor: at }
+}
+
+priv fn App.review_custom(mut a: App, i: u64, place: lizard.core.CommandPlace) {
+    let list = a.custom_list()
+    if i >= list.len() { return }
+    match try list[i].arguments(place) {
+        .Ok(args) => a.custom = CustomPanel { stage: .Review,cursor: i,name: list[i].name.clone(),args,root: a.repo.root.clone() }
+        .Err(lizard.core.Unusable { reason }) => { a.custom = CustomPanel { cursor: i }; a.sheet_problem = reason.clone() }
+    }
+}
+
+pub fn App.custom_back(mut a: App) {
+    if a.custom.stage == .List { a.close_sheet(); return }
+    a.custom = CustomPanel { cursor: a.custom.cursor }
+    a.sheet_problem = ""
+}
+pub fn App.custom_step(mut a: App, down: bool) {
+    if a.custom.stage != .List { return }
+    let n = a.custom_list().len()
+    if n == 0 { return }
+    a.custom.cursor = if down { std.num.min(n-1,a.custom.cursor+1) } else { a.custom.cursor.saturating_sub(1) }
+}
+
+// The command may have changed anything, so the repository loads again
+// while its output stays on screen.
+pub fn App.accept_run(mut a: App, move run: lizard.core.CommandRun) {
+    if a.sheet != .Custom || a.custom.stage != .Review { return }
+    let same = a.custom.root == a.repo.root
+    a.custom.run = .Some(move run)
+    if same { a.open(a.repo.root.clone()) }
+}

@@ -1,0 +1,45 @@
+namespace lizard
+
+@derive(Eq) pub enum RuleAction {
+    Open(lizard.core.RuleKind), Change(u64,str), Insert(u64), Remove(u64), Append(str), Newline, Review
+    Pattern(str), Track, Untrack(u64)
+}
+
+pub fn App.rule_action(mut a: App,move action: RuleAction) {
+    if a.form!=.Settings || a.config.is_none() { return }
+    if action is .Open(kind) {
+        if kind!=.Untrack { a.queue(.RuleBook { root: a.repo.root.clone(),kind }) }
+        return
+    }
+    if a.read_only { return }
+    let .Some(b) = std.mem.replace(mut a.rules,.None) else { return }
+    if b.root!=a.repo.root { return }
+    let book = move b
+    let op: Option<lizard.core.RuleKind> = .None
+    let value = ""
+    if book.kind==.Ignore {
+        match move action {
+            .Change(i,text) => if i<book.lines.len() && !text.contains("\n") && !text.contains("\r") { book.lines[i] = move text }
+            .Insert(i) => if i<=book.lines.len() && book.lines.len()<500 { book.lines.insert(i,"") ?? () }
+            .Remove(i) => if i<book.lines.len() { let _ = book.lines.remove(i) ?? "" }
+            .Append(text) => if book.lines.len()<500 && !book.lines.contains(text) { book.lines.push(move text) }
+            .Newline => book.final_break = !book.final_break
+            .Review => { op = .Some(.Ignore); value = book.edited() }
+            _ => {}
+        }
+    } else {
+        match move action {
+            .Pattern(text) => book.draft = move text
+            .Track => if lizard.core.lfs_pattern(book.draft) { op = .Some(.Track); value = book.draft.clone() }
+            .Untrack(i) => if i<book.lines.len() {
+                value = lizard.core.tracked_pattern(book.lines[i])
+                if value!="" { op = .Some(.Untrack) }
+            }
+            _ => {}
+        }
+    }
+    if op is .Some(kind) {
+        a.prepare(.Run(lizard.core.Request { op: .Rules(kind),value: move value,id: book.stamp.clone() }))
+    }
+    a.rules = .Some(move book)
+}

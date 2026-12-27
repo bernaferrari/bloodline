@@ -1,0 +1,133 @@
+namespace lizard
+
+priv fn partial_demo(reverse: bool) -> App {
+    let a = App { page:.Changes }
+    a.repo.root = "/example"
+    let side: lizard.core.Side = if reverse { .Index } else { .Work }
+    a.repo.changes = [lizard.core.Change { side,code:"M",path:"a" }]
+    a.filter_paths()
+    a.target = .Some(.File { path:"a",side })
+    let raw = "diff --git a/a b/a\n--- a/a\n+++ b/a\n@@ -1 +1 @@\n-red\n+green\n@@ -12 +12 @@\n-old\n+new\n"
+    a.patch = lizard.core.patch(raw,false)
+    a.patch.hunks = lizard.core.hunks(raw)
+    a
+}
+
+test "selected lines restore checks and scroll on cancel and reset on new file" {
+    let a = partial_demo(true)
+    a.act(.SelectLines)
+    a.act(.Stage)
+    assert a.pending.is_none()
+    a.act(.Line(2))
+    a.act(.Hunk(0))
+    assert a.partial.count==2
+    a.act(.Hunk(0))
+    assert a.partial.count==0
+    a.act(.Hunk(1))
+    a.act(.Line(2))
+    a.act(.Split)
+    assert a.partial.count==3 && a.partial.rows[5] && a.partial.rows[6] && a.partial.rows[2]
+    a.patch_offset = 42
+    a.act(.Stage)
+    assert a.writing && a.pending is .Some(task) && task.task is .QuickApply { action:.Lines { reverse:true,picks,.. },.. } && picks==[0,2,3]
+    a.pending = .None
+    let p = lizard.core.Plan { root:"/example",head:"a",branch:"main",index:"",dir:"",common:"",command:"apply",preview:"",action:.Lines { path:"a",reverse:true,parts:a.patch.hunks.clone(),picks:[0,2,3] } }
+    a.accept(Reply { ticket:a.ticket,outcome:.Prepared { plan:p.clone(),patch:p.review_patch() } })
+    assert !a.selecting_lines() && a.patch_offset==0
+    a.act(.Cancel)
+    assert a.selecting_lines() && a.partial.count==3 && a.patch_offset==42 && a.pending.is_none()
+    a.act(.Cancel)
+    assert !a.selecting_lines() && a.pending.is_none()
+    a.act(.SelectLines)
+    a.act(.Hunk(0))
+    a.select(0)
+    assert a.partial.count==0 && a.partial.rows.is_empty()
+}
+
+test "selected lines respond to real pointer input in unified and split views" {
+    for split in [false,true] {
+        let a = partial_demo(false)
+        a.split = split
+        let scene = ui.Scene.open<Msg>(4096,1180.0,720.0)
+        let sh = ui.FakeShell {}
+        let pane = ui.key("root").child("app").child("body").child("detail")
+        let stats = pane.child("stats")
+        let pick = if split { pane.child("splitview").index(2).child("after").child("included") } else { pane.child("patch").index(3).child("included") }
+        for key in [stats.child("choose"),pick,stats.child("review")] {
+            let _ = scene.step_with(a,mut sh,ui.OutlineText {},draw)
+            let .Some(cell) = scene.rect_of(key) else { assert false; return }
+            scene.input_with(mut a,.Down { x:cell.x+6.0,y:cell.y+6.0 },draw,update)
+            scene.input_with(mut a,.Up { x:cell.x+6.0,y:cell.y+6.0 },draw,update)
+        }
+        assert a.writing && a.pending is .Some(task) && task.task is .QuickApply { action:.Lines { reverse:false,picks,.. },.. } && picks==[1]
+    }
+}
+
+test "selected lines unavailable on read-only limited and conflict views" {
+    let a = partial_demo(false)
+    a.read_only = true
+    a.act(.SelectLines)
+    assert !a.selecting_lines()
+    a.read_only = false
+    a.patch.limited = true
+    a.act(.SelectLines)
+    assert !a.selecting_lines()
+    a.patch.limited = false
+    a.target = .Some(.File { path:"a",side:.Conflict })
+    a.act(.SelectLines)
+    a.act(.Hunk(0))
+    assert !a.selecting_lines() && a.pending.is_none()
+}
+
+test "selected lines checkbox drag adds, reverses and clears ranges on the starting side" {
+    for split in [false,true] {
+        let a = partial_demo(false)
+        a.split = split
+        a.act(.SelectLines)
+        let scene = ui.Scene.open<Msg>(4096,1180.0,720.0)
+        let sh = ui.FakeShell {}
+        let pane = ui.key("root").child("app").child("body").child("detail")
+        let start = if split { pane.child("splitview").index(2).child("after").child("included") } else { pane.child("patch").index(3).child("included") }
+        let end = if split { pane.child("splitview").index(4).child("after").child("included") } else { pane.child("patch").index(6).child("included") }
+        for check in [true,false] {
+            let _ = scene.step_with(a,mut sh,ui.OutlineText {},draw)
+            let .Some(first) = scene.rect_of(start) else { assert false; return }
+            let .Some(last) = scene.rect_of(end) else { assert false; return }
+            let x = first.x+7.0
+            let y = first.y+7.0
+            let z = last.y+7.0
+            scene.input_with(mut a,.Down { x,y },draw,update)
+            scene.input_with(mut a,.Move { x,y:z },draw,update)
+            assert a.partial.drag.is_some() && a.partial.rows[3]==check && a.partial.rows[6]==check
+            assert !a.partial.rows[2] && !a.partial.rows[4] && a.partial.rows[5]==(check && !split)
+            let _ = scene.step_with(a,mut sh,ui.OutlineText {},draw)
+            scene.input_with(mut a,.Move { x,y },draw,update)
+            assert a.partial.rows[6]!=check && a.partial.rows[3]==check
+            scene.input_with(mut a,.Up { x,y:z },draw,update)
+            assert a.partial.drag.is_none() && a.partial.rows[6]==check && a.partial.rows[3]==check
+            assert !a.writing && a.pending.is_none() && a.plan.is_none()
+        }
+        assert a.partial.count==0
+    }
+}
+
+test "selected lines cancelled drag preserves existing checks and ignores actions and late releases" {
+    let a = partial_demo(true)
+    a.split = true
+    a.act(.SelectLines)
+    a.act(.Line(3))
+    a.act(.LineDrag(.Begin(5,4)))
+    a.act(.LineDrag(.Extend(2)))
+    assert a.partial.count==3 && a.partial.rows[2] && a.partial.rows[3] && a.partial.rows[5]
+    a.act(.Stage)
+    a.act(.Split)
+    a.act(.Apply)
+    assert a.pending.is_none() && !a.writing && a.split
+    a.act(.Cancel)
+    a.act(.LineDrag(.Finish(2)))
+    assert a.partial.count==1 && a.partial.rows[3] && a.partial.drag.is_none() && a.selecting_lines()
+    a.act(.ExitLines)
+    a.act(.LineDrag(.Begin(5,4)))
+    a.act(.LineDrag(.Finish(2)))
+    assert a.partial.count==0 && a.pending.is_none() && !a.writing
+}

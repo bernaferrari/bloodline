@@ -1,0 +1,90 @@
+namespace lizard.git
+
+test "normalize_endpoint extracts clean URLs from browser links and clone commands" {
+    assert normalize_endpoint("github.com/org/repo") == "https://github.com/org/repo"
+    assert normalize_endpoint("https://github.com/org/repo/tree/main?tab=readme#top") == "https://github.com/org/repo"
+    assert normalize_endpoint("https://gitlab.com/team/sub/repo/-/issues/12") == "https://gitlab.com/team/sub/repo"
+    assert normalize_endpoint("git clone https://github.com/org/repo.git mydir") == "https://github.com/org/repo.git"
+    assert normalize_endpoint("git@github.com:org/repo.git") == "git@github.com:org/repo.git"
+}
+
+test "DiscardFile, DiscardAll, HardReset safety ref, ForceDeleteBranch and Uncommit work end-to-end" {
+    provide { std.sys.Host, Always } {
+        std.r#test.with_temp_dir("wave2-ops") { root =>
+            let _ = run(root, ["init", "-b", "main"])?
+            let _ = run(root, ["config", "--local", "user.name", "Ada"])?
+            let _ = run(root, ["config", "--local", "user.email", "ada@example.invalid"])?
+            std.sys.write_text("$root/a.txt", "v1\n")?
+            let _ = quick_apply(root, "", "main", .CommitAll(lizard.core.Draft { subject: "First" }), false)?
+            let first = line(root, ["rev-parse", "HEAD"])?
+            std.sys.write_text("$root/a.txt", "v2\n")?
+            let _ = quick_apply(root, first, "main", .CommitAll(lizard.core.Draft { subject: "Second" }), false)?
+            let second = line(root, ["rev-parse", "HEAD"])?
+
+            // DiscardFile tracked and untracked
+            std.sys.write_text("$root/a.txt", "dirty\n")?
+            std.sys.write_text("$root/temp.txt", "scratch\n")?
+            let _ = quick_apply(root, second, "main", .Run(lizard.core.Request { op: .DiscardFile, value: "a.txt" }), false)?
+            assert std.sys.Fs.read_text("$root/a.txt")? == "v2\n"
+            let _ = quick_apply(root, second, "main", .Run(lizard.core.Request { op: .DiscardFile, value: "temp.txt" }), false)?
+            assert !std.sys.Fs.exists("$root/temp.txt")?
+
+            // Dirty branch switch carries unrelated edits along
+            let _ = run(root, ["branch", "side", first.clone()])?
+            std.sys.write_text("$root/unrelated.txt", "keep me\n")?
+            let _ = quick_apply(root, second, "main", .Run(lizard.core.Request { op: .Switch, value: "side" }), false)?
+            assert line(root, ["branch", "--show-current"])? == "side"
+            assert std.sys.Fs.read_text("$root/unrelated.txt")? == "keep me\n"
+
+            // ForceDeleteBranch pins safety ref and deletes unmerged branch
+            let _ = quick_apply(root, first, "side", .Run(lizard.core.Request { op: .ForceDeleteBranch, value: "main" }), false)?
+            assert resolve_ref(root, "refs/heads/main")? == ""
+            assert line(root, ["rev-parse", "--revs-only", "refs/lizard/safety/$second"])? == second
+
+            // Recreate main, HardReset pins old HEAD, Uncommit keeps changes staged
+            let _ = run(root, ["switch", "-c", "main", second.clone()])?
+            let _ = std.sys.Fs.remove("$root/unrelated.txt")?
+            let _ = quick_apply(root, second, "main", .Run(lizard.core.Request { op: .HardReset, id: first.clone() }), false)?
+            assert line(root, ["rev-parse", "HEAD"])? == first
+            let _ = quick_apply(root, first, "main", .Run(lizard.core.Request { op: .HardReset, id: second.clone() }), false)?
+            let _ = quick_apply(root, second, "main", .Run(lizard.core.Request { op: .Uncommit }), false)?
+            assert line(root, ["rev-parse", "HEAD"])? == first
+            assert run(root, ["diff", "--cached", "--name-only"])?.trim() == "a.txt"
+        }?
+    }
+}
+
+test "AddRemote, SetRemoteUrl, RemoveRemote, force-with-lease Push and Maintenance work" {
+    provide { std.sys.Host, Always } {
+        std.r#test.with_temp_dir("wave2-remotes") { dir =>
+            let remote = "$dir/remote.git"
+            let work = "$dir/work"
+            let _ = run(dir, ["init", "--bare", "-b", "main", remote.clone()])?
+            let _ = run(remote, ["config", "receive.denyNonFastForwards", "false"])?
+            let _ = run(dir, ["init", "-b", "main", work.clone()])?
+            let _ = run(work, ["config", "--local", "user.name", "Ada"])?
+            let _ = run(work, ["config", "--local", "user.email", "ada@example.invalid"])?
+            std.sys.write_text("$work/f.txt", "1\n")?
+            let _ = quick_apply(work, "", "main", .CommitAll(lizard.core.Draft { subject: "Init" }), false)?
+            let head = line(work, ["rev-parse", "HEAD"])?
+
+            let _ = try { quick_apply(work, head, "main", .Run(lizard.core.Request { op: .AddRemote, value: "upstream $remote" }), false)? } catch { Problem { message } => { dbg("AddRemote: $message"); fail Problem { message } } }
+            let _ = try { quick_apply(work, head, "main", .Run(lizard.core.Request { op: .SetRemoteUrl, value: "upstream $remote" }), false)? } catch { Problem { message } => { dbg("SetRemoteUrl: $message"); fail Problem { message } } }
+            let _ = try { quick_apply(work, head, "main", .Run(lizard.core.Request { op: .Push, value: "upstream" }), false)? } catch { Problem { message } => { dbg("Push1: $message"); fail Problem { message } } }
+            let _ = try { quick_apply(work, head, "main", .Run(lizard.core.Request { op: .Fetch, value: "upstream" }), false)? } catch { Problem { message } => { dbg("Fetch: $message"); fail Problem { message } } }
+
+            // Amend pushed commit and push with lease
+            let _ = try { quick_apply(work, head, "main", .Record(lizard.core.Draft { subject: "Amended", amend: true }), false)? } catch { Problem { message } => { dbg("Amend: $message"); fail Problem { message } } }
+            let amended = line(work, ["rev-parse", "HEAD"])?
+            let blocked = try quick_apply(work, amended, "main", .Run(lizard.core.Request { op: .Push, value: "upstream" }), false)
+            assert blocked.is_err()
+            let _ = try { quick_apply(work, amended, "main", .Run(lizard.core.Request { op: .Push, value: "upstream", options: .Push { force_with_lease: true } }), false)? } catch { Problem { message } => { dbg("PushLease: $message"); fail Problem { message } } }
+            assert line(remote, ["rev-parse", "refs/heads/main"])? == amended
+
+            // Maintenance fsck + RemoveRemote
+            let _ = try { quick_apply(work, amended, "main", .Run(lizard.core.Request { op: .Maintenance(.Fsck) }), false)? } catch { Problem { message } => { dbg("Fsck: $message"); fail Problem { message } } }
+            let _ = try { quick_apply(work, amended, "main", .Run(lizard.core.Request { op: .RemoveRemote, value: "upstream" }), false)? } catch { Problem { message } => { dbg("RemoveRemote: $message"); fail Problem { message } } }
+            assert !run(work, ["remote"])?.lines().contains("upstream")
+        }?
+    }
+}

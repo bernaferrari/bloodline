@@ -1,0 +1,88 @@
+namespace lizard
+
+test "graph search reveals the same commit by pointer and keyboard" {
+    for keyboard in [false,true] {
+        let a = orbit_demo()
+        a.repo.commits[3].author = "Ali"
+        a.act(.Search("author:Ali"))
+        assert a.rows.len() == 2 && a.oid() == "a"
+        let scene = ui.Scene.open<Msg>(4096,1020.0,620.0)
+        let sh = ui.FakeShell {}
+        let _ = scene.step_with(a,mut sh,ui.OutlineText {},draw)
+        let path = ui.key("root").child("app").child("body").child("listing").child("head").child("search")
+        let .Some(next) = scene.rect_of(path.child("next")) else { assert false; return }
+        scene.input_with(mut a,.Down { x: next.x+9.0,y: next.y+10.0 },draw,update)
+        scene.input_with(mut a,.Up { x: next.x+9.0,y: next.y+10.0 },draw,update)
+        assert a.oid() == "b" && a.selected == 1
+        let ticket = a.ticket
+        let _ = scene.step_with(a,mut sh,ui.OutlineText {},draw)
+        if keyboard {
+            scene.input_with(mut a,.Key { key: .Enter,mods: ui.Mods { shift: true } },draw,update)
+        } else {
+            let .Some(reveal) = scene.rect_of(path.child("reveal")) else { assert false; return }
+            scene.input_with(mut a,.Down { x: reveal.x+8.0,y: reveal.y+10.0 },draw,update)
+            scene.input_with(mut a,.Up { x: reveal.x+8.0,y: reveal.y+10.0 },draw,update)
+        }
+        assert a.query == ""
+        assert a.overview() && !a.table_search() && a.oid() == "b" && a.selected == 3
+        assert a.rows.len() == 5 && a.ticket == ticket && !a.writing
+    }
+}
+
+test "graph search refuses stale and incomplete results and centers deep matches" {
+    let a = orbit_demo()
+    for i in 0..80u64 {
+        a.repo.commits.push(lizard.core.Commit { id: "c$i",subject: "Item $i",author: "Ali",date: "",parents: [] })
+    }
+    a.act(.Search("Item 60"))
+    a.act(.RevealMatch("other"))
+    assert a.query == "Item 60"
+    a.repo.search = "path:file.txt"
+    a.act(.RevealMatch("c60"))
+    assert a.query == "Item 60"
+    a.repo.search = ""
+    a.act(.RevealMatch("c60"))
+    assert a.oid() == "c60" && a.offset > 0
+    let location = (a.selected.to_f32()+0.5)*a.row_height()-a.offset.to_f32()
+    assert (location-a.list_height(a.height)*0.5).abs()<1.0
+}
+
+test "shared tips open exact branches and tags by pointer and keyboard" {
+    for keyboard in [false,true] {
+        let a = orbit_demo()
+        a.repo.branch = "main"
+        a.repo.head = "m"
+        a.repo.refs = [
+            lizard.core.Ref { kind: .Remote,name: "origin/main",id: "m" },
+            lizard.core.Ref { kind: .Local,name: "other",id: "m" },
+            lizard.core.Ref { kind: .Local,name: "main",id: "m" },
+            lizard.core.Ref { kind: .Remote,name: "origin/HEAD",id: "m" },
+            lizard.core.Ref { kind: .Tag,name: "stable",id: "m" },
+            lizard.core.Ref { kind: .Reflog,name: "previous",id: "m" },
+            lizard.core.Ref { kind: .Worktree,name: "/other",id: "m" },
+            lizard.core.Ref { kind: .Remote,name: "origin/topic",id: "a" }
+        ]
+        lizard.core.decorate(mut a.repo.commits,a.repo.refs)
+        assert a.repo.commits[0].tip_count == 4 && a.repo.commits[0].label == "main"
+        assert a.repo.commits[2].tip_count == 1 && a.repo.commits[2].remote_tip == 7
+        a.rebuild_nav()
+        let scene = ui.Scene.open<Msg>(4096,1020.0,620.0)
+        let sh = ui.FakeShell {}
+        let _ = scene.step_with(a,mut sh,ui.OutlineText {},draw)
+        if keyboard {
+            scene.input_with(mut a,.Key { key: .Char { ch: 'b' },mods: ui.Mods { cmd: true,opt: true } },draw,update)
+        } else {
+            let row = ui.key("root").child("app").child("body").child("listing").child("timeline").child("list").index(0).child("message")
+            let .Some(pill) = scene.rect_of(row.child("tips")) else { assert false; return }
+            scene.input_with(mut a,.Down { x: pill.x+8.0,y: pill.y+10.0 },draw,update)
+            scene.input_with(mut a,.Up { x: pill.x+8.0,y: pill.y+10.0 },draw,update)
+        }
+        assert a.find_ref && a.nav.len() == 4 && a.reference(0) is .Some(r) && r.name == "main"
+        assert a.pending.is_none() && a.overview() && a.oid() == "m"
+        a.act(.FilterRef("stable"))
+        assert a.nav.len() == 1
+        a.act(.OpenRef)
+        assert !a.find_ref && a.pending is .Some(job) && job.task is .Load { id: "m",label: "stable", .. }
+        assert !a.writing
+    }
+}

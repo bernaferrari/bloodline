@@ -1,0 +1,52 @@
+namespace lizard
+
+@derive(Copy,Eq) pub enum DesktopAction { Repository, File, PasteFolder, Terminal }
+pub struct DesktopRequest { action: DesktopAction,root: str,path: str = "" }
+
+// File manager actions never start an editor or launch the selected file.
+// A copied folder is a suggestion only. Opening it requires a second action.
+pub fn App.request_desktop(mut a: App,action: DesktopAction) {
+    if action == .PasteFolder {
+        a.desktop_request = .Some(DesktopRequest { action,root: a.repo.root.clone() })
+        return
+    }
+    if a.repo.root == "" || a.home { return }
+    let request = DesktopRequest { action,root: a.repo.root.clone() }
+    if action == .File {
+        let .Some(.File { path,side }) = a.target else { return }
+        if path == "" || path.starts_with("//bytes:") || side == .Conflict || a.patch.gitlink { return }
+        request.path = path.clone()
+    }
+    a.desktop_request = .Some(move request)
+}
+
+pub fn App.dispatch_desktop(mut a: App) needs { ui.desktop.Host,std.sys.Fs,std.sys.Process } {
+    let .Some(request) = std.mem.replace(mut a.desktop_request,.None) else { return }
+    if request.root != a.repo.root || a.locked || a.plan.is_some() { return }
+    if request.action == .Terminal {
+        if !lizard.git.open_terminal(request.root,a.workspace.preferences.terminal) { a.error = "No system terminal found." }
+        return
+    }
+    if request.action == .PasteFolder {
+        let paths = ui.desktop.clipboard_read_files() ?? []
+        if paths.len() != 1 || (try ui.desktop.validate_reveal_path(paths[0])).is_err() ||
+            !((try std.sys.Fs.lstat(paths[0])) is .Ok(st) && st.kind == .Dir) {
+            a.error = a.translate("Copy one repository folder first.")
+            return
+        }
+        a.error = ""
+        a.form = .None
+        a.act(.Start(.Open))
+        a.destination = paths[0].clone()
+        return
+    }
+    let full = if request.action == .File {
+        if !(a.target is .Some(.File { path,.. }) && path == request.path) { return }
+        let .Some(file) = lizard.git.physical_file(request.root,request.path) else {
+            a.error = a.translate("Choose an existing regular file.")
+            return
+        }
+        file.clone()
+    } else { request.root.clone() }
+    if (try ui.desktop.reveal_file(full)).is_err() { a.error = a.translate("The file manager is unavailable.") }
+}

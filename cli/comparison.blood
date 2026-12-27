@@ -1,0 +1,51 @@
+namespace lizard.cli
+
+@derive(std.Json) priv struct Comparison {
+    repository: str, revision: Option<str> = .None, staged: bool, diff: str, truncated: bool
+}
+
+priv fn working_diff(repo: str, revision: str, staged: bool, paths: Vec<str>) -> str needs { std.sys.Env, std.sys.Process, lizard.git.Interest } fails { lizard.git.Problem } {
+    let root = lizard.git.line(repo,["rev-parse","--show-toplevel"])?
+    let args: Vec<str> = ["diff","--no-ext-diff","--no-textconv","--no-color"]
+    if staged { args.push("--cached") }
+    if revision != "" {
+        if revision.starts_with("-") || !lizard.core.printable(revision) {
+            fail lizard.git.Problem { message: "Choose a Git revision." }
+        }
+        args.push("--end-of-options")
+        args.push(revision.clone())
+    }
+    args.push("--")
+    if paths.len() > 200 { fail lizard.git.Problem { message: "Choose at most 200 paths." } }
+    for path in paths {
+        if path == "" || path.contains("\x00") || path.starts_with("/") || path.split("/").contains("..") || std.path.OsPath.from_str(path).is_absolute() {
+            fail lizard.git.Problem { message: "Choose a relative file path." }
+        }
+        args.push(path.clone())
+    }
+    let patch = lizard.git.run(root,args)?
+    if patch.len() > 525312 { fail lizard.git.Problem { message: "Diff exceeds the 512 KiB inspection limit." } }
+    let truncated = patch.len() >= 524288
+    std.json.encode(Comparison { repository: root, revision: if revision == "" { .None } else { .Some(revision.clone()) }, staged, diff: patch, truncated })
+}
+
+priv fn comparison_cli(args: Vec<str>) -> str needs { std.sys.Env, std.sys.Process, lizard.git.Interest } fails { lizard.git.Problem } {
+    let repo = ""
+    let revision = ""
+    let staged = false
+    let after = false
+    let paths: Vec<str> = []
+    let i = 1u64
+    while i < args.len() {
+        let arg = args[i]
+        if after { paths.push(arg.clone()) }
+        else if arg == "--" { after = true }
+        else if arg == "--json" {}
+        else if arg == "--staged" { staged = true }
+        else if arg == "--revision" && i+1 < args.len() && revision == "" { i += 1; revision = args[i].clone() }
+        else if !arg.starts_with("-") && repo == "" { repo = arg.clone() }
+        else { fail lizard.git.Problem { message: "Invalid diff arguments. See gg --help." } }
+        i += 1
+    }
+    working_diff(if repo == "" { "." } else { repo },revision,staged,paths)?
+}

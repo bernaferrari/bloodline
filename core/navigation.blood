@@ -1,0 +1,68 @@
+namespace lizard.core
+
+// The visible row number is ephemeral. Only the snapshot index may travel
+// to the reducer, even when the current branch is promoted or filtered.
+pub enum NavRow {
+    Stack, Layer(u64), Section(Kind, u64), All, Empty
+    Folder(str, str, u64), Item(u64, u64), Bookmark(u64)
+}
+
+pub fn Kind.title(k: Kind) -> str {
+    match k {
+        .Local => "Branches", .Remote => "Remotes", .Tag => "Tags"
+        .Worktree => "Worktrees", .Stash => "Stashes", .Reflog => "Reflog"
+    }
+}
+
+// Update bots open many branches at once. Their folders start closed.
+pub fn quiet_folders() -> Vec<str> { ["Branches/dependabot","Branches/renovate"] }
+
+pub fn Snapshot.navigation(s: Snapshot, expanded: Kind, folded: Vec<str>, find: bool, query: str) -> Vec<NavRow> {
+    s.navigation_multi([expanded], folded, find, query)
+}
+
+pub fn Snapshot.navigation_multi(s: Snapshot, expanded: Vec<Kind>, folded: Vec<str>, find: bool, query: str) -> Vec<NavRow> {
+    let rows: Vec<NavRow> = []
+    if find {
+        let q = std.text.lower(query.trim())
+        for i in 0..s.refs.len() {
+            let r = s.refs[i]
+            if q == "" || std.text.lower(r.name).contains(q) || r.id.starts_with(q) { rows.push(.Item(i, 0)) }
+        }
+        return rows
+    }
+    if !s.stack.is_empty() {
+        rows.push(.Stack)
+        for i in 0..s.stack.len() { rows.push(.Layer(i)) }
+    }
+    for k in [Kind.Local, .Remote, .Tag, .Worktree, .Stash, .Reflog] {
+        let count: u64 = 0
+        for r in s.refs { if r.kind == k { count += 1 } }
+        rows.push(.Section(k, count))
+        if !expanded.contains(k) { continue }
+        if k == .Local { rows.push(.All) }
+        if count == 0 { rows.push(.Empty); continue }
+        let list = groups(s.refs, k, s.branch)
+        for group in list {
+            let skip: u64 = 0
+            if group.name != "" {
+                let key = "${k.title()}/${group.name}"
+                rows.push(.Folder(key.clone(), group.name.clone(), group.refs.len()))
+                if folded.contains(key) { continue }
+                skip = group.name.len()+1
+            }
+            for i in group.refs { rows.push(.Item(i, skip)) }
+        }
+    }
+    rows
+}
+
+test "wide trees fold by namespace and the finder retains snapshot identities" {
+    let s = Snapshot { branch: "dev/13" }
+    for i in 0..2000u64 { s.refs.push(Ref { name: "dev/$i", id: "abc", kind: .Local }) }
+    let rows = s.navigation(.Local, [], false, "")
+    assert rows.len() == 2008 && rows[2] is .Item(13, 0) && rows[3] is .Folder(_, _, 1999)
+    assert s.navigation(.Local, ["Branches/dev"], false, "").len() == 9
+    let hits = s.navigation(.Tag, ["Branches/dev"], true, "DEV/1987")
+    assert hits.len() == 1 && hits[0] is .Item(1987, 0)
+}

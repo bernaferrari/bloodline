@@ -1,0 +1,78 @@
+namespace lizard
+
+test "LFS inventory filters by status, ID and path and requires a native export choice" {
+    provide { ui.desktop.Host.Memory } {
+        let a = orbit_demo()
+        a.form = .Settings
+        a.config = .Some(lizard.core.RepositorySettings {})
+        a.act(.Lfs(.Refresh))
+        assert a.pending is .Some(job) && job.task is .Lfs("/example")
+        a.pending = .None
+        let oid = std.enc.hex_32(std.crypto.sha256("one"))
+        let inv = lizard.core.LfsInventory { root: "/example",common: "/example/.git",dir: "/example/.git",cached: 1,
+            items: [lizard.core.LfsItem { path: "main.psd",blob: "a",oid: oid.clone(),size: 3,state: .Cached },
+                lizard.core.LfsItem { path: "missing.psd",blob: "b",oid: std.enc.hex_32(std.crypto.sha256("two")),size: 3,state: .Missing }] }
+        a.accept(Reply { ticket: a.ticket,outcome: .Lfs(move inv) })
+        assert a.lfs.visible.len()==2
+        a.act(.Lfs(.Unavailable))
+        assert a.lfs.visible.len()==1 && a.lfs.visible[0]==1
+        a.act(.Lfs(.Select(1)))
+        a.act(.Lfs(.Export))
+        assert !a.lfs.picking
+        a.act(.Cancel)
+        a.act(.Lfs(.Unavailable))
+        a.act(.Lfs(.Query("MAIN")))
+        assert a.lfs.visible.len()==1 && a.lfs.visible[0]==0
+        a.act(.Lfs(.Query(oid[0..12].clone())))
+        assert a.lfs.visible.len()==1 && a.lfs.visible[0]==0
+        a.act(.Lfs(.Select(0)))
+        a.act(.Lfs(.Copy))
+        assert a.copy==oid
+        a.read_only = true
+        a.act(.Lfs(.Export))
+        assert !a.lfs.picking
+        a.read_only = false
+        a.act(.Lfs(.Export))
+        assert a.lfs.picking
+        a.lfs.picking = false
+        a.choose_lfs_export()
+        assert !a.writing && a.pending.is_none()
+        ui.desktop.MemoryDesktopCtrl.push_save_reply(.Some("/tmp/export"))
+        a.choose_lfs_export()
+        assert a.writing && a.pending is .Some(out) && out.task is .ExportLfs(request) && request.destination=="/tmp/export" && request.item.oid==oid
+        a.accept(Reply { ticket: a.ticket,outcome: .Failed("unavailable") })
+        assert a.form==.Settings && a.lfs.selected==.Some(0) && a.error=="unavailable"
+        a.act(.Cancel)
+        a.act(.Cancel)
+        assert a.form==.Settings && a.lfs.inventory.is_none()
+    }
+}
+
+test "LFS transfers keep the selected remote, scope and lock proof through review" {
+    let a = orbit_demo()
+    a.form = .Settings
+    a.config = .Some(lizard.core.RepositorySettings {})
+    a.read_only = true
+    let inv = lizard.core.LfsInventory { root:"/example",common:"/example/.git",dir:"/example/.git",client:true,remotes:["backup","origin"] }
+    a.lfs.inventory = .Some(move inv)
+    a.act(.Lfs(.Sync))
+    assert !a.lfs.sync
+    a.read_only = false
+    a.act(.Lfs(.Sync))
+    assert a.lfs.sync && a.lfs.remote=="origin" && a.pending.is_none()
+    a.act(.Lfs(.Review(.Unlock)))
+    a.act(.Lfs(.Review(.Prune)))
+    assert a.pending.is_none()
+    let report = lizard.core.LfsReport { kind:.Locks,remote:"origin",locks:[lizard.core.LfsLock { id:"127",path:"image.psd",owner:"Alex" }] }
+    a.lfs.report = .Some(report)
+    a.act(.Lfs(.Unlock(0)))
+    assert a.pending is .Some(job) && job.task is .Prepare { action:.Run(r),.. } && r.op==.Lfs(.Unlock) && r.value=="origin" && r.lfs.lock.id=="127"
+    a.act(.Cancel)
+    a.act(.Lfs(.Remote(0)))
+    assert a.lfs.report.is_none() && a.lfs.remote=="backup"
+    a.act(.Lfs(.Review(.Fetch)))
+    assert a.pending is .Some(task) && task.task is .Prepare { action:.Run(k),.. } && k.op==.Lfs(.Fetch) && k.value=="backup"
+    a.act(.Cancel)
+    a.act(.Cancel)
+    assert !a.lfs.sync && a.lfs.inventory.is_some() && !a.writing
+}

@@ -1,0 +1,61 @@
+namespace lizard
+
+// A sheet covers the workspace and owns the keyboard until it closes. The
+// view underneath keeps its place. Only one can be open.
+@derive(Copy, Eq) pub enum Sheet { None, Custom, Browse, Stats, Issues, Assist }
+
+// Nothing under a sheet may be waiting for an answer.
+pub fn App.can_open_sheet(a: App) -> bool {
+    a.repo.root != "" && !a.home && (a.form == .None || a.form == .Palette || a.form == .Settings) && a.plan.is_none() && a.editor.is_none() && !a.locked && !a.sky.open &&
+        !a.picker.open && !a.code.open && a.identity_prompt.is_none()
+}
+
+pub fn App.show_sheet(mut a: App, sheet: Sheet) {
+    // A diff that was loading underneath starts again when the sheet closes.
+    a.sheet_interrupted = a.diff_read != .Idle
+    a.diff_read = .Idle
+    a.pending = .None
+    a.busy = false
+    a.ticket += 1
+    a.sheet = sheet
+    a.sheet_problem = ""
+    a.menu = .None
+    a.error = ""
+}
+
+pub fn App.close_sheet(mut a: App) {
+    a.sheet = .None
+    a.sheet_problem = ""
+    if std.mem.replace(mut a.sheet_interrupted,false) { a.target = .None; a.select(a.selected) }
+}
+
+// Escape goes back one step before it closes the sheet.
+pub fn App.sheet_inner(a: App) -> bool {
+    match a.sheet { .Custom => a.custom.stage != .List, _ => false }
+}
+
+// Everything that is not for the open sheet stops here.
+pub fn App.sheet_message(mut a: App, move msg: Msg) {
+    match move msg {
+        .Custom(action) => a.custom_action(move action)
+        .Browse(action) => a.browse_action(move action)
+        .Stats(action) => a.stats_action(action)
+        .Issue(action) => a.issue_action(move action)
+        .Assist(action) => a.assist_action(move action)
+        .Scroll { list,dy } => if list == .Browse { a.refs.offset = std.num.max(0i64,a.refs.offset+dy) }
+        .Cancel => match a.sheet {
+            .Custom => a.custom_back()
+            .Browse | .Stats | .Issues => a.close_sheet()
+            .Assist => { a.assist.key = ""; a.close_sheet() }
+            .None => {}
+        }
+        .Step(down) => match a.sheet {
+            .Custom => a.custom_step(down)
+            .Browse => a.step_browser(down)
+            .Stats => a.step_stats(down)
+            .Assist => a.step_assist(down)
+            .Issues | .None => {}
+        }
+        _ => {}
+    }
+}

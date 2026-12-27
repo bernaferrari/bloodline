@@ -1,0 +1,43 @@
+namespace lizard.git
+
+pub struct Problem { message: str }
+
+pub fn status(raw: str, mut s: lizard.core.Snapshot) fails { Problem } {
+    // --no-renames represents a move as two independent paths. Never split
+    // on whitespace or reinterpret a display label as a path.
+    for record in raw.split("\x00") {
+        if record == "" { continue }
+        if record.starts_with("## ") {
+            if (try record.find(" [")) is .Ok(i) { s.tracking = record[i + 2..record.len() - 1].clone() }
+            continue
+        }
+        if record.len() < 4 || record.byte(2) != ' ' { fail Problem { message: "Unexpected Git status record." } }
+        let xy = record[0..2]
+        let path = record[3..record.len()]
+        if xy == "??" {
+            s.changes.push(lizard.core.Change { side: .New, code: "?", path: path.clone() })
+        } else if xy.contains("U") || xy == "AA" || xy == "DD" {
+            s.changes.push(lizard.core.Change { side: .Conflict, code: xy.clone(), path: path.clone() })
+        } else {
+            if record.byte(0) != ' ' { s.changes.push(lizard.core.Change { side: .Index, code: record[0..1].clone(), path: path.clone() }) }
+            if record.byte(1) != ' ' { s.changes.push(lizard.core.Change { side: .Work, code: record[1..2].clone(), path: path.clone() }) }
+        }
+    }
+}
+
+pub fn history(raw: str, with_email: bool = false) -> Vec<lizard.core.Commit> fails { Problem } {
+    let fields = raw.split("\x00")
+    let commits: Vec<lizard.core.Commit> = []
+    let width = if with_email { 7u64 } else { 6u64 }
+    let i: u64 = 0
+    while i < fields.len() && fields[i] != "" {
+        if i + width > fields.len() { fail Problem { message: "Incomplete history record." } }
+        let parents: Vec<str> = if fields[i+1] == "" { [] } else { fields[i+1].split(" ") }
+        commits.push(lizard.core.Commit {
+            id: fields[i].clone(), parents, author: fields[i+2].clone(), date: fields[i+3].clone(),
+            subject: fields[i+4].clone(), email: if with_email { fields[i+6].clone() } else { "" }, body: fields[i+5].trim()
+        })
+        i += width
+    }
+    commits
+}

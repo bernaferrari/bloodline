@@ -1,0 +1,100 @@
+namespace lizard.core
+
+// Lex only the visible line, after fitting it. Token boundaries are UTF-8
+// byte offsets. This presentation pass never changes patch or hunk data.
+@derive(Copy, Eq) pub enum Accent { Text, Keyword, Number, Literal, Comment, Call }
+@derive(Copy) pub struct Span { start: u64, end: u64, accent: Accent }
+
+priv fn digit(b: u8) -> bool { b >= '0' && b <= '9' }
+priv fn word(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_' || b >= 128
+}
+priv fn keyword(token: str) -> bool {
+    match token {
+        "as" | "async" | "await" | "break" | "case" | "catch" | "class" | "const" | "continue" |
+        "def" | "default" | "else" | "enum" | "export" | "extends" | "false" | "fn" | "for" |
+        "from" | "func" | "function" | "if" | "impl" | "import" | "in" | "interface" |
+        "let" | "match" | "mod" | "move" | "mut" | "new" | "null" | "priv" | "private" |
+        "pub" | "public" | "return" | "self" | "static" | "struct" | "switch" | "throw" |
+        "trait" | "true" | "try" | "type" | "use" | "var" | "void" | "where" | "while" => true
+        _ => false
+    }
+}
+
+priv fn hash_comment_ext(ext: str) -> bool {
+    match ext { "py" | "sh" | "bash" | "zsh" | "yml" | "yaml" | "toml" | "rb" | "pl" | "r" | "conf" | "ini" | "makefile" => true, _ => false }
+}
+priv fn dash_comment_ext(ext: str) -> bool {
+    match ext { "sql" | "lua" | "hs" | "ada" => true, _ => false }
+}
+priv fn file_ext(name: str) -> str {
+    let lower = std.text.lower(name)
+    let i = lower.len()
+    while i > 0 {
+        i -= 1
+        if lower.byte(i) == '/' { return "" }
+        if lower.byte(i) == '.' { return lower[i+1..lower.len()].clone() }
+    }
+    lower
+}
+
+priv fn syntax(text: str) -> Vec<Span> { syntax_for(text, "") }
+
+pub fn syntax_for(text: str, filename: str) -> Vec<Span> {
+    let ext = file_ext(filename)
+    let hash_cmt = hash_comment_ext(ext)
+    let dash_cmt = dash_comment_ext(ext)
+    let spans: Vec<Span> = []
+    let plain: u64 = 0
+    let i: u64 = 0
+    while i < text.len() {
+        let start = i
+        let b = text.byte(i)
+        i += 1
+        let accent = Accent.Text
+        if (b == '/' && i < text.len() && text.byte(i) == '/') || (hash_cmt && b == '#') || (dash_cmt && b == '-' && i < text.len() && text.byte(i) == '-') {
+            i = text.len()
+            accent = .Comment
+        } else if b == '"' || b == 39 || b == 96 {
+            while i < text.len() {
+                let next = text.byte(i)
+                i += 1
+                if next == b { break }
+                if next == '\\' && i < text.len() { i += 1 }
+            }
+            accent = .Literal
+        } else if digit(b) {
+            while i < text.len() && (digit(text.byte(i)) || text.byte(i) == '_') { i += 1 }
+            accent = .Number
+        } else if word(b) {
+            while i < text.len() && (word(text.byte(i)) || digit(text.byte(i))) { i += 1 }
+            if keyword(text[start..i]) { accent = .Keyword }
+            else if i < text.len() && text.byte(i) == '(' { accent = .Call }
+        }
+        if accent != .Text {
+            if plain < start { spans.push(Span { start: plain, end: start, accent: .Text }) }
+            spans.push(Span { start, end: i, accent })
+            plain = i
+        }
+        if spans.len() >= 128 { break }
+    }
+    if plain < text.len() { spans.push(Span { start: plain, end: text.len(), accent: .Text }) }
+    spans
+}
+
+test "syntax_for handles Python hash comments and SQL dash comments" {
+    let py = syntax_for("x = 1 # note", "app.py")
+    assert py[py.len()-1].accent == .Comment
+    let sql = syntax_for("select 1 -- end", "query.sql")
+    assert sql[sql.len()-1].accent == .Comment
+}
+
+test "syntax preserves original Unicode, escapes, comments and punctuation" {
+    let line = "+const café = format(2, \"a\\\"//🍊\") // end"
+    let spans = syntax(line)
+    let rebuilt = ""
+    for span in spans { rebuilt.push(line[span.start..span.end]) }
+    assert rebuilt == line && spans[1].accent == .Keyword && spans[3].accent == .Call
+    assert spans[7].accent == .Literal && spans[spans.len()-1].accent == .Comment
+    assert syntax("1 + 2 + 3 + 4 + 5 + 6 + 7 + 8 + 9 + 10 + 11 + 12 + 13 + 14").len() <= 130
+}

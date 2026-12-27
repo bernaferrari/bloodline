@@ -1,0 +1,117 @@
+namespace lizard.git
+
+// Answers a fixed number of requests on this computer and keeps what arrived.
+// No test ever talks to a real provider.
+priv fn fake_provider(listener: std.os.Fd, status: str, body: str) -> str needs { std.sys.Net } {
+    try {
+        let fd = std.sys.Net.accept(listener)?
+        defer std.sys.Net.close_quiet(move fd)
+        let got = std.bytes.Bytes.new()
+        loop {
+            if std.sys.Net.recv(fd,mut got)? == 0 { break }
+            let text = got.to_str() ?? continue
+            let end = text.find("\r\n\r\n") ?? continue
+            let at = text.find("Content-Length: ") ?? break
+            let tail = text[at+16..end].clone()
+            let size = tail.lines()[0].trim().parse_u64() ?? 0
+            if text.len() >= end+4+size { break }
+        }
+        std.sys.Net.send(fd,"HTTP/1.1 $status\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n$body")?
+        got.to_str() ?? ""
+    } catch { std.sys.IoError { kind,.. } => "fake provider failed: $kind" }
+}
+
+test "a local provider receives the reviewed text, and its answer is read strictly" {
+    if std.os.target_os() == 2 { return }
+    provide { std.sys.Host,Always,std.tasks.Tasks = std.tasks.PoolTasks } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0),std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let p = lizard.core.provider(true,"http://127.0.0.1:$port","small")
+        // Without an approved address nothing leaves.
+        assert (try assist_ask(p,"text",true)).is_err()
+        p.allowed = p.identity()
+        let prompt = "Say \"hi\"\nwith a \\ and é"
+        let sent = ""
+        let advice = lizard.core.Advice {}
+        scope {
+            let server = fork { fake_provider(listener,"200 OK","{\"message\":{\"content\":\"{\\\"candidates\\\":[\\\"Add gauge\\\"]}\"}}") }
+            advice = assist_ask(p,prompt,true) ?? lizard.core.Advice {}
+            sent = server.join_ok()
+        }
+        assert advice.messages == ["Add gauge"]
+        assert sent.starts_with("POST /api/chat ") && !sent.contains("Authorization")
+        let at = sent.find("\r\n\r\n") ?? 0
+        let doc = std.json.Cursor.new(sent[at+4..sent.len()])
+        assert doc.field("model")?.as_str()? == "small" && !doc.bool_or("stream",true)?
+        let talk = doc.field("messages")?
+        let .Some(user) = talk.next_elem()? else { assert false; return }
+        assert user.field("content")?.as_str()? == prompt && talk.next_elem()?.is_none()
+    }
+}
+
+test "the key travels in a header, and errors and redirects never echo it" {
+    if std.os.target_os() == 2 { return }
+    provide { std.sys.Host,Always,std.tasks.Tasks = std.tasks.PoolTasks } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0),std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let url = "http://127.0.0.1:${std.sys.Net.local_port(listener)?}/v1/chat/completions"
+        for status in ["200 OK","401 Unauthorized","302 Found","500 Oops"] {
+            let sent = ""
+            let failed = ""
+            scope {
+                let server = fork { fake_provider(listener,status,"{\"echo\":\"dummy-key-1234\"}") }
+                match (try assist_post(url,"dummy-key-1234","{\"a\":1}")) { .Ok(_) => {}, .Err(Problem { message }) => failed = message.clone() }
+                sent = server.join_ok()
+            }
+            assert sent.contains("Authorization: Bearer dummy-key-1234\r\n") && sent.ends_with("{\"a\":1}")
+            assert (failed == "") == (status == "200 OK") && !failed.contains("dummy")
+        }
+        assert (try assist_post("http://example.invalid/","dummy-key-1234","{}")).is_err()
+        assert (try assist_input("bad\"\nheader = x","{}")).is_err() && (try assist_input("","{\n}")).is_err()
+    }
+}
+
+test "a brief reads the right change and never opens files that hold secrets" {
+    provide { std.sys.Host,Always } {
+        std.r#test.with_temp_dir("assist") { root =>
+            let base = seed(root)?
+            assert (try assist_brief(root,.Changes)).is_err()
+            let first = assist_brief(root,.Commit(base.clone())) ?? lizard.core.Brief { text: "failed" }
+            assert first.text != "failed"
+            assert first.files > 0 && first.text.contains("Message: ")
+            std.sys.write_text("$root/note.txt","token sk-abcdefghijklmnop1234\nhello\n")?
+            std.sys.write_text("$root/.env","PLAIN=do-not-send\n")?
+            let _ = run(root,["add","-f","note.txt",".env"])?
+            let b = assist_brief(root,.Message { amend: false })?
+            assert b.files == 1 && b.held == 1 && b.hidden == 1
+            assert b.text.contains("+hello") && !b.text.contains("do-not-send") && !b.text.contains("sk-abc") && !b.text.contains(".env")
+            let _ = run(root,["commit","-m","Add note"])?
+            let tip = line(root,["rev-parse","HEAD"])?
+            assert assist_brief(root,.Pair { base: base.clone(),tip: tip.clone() })?.text.contains("+hello")
+            assert assist_brief(root,.Message { amend: true })?.text.contains("+hello")
+            assert (try assist_brief(root,.Commit("--output=x"))).is_err()
+        }?
+    }
+}
+
+test "keys are refused before any helper runs unless a native store is configured" {
+    if std.os.target_os() == 2 { return }
+    provide { std.sys.Host,Always } {
+        std.r#test.with_temp_dir("assist-key") { home =>
+            provide { std.sys.Env.Test } {
+                std.sys.Env.Test.set("HOME",home)
+                std.sys.Env.Test.set("XDG_CONFIG_HOME",home)
+                std.sys.Env.Test.set("PATH","/usr/bin:/bin")
+                std.sys.write_text("$home/.gitconfig","[credential]\n\thelper = store\n")?
+                let .Err(why) = (try keep_assist_key("fixture.invalid","dummy-key-1234")) else { assert false; return }
+                assert !why.message.contains("dummy")
+                let leaked: Option<str> = try std.sys.Fs.read_text("$home/.git-credentials")
+                assert leaked.is_none()
+                // The same wire format, against a disposable file store.
+                let _ = credential("fixture.invalid","store",.Save,"username=$KEEPER_NAME\npassword=dummy-key-1234\n")?
+                assert credential("fixture.invalid","store",.Load,"username=$KEEPER_NAME\n")?.contains("password=dummy-key-1234")
+            }
+        }?
+    }
+}

@@ -1,0 +1,149 @@
+namespace lizard.core
+
+// The first nine positions are stable on disk. Bindings only navigate or
+// open a form. Confirming a write can never be assigned to a shortcut.
+pub const DEFAULT_KEYS: str = "norf123bk"
+pub const DEFAULT_SHIFT: str = "nuibgdpfj"
+pub const AVAILABLE_KEYS: str = "1234567890bdefgijklnoprstuy"
+
+@derive(Copy, Eq, std.Json) pub enum Theme { Violet, Crimson, Light }
+
+// Names a person can choose. "" means the first one installed.
+pub const EDITORS: [str; 6] = ["Visual Studio Code","Cursor","Zed","Xcode","Sublime Text","TextEdit"]
+pub const TERMINALS: [str; 4] = ["Ghostty","iTerm","Warp","Terminal"]
+
+@derive(std.Json, Eq) pub struct Preferences {
+    theme: Theme = .Violet
+    keys: str = "norf123bk", shifted: str = "nuibgdpfj"
+    reduce_motion: bool = false
+    graph_avatars: bool = true, gecko: bool = true
+    contrast: bool = false, portuguese: bool = false
+    calendar: bool = false, crimson_calendar: bool = true, watch: bool = true, syntax: bool = true, split: bool = false
+    wrap: bool = false, ignore_space: bool = false, context: u64 = 3
+    fetch_every: u64 = 0
+    system: bool = false, editor: str = "", terminal: str = ""
+}
+
+pub fn Preferences.shows_calendar(p: Preferences) -> bool {
+    if p.theme == .Crimson { p.crimson_calendar } else { p.calendar }
+}
+
+priv fn valid_group(keys: str,defaults: str) -> bool {
+    if keys.len() != defaults.len() { return false }
+    for i in 0..keys.len() {
+        let ch = keys.byte(i)
+        if ch > 127 || !AVAILABLE_KEYS.contains(keys[i..i+1]) { return false }
+        for j in 0..i { if keys.byte(j) == ch { return false } }
+    }
+    true
+}
+
+// A saved session can be older than a shortcut. Keep every key a person
+// chose and give the new action its own key, or the first free one.
+pub fn Preferences.upgrade(mut p: Preferences) {
+    if !fetch_choice(p.fetch_every) { p.fetch_every = 0 }
+    if p.shifted == "nuibfdp" { p.shifted = DEFAULT_SHIFT; return }
+    while p.shifted.len() < DEFAULT_SHIFT.len() && valid_group(p.shifted,DEFAULT_SHIFT[0..p.shifted.len()].clone()) {
+        let wanted = DEFAULT_SHIFT[p.shifted.len()..p.shifted.len()+1].clone()
+        if p.shifted.contains(wanted) {
+            for i in 0..AVAILABLE_KEYS.len() {
+                if !p.shifted.contains(AVAILABLE_KEYS[i..i+1]) { wanted = AVAILABLE_KEYS[i..i+1].clone(); break }
+            }
+        }
+        p.shifted.push(wanted)
+    }
+}
+
+test "older shortcut sets gain the new action without losing a chosen key" {
+    let plain = Preferences { shifted: "nuibfdp" }
+    plain.upgrade()
+    assert plain.valid() && plain.shifted == DEFAULT_SHIFT
+    let mine = Preferences { shifted: "kuibfdp" }
+    mine.upgrade()
+    assert mine.valid() && mine.shifted == "kuibfdp1j"
+    let free = Preferences { shifted: "kuib2dp" }
+    free.upgrade()
+    assert free.valid() && free.shifted == "kuib2dpfj"
+    let broken = Preferences { shifted: "??" }
+    broken.upgrade()
+    assert !broken.valid()
+}
+
+pub fn Preferences.valid(p: Preferences) -> bool {
+    valid_group(p.keys,DEFAULT_KEYS) && valid_group(p.shifted,DEFAULT_SHIFT)
+}
+
+pub fn Preferences.key_count(p: Preferences) -> u64 { p.keys.len()+p.shifted.len() }
+pub fn Preferences.key_at(p: Preferences,slot: u64) -> str {
+    if slot < p.keys.len() { return p.keys[slot..slot+1].clone() }
+    let i = slot-p.keys.len()
+    if i < p.shifted.len() { p.shifted[i..i+1].clone() } else { "" }
+}
+
+pub fn Preferences.bind(mut p: Preferences, slot: u64, value: str) -> bool {
+    if !p.valid() || slot >= p.key_count() || value.len() != 1 || !AVAILABLE_KEYS.contains(value) { return false }
+    let shifted = slot >= p.keys.len()
+    let pos = if shifted { slot-p.keys.len() } else { slot }
+    let group = if shifted { p.shifted.clone() } else { p.keys.clone() }
+    let keys = ""
+    for i in 0..group.len() {
+        let old = group[i..i+1]
+        if i == pos { keys.push(value) }
+        else if old == value { keys.push(group[pos..pos+1]) }
+        else { keys.push(old) }
+    }
+    if shifted { p.shifted = move keys } else { p.keys = move keys }
+    true
+}
+
+test "shortcut assignment swaps conflicts, protects editing keys and rejects damaged bindings" {
+    let p = Preferences {}
+    assert p.valid() && p.bind(0, "k")
+    assert p.keys == "korf123bn" && p.valid()
+    assert !p.bind(1, "c") && !p.bind(2, "🎋") && !p.bind(3, "q")
+    assert !Preferences { keys: "bad" }.valid()
+}
+
+pub struct Setting { key: str, value: str }
+pub struct RepositorySettings { hooks: HookInventory = HookInventory {}, lfs: bool = false, count: u64 = 0, options: Vec<Setting> = [], modules: Vec<Setting> = [] }
+
+@derive(Copy,Eq) pub enum ConfigKey { Name, Email, Signing, Pull, Push, Production, Development, Prefix(FlowKind) }
+
+pub fn ConfigKey.key(k: ConfigKey) -> str {
+    match k { .Name => "user.name", .Email => "user.email", .Signing => "commit.gpgsign", .Pull => "pull.rebase", .Push => "push.default"
+        .Production => "gitflow.branch.master", .Development => "gitflow.branch.develop"
+        .Prefix(kind) => "gitflow.prefix.${std.text.lower(kind.title())}" }
+}
+pub fn ConfigKey.title(k: ConfigKey) -> str {
+    match k { .Name => "Author name", .Email => "Author email", .Signing => "Sign commits", .Pull => "Rebase on pull", .Push => "Push default"
+        .Production => "Production branch", .Development => "Development branch"
+        .Prefix(kind) => "${kind.title()} prefix" }
+}
+pub fn ConfigKey.hint(k: ConfigKey) -> str {
+    match k {
+        .Name => "Full name"
+        .Email => "name@example.com"
+        .Production | .Development => "Existing local branch"
+        .Prefix(kind) => "Prefix such as ${std.text.lower(kind.title())}/"
+        .Signing => "true or false"
+        .Pull => "true, false or merges"
+        .Push => "simple, current, upstream or nothing"
+    }
+}
+pub fn ConfigKey.valid(k: ConfigKey, value: str) -> bool {
+    if value.trim()!=value || value=="" || value.len()>254 || value.starts_with("-") || value.contains("<") || value.contains(">") { return false }
+    for i in 0..value.len() { if value.byte(i)<32 || value.byte(i)==127 { return false } }
+    match k {
+        .Name => true
+        .Email => value.split("@").len()==2 && !value.starts_with("@") && !value.ends_with("@") && !value.contains(" ")
+        .Production | .Development => value.len()<=240 && flow_name(value)
+        .Prefix(_) => value.len()<=240 && flow_name("${value}topic")
+        .Signing => value=="true" || value=="false"
+        .Pull => value=="true" || value=="false" || value=="merges"
+        .Push => value=="simple" || value=="current" || value=="upstream" || value=="nothing"
+    }
+}
+pub fn RepositorySettings.value(info: RepositorySettings, key: ConfigKey) -> str {
+    for item in info.options { if item.key == key.key() { return item.value.clone() } }
+    ""
+}

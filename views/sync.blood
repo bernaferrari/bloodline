@@ -1,0 +1,114 @@
+namespace lizard
+
+priv fn sync_view(a: App, mut v: ui.View<Msg>, w: f32) {
+    v.col("sync", ui.Box { h: .Fill, gap: 12.0, pad: ui.Insets.all(18.0) }) { mut v =>
+        v.row("heading", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+            headline(mut v, "Sync")
+            badge(mut v, "branch", fit(mut v, if a.exchange is .Some(x) { x.branch.clone() } else { a.repo.branch.clone() }, w-225.0, 11.0, ui.FACE_MEDIUM), ACCENT)
+            v.space()
+            if a.repo.project != "" { quiet(mut v, "reviews", "Pull requests", .Reviews) }
+            quiet(mut v, "back", "Close", .Cancel)
+        }
+        if a.repo.session == "" {
+            v.row("integration",ui.Box { align: .Center,gap: 8.0 }) { mut v =>
+                quiet(mut v,"branches","Merge or rebase…",.Join(.Open))
+                if a.repo.head != "" && a.repo.branch != "" { quiet(mut v,"flow","Gitflow…",.Flow(.Open)) }
+                if a.repo.head != "" { quiet(mut v,"tips","Compare refs…",.CompareTips(.Open)) }
+            }
+        }
+        if a.repo.remotes.is_empty() {
+            txt(mut v, "empty", "No remote is connected.", 13.0, SOFT)
+            if !a.read_only { button(mut v, "connect", "Connect origin…", .Choose(.Connect), true) }
+            return
+        }
+        v.row("remote", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+            txt(mut v, "label", "Remote", 12.0, DIM)
+            for i in 0..a.repo.remotes.len() {
+                let name = a.repo.remotes[i]
+                toggle(mut v, "remote$i", fit(mut v, name, 99.0, 12.0, ui.FACE_MEDIUM), .Sync(i), a.exchange is .Some(route) && route.remote == name)
+            }
+        }
+        let .Some(x) = a.exchange else {
+            if a.busy { txt(mut v,"busy","Checking local tracking refs…",13.0,SOFT) }
+            else {
+                v.text_box("error",if a.error == "" { "No comparison available." } else { a.error.clone() },.Fill,.Hug,font(mut v,13.0,SOFT,ui.FACE_REGULAR))
+                quiet(mut v,"retry","Retry",.OpenSync)
+            }
+            return
+        }
+        if x.route.destination.starts_with("refs/heads/") && x.route.destination != "refs/heads/${x.branch}" {
+            let topic = x.route.destination[11..x.route.destination.len()]
+            let label = "${x.branch}   ↔   ${x.remote}/$topic"
+            mono(mut v,"route",fit(mut v,label,w-40.0,12.0,ui.FACE_MONO),12.0,SOFT)
+            v.describe(0,label)
+        }
+        rule(mut v, "line", false)
+        if a.server is .Some(s) { server_view(a,mut v,s,w); return }
+        let hint = if x.branch == "" || x.head == "" { "Check out a branch with commits to compare." }
+            else if x.tip == "" { "No matching remote branch in the last fetch." }
+            else if x.ahead == 0 && x.behind == 0 { "Up to date at the last fetch." }
+            else { "${x.behind} incoming    ·    ${x.ahead} outgoing" }
+        if x.base != "" && x.tip != x.head {
+            divergence(mut v,x,w,colors(a))
+        } else { txt(mut v, "summary", hint, 15.0, INK) }
+        v.row("asof",ui.Box { align: .Center }) { mut v =>
+            txt(mut v,"hint",if x.checked_out { "Based on the last fetch" } else { "Preview only  ·  Branch is not checked out" },12.0,DIM)
+            v.space()
+            if !a.read_only && x.checked_out { quiet(mut v,"server","Check server…",.Server) }
+        }
+        if !a.read_only {
+            v.row("operations", ui.Box { gap: 6.0 }) { mut v =>
+                button(mut v, "fetch", "Fetch", .QuickFetch, false)
+                if x.checked_out && x.head != "" && x.branch != "" {
+                    if x.behind == 0 && (x.ahead > 0 || x.tip == "") { button(mut v, "push", "Send commits…", .SyncAction(.Push), true) }
+                    if x.behind > 0 && x.ahead == 0 {
+                        button(mut v, "pull", "Pull…", .SyncPull(.FastForward), true)
+                        quiet(mut v, "pull-rebase", "Pull and rebase…", .SyncPull(.Rebase))
+                    }
+                    if x.behind > 0 && x.ahead > 0 {
+                        button(mut v, "pull-rebase", "Pull and rebase…", .SyncPull(.Rebase), true)
+                        button(mut v, "merge", "Merge…", .SyncAction(.Merge), false)
+                        button(mut v, "rebase", "Rebase…", .SyncAction(.Rebase), false)
+                    }
+                }
+                if x.tip != "" { button(mut v, "compare", "Compare", .CompareExchange, false) }
+            }
+            v.row("remotes-manage", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+                quiet(mut v, "add-remote", "+ Add remote…", .Choose(.AddRemote))
+                quiet(mut v, "edit-remote", "Edit URL…", .Choose(.SetRemoteUrl))
+                quiet(mut v, "rm-remote", "Remove remote…", .Choose(.RemoveRemote))
+                if x.checked_out && x.branch != "" && x.tip != "" && !x.route.configured {
+                    quiet(mut v, "set-up", "Set upstream", .Choose(.SetUpstream))
+                }
+                // Rewriting the server is never the suggested way out of a split.
+                if x.checked_out && x.head != "" && x.branch != "" && x.behind > 0 && x.ahead > 0 {
+                    let st = ui.Style { radius: 6.0,bg: .Some(ui.Color.clear()),color: .Some(color(RED)),font: ui.Font.sized(12.0,ui.FACE_MEDIUM),hover_bg: .Some(color(HOVER)),pressed_bg: .Some(color(SELECTED)) }
+                    label_button(mut v,"force-push","Force push…",st,8.0,28.0,.PushLease)
+                    v.describe(0,"Force push with lease. Refuses if the server moved since the last fetch.")
+                }
+            }
+        } else if x.tip != "" { button(mut v, "compare", "Compare", .CompareExchange, false) }
+        v.scroll("commits", ui.Box { h: .Fill, gap: 9.0 }) { mut v =>
+            sync_group(mut v, "Incoming", x.incoming, x.behind, 0x9bbfff, w, a.repo.year,a.workspace.preferences.portuguese)
+            sync_group(mut v, "Outgoing", x.outgoing, x.ahead, ACCENT, w, a.repo.year,a.workspace.preferences.portuguese)
+        }
+    }
+}
+
+priv fn sync_group(mut v: ui.View<Msg>, title: str, commits: Vec<lizard.core.Commit>, count: u64, ink: u32, w: f32, year: str, portuguese: bool) {
+    if count == 0 { return }
+    v.col(title, ui.Box { gap: 7.0 }) { mut v =>
+        txt(mut v, "title", "$title   $count", 13.0, ink)
+        for i in 0..commits.len() {
+            let c = commits[i]
+            v.row_ix(i, ui.Box { gap: 12.0, h: .Fixed(40.0), align: .Center }) { mut v =>
+                mono(mut v, "hash", lizard.core.short(c.id), 11.0, ink)
+                v.col("info",ui.Box { gap: 4.0 }) { mut v =>
+                    txt(mut v, "message", fit(mut v, c.subject, w-135.0, 13.0, ui.FACE_MEDIUM), 13.0, INK)
+                    txt(mut v, "by", fit(mut v, "${c.author}   ·   ${lizard.core.short_date(c.date,year,portuguese)}", w-135.0, 11.5, ui.FACE_MEDIUM),11.5,DIM)
+                }
+            }
+        }
+        if count > commits.len() { txt(mut v, "more", "Showing the latest 60 commits.", 12.0, DIM) }
+    }
+}

@@ -1,0 +1,119 @@
+namespace lizard
+
+// The gecko watches the day under the pointer. Both springs settle, so
+// an untouched calendar never schedules a continuous drawing loop.
+priv fn gecko(mut v: ui.View<Msg>, interest: f32, look: f32) {
+    v.canvas_static("gecko",ui.Size { w: 67.0,h: 44.0 }) { mut c =>
+        let nod = 2.6*interest
+        let curl = 2.0*interest + look
+        let skin = 0xf23649u32
+        let shade = 0x950e2bu32
+        let light = 0xff745cu32
+        let paper = 0xffe6cau32
+        let black = 0x260b19u32
+        // A tapered tail curls back into a hook.
+        for layer in 0..2u64 {
+            let ink = if layer == 0 { shade } else { skin }
+            let st = stroke(ink,if layer == 0 { 6.0 } else { 4.0 })
+            c.cubic_bezier(pt(37.0,21.0),pt(44.0,19.0),pt(44.0,33.0),pt(54.0,31.0-curl),st)
+            c.cubic_bezier(pt(53.0,31.0-curl),pt(68.0,29.0-curl),pt(64.0,10.0-curl),pt(54.5,13.0-curl),stroke(ink,if layer == 0 { 4.5 } else { 3.0 }))
+        }
+        dot(mut c,55.0,13.0-curl,1.6,skin)
+        c.cubic_bezier(pt(55.5,13.0-curl),pt(47.0,15.0-curl),pt(51.0,25.0-curl),pt(57.0,20.0-curl),stroke(0xff5660,2.0))
+        dot(mut c,57.0,20.0-curl,1.0,light)
+        // Rear feet, arched body and pale belly.
+        c.line(pt(28.0,21.0),pt(22.0,31.0),stroke(shade,4.0))
+        c.line(pt(35.0,21.0),pt(41.0,31.0),stroke(shade,4.0))
+        c.cubic_bezier(pt(16.0,21.0+nod),pt(25.0,29.0),pt(30.0,13.0),pt(40.0,23.0),stroke(shade,14.0))
+        c.cubic_bezier(pt(16.0,22.0+nod),pt(25.0,31.0),pt(31.0,14.0),pt(40.0,23.0),stroke(0xff9976,10.0))
+        c.cubic_bezier(pt(16.0,20.0+nod),pt(25.0,28.0),pt(30.0,11.0),pt(40.0,22.0),stroke(skin,11.0))
+        c.quad_bezier(pt(26.0,18.0),pt(32.0,13.0),pt(37.0,16.0),stroke(light,1.5))
+        for i in 0..3u64 {
+            dot(mut c,27.0+i.to_f32()*4.1,if i == 0 { 21.0 } else { 19.0 },1.2,0xffb079)
+        }
+        for x in [25.0f32,39.0f32] {
+            c.quad_bezier(pt(x,23.0),pt(x+4.0,28.0),pt(x-2.0,33.0),stroke(0xe52640,3.5))
+            for i in 0..3u64 {
+                let toe = x-5.0+i.to_f32()*3.0
+                c.line(pt(x-2.0,32.5),pt(toe,35.0),stroke(light,1.3))
+                dot(mut c,toe,35.0,1.25,light)
+            }
+        }
+        // The brow and large eye sit above the snout.
+        dot(mut c,10.0,14.5+nod,5.0,shade)
+        dot(mut c,10.0,14.5+nod,3.2,paper)
+        dot(mut c,9.0,15.0+nod,2.0,black)
+        dot(mut c,16.0,19.0+nod,10.0,skin)
+        dot(mut c,9.5,21.0+nod,6.7,skin)
+        c.quad_bezier(pt(5.0,24.0+nod),pt(11.0,30.0+nod),pt(20.0,25.0+nod),stroke(0xffb286,3.2))
+        c.quad_bezier(pt(5.0,22.8+nod),pt(10.0,26.5+nod),pt(16.0,23.0+nod),stroke(0x650e26,1.2))
+        dot(mut c,6.5,20.0+nod,0.85,black)
+        dot(mut c,18.0,14.0+nod,7.4,skin)
+        dot(mut c,18.0,14.0+nod,5.6,paper)
+        let eye = 16.6+interest*1.3+look*1.65
+        dot(mut c,eye,14.7+nod+interest,3.6,black)
+        dot(mut c,eye-1.1,13.4+nod+interest,1.15,0xffffff)
+        dot(mut c,20.0,22.0+nod,1.4,light)
+    }
+    v.decorative()
+}
+
+
+@derive(Copy) priv struct Body { x: f32, y: f32, k: f32 }
+priv fn Body.at(b: Body, x: f32, y: f32) -> ui.canvas.Pt { pt(b.x+x*b.k,b.y+y*b.k) }
+// Seen from above, as in the app icon. Rows clip the same drawing, so one
+// gecko crosses them without an overlay above the list.
+priv fn climber(mut v: ui.View<Msg>, width: f32, height: f32, x: f32, y: f32, swing: f32, paper: u32, palette: Palette, red: bool) {
+    let skin = if red { 0xff5f6eu32 } else if palette.light { 0x23b581u32 } else { 0x86f2c0u32 }
+    let ink = 0x07161du32
+    let k = std.num.min(0.96f32,height/46.0)
+    let body = Body { x,y,k }
+    // A gap in the color behind it first, so it reads on top of the line.
+    for pass in 0..2u64 {
+        let grow = if pass == 0 { 3.0f32 } else { 0.0f32 }
+        let hue = if pass == 0 { paper } else { skin }
+        v.canvas_static("gecko$pass",ui.Size { w: width,h: height }) { mut c =>
+            let sway = swing*2.5
+            c.cubic_bezier(body.at(0.0,8.0),body.at(5.5+sway,11.5),body.at(5.0+sway,15.5),body.at(-0.5,18.0),stroke(hue,(3.4+grow)*k))
+            c.quad_bezier(body.at(-0.5,18.0),body.at(-3.6-sway,19.4),body.at(-3.4-sway,21.0),stroke(hue,(2.6+grow)*k))
+            for side in [-1.0f32,1.0f32] {
+                for end in [-1.0f32,1.0f32] {
+                    // Opposite feet move together, the way a gecko walks.
+                    let step = side*end*swing*3.0
+                    let hip = if end < 0.0 { -4.0f32 } else { 5.0f32 }
+                    let knee = if end < 0.0 { -4.5f32 } else { 6.5f32 }
+                    let foot = if end < 0.0 { -10.0f32 } else { 12.0f32 }
+                    let reach = side*(if end < 0.0 { 11.5f32 } else { 11.0f32 })
+                    c.quad_bezier(body.at(side*3.0,hip),body.at(side*9.6,knee+step*0.4),body.at(reach,foot+step),stroke(hue,(3.0+grow)*k))
+                    dot(mut c,x+reach*k,y+(foot+step)*k,(2.5+grow*0.5)*k,hue)
+                }
+            }
+            c.line(body.at(0.0,-3.0),body.at(0.0,5.0),stroke(hue,(12.0+grow)*k))
+            c.line(body.at(-1.0,-10.6),body.at(1.0,-10.6),stroke(hue,(11.6+grow)*k))
+            dot(mut c,x,y-14.6*k,(4.0+grow*0.5)*k,hue)
+            if pass == 0 { return }
+            // Its back carries commits, as in the icon.
+            c.line(body.at(0.0,-2.5),body.at(0.0,5.5),stroke(ink,1.4*k))
+            for spot in [-2.5f32,5.5f32] { dot(mut c,x,y+spot*k,2.3*k,ink); dot(mut c,x,y+spot*k,0.9*k,skin) }
+            for side in [-1.0f32,1.0f32] {
+                dot(mut c,x+side*4.4*k,y-11.5*k,2.0*k,ink)
+                dot(mut c,x+(side*4.4-0.6)*k,y-12.2*k,0.6*k,0xffffff)
+            }
+        }
+        v.decorative()
+    }
+}
+
+// Where the gecko is in the visible history, or None while a filter hides
+// the tree or the person turned it off.
+priv fn perch(a: App, mut v: ui.View<Msg>, lanes: u64, flat: bool) -> Option<Perch> {
+    let trips = a.climb.trips
+    let progress = v.spring("climb",trips.to_f32(),ui.motion.DRIFT)
+    let at = a.head_row()
+    if !a.workspace.preferences.gecko || flat || at >= a.rows.len() || a.climb.head != a.repo.head { return .None }
+    let i = a.rows[at]
+    if i >= a.repo.lanes.len() || a.repo.lanes[i].lane >= lanes { return .None }
+    let m = graph_metrics(a)
+    let still = a.workspace.preferences.reduce_motion || a.climb.root != a.repo.root
+    .Some(climbing(if still { trips.to_f32() } else { progress },trips,(a.climb.row.to_f32(),m.x(std.num.min(a.climb.lane,lanes-1))),(at.to_f32(),m.x(a.repo.lanes[i].lane))))
+}

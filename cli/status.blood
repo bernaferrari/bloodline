@@ -1,0 +1,70 @@
+namespace lizard.cli
+
+@derive(std.Json) priv struct Branch {
+    head: Option<str> = .None, oid: Option<str> = .None, upstream: Option<str> = .None
+    ahead: Option<u64> = .None, behind: Option<u64> = .None
+}
+@derive(std.Json) priv struct File {
+    kind: str, path: str, original: Option<str> = .None, index: str, worktree: str
+}
+@derive(std.Json) priv struct Status {
+    schemaVersion: u64 = 1, kind: str = "status", repository: str, repositoryName: str, worktree: str
+    head: Option<str> = .None, branch: Branch = Branch {}, clean: bool = true
+    files: Vec<File> = [], staged: Vec<File> = [], unstaged: Vec<File> = [], untracked: Vec<File> = [], conflicted: Vec<File> = []
+    unavailable: Vec<str> = ["push", "pull", "remote", "operation"]
+}
+
+priv fn status_data(root: str, normal: bool) -> Status needs { std.sys.Env, std.sys.Process, lizard.git.Interest } fails { lizard.git.Problem } {
+    let rows = lizard.git.run(root, ["status", "--porcelain=v2", "-z", "-b", "--renames", if normal { "--untracked-files=normal" } else { "--untracked-files=all" }, "--ignore-submodules=dirty"])?.split("\x00")
+    let parts = root.replace("\\", "/").split("/")
+    let s = Status { repository: root.clone(), worktree: root.clone(), repositoryName: parts[parts.len()-1].clone() }
+    let i: u64 = 0
+    while i < rows.len() {
+        let row = rows[i].clone()
+        i += 1
+        if row == "" { continue }
+        if row.starts_with("# ") {
+            if row.starts_with("# branch.oid ") && !row.ends_with("(initial)") { s.head = .Some(row[13..row.len()].clone()); s.branch.oid = s.head.clone() }
+            if row.starts_with("# branch.head ") && !row.ends_with("(detached)") { s.branch.head = .Some(row[14..row.len()].clone()) }
+            if row.starts_with("# branch.upstream ") { s.branch.upstream = .Some(row[18..row.len()].clone()) }
+            if row.starts_with("# branch.ab ") {
+                let f = row.split(" ")
+                if f.len() == 4 {
+                    s.branch.ahead = .Some(std.num.parse_u64(f[2][1..f[2].len()]) ?? 0)
+                    s.branch.behind = .Some(std.num.parse_u64(f[3][1..f[3].len()]) ?? 0)
+                }
+            }
+            continue
+        }
+        let (kind, fields) = match row.byte(0) {
+            '1' => ("tracked", 8u64), '2' => ("renamed", 9u64), 'u' => ("conflict", 10u64), '?' => ("untracked", 1u64)
+            _ => fail lizard.git.Problem { message: "Invalid status record." }
+        }
+        let start: u64 = 0
+        for _ in 0..fields {
+            start = (row.find_from(" ", start) ?? row.len())+1
+            if start >= row.len() { fail lizard.git.Problem { message: "Incomplete status record." } }
+        }
+        let new = kind == "untracked"
+        let file = File { kind, path: row[start..row.len()].clone(), index: if new { "?" } else { row[2..3].clone() }, worktree: if new { "?" } else { row[3..4].clone() } }
+        if file.kind == "renamed" && i < rows.len() { file.original = .Some(rows[i].clone()); i += 1 }
+        if new { s.untracked.push(file.clone()) }
+        else {
+            if file.kind == "conflict" { s.conflicted.push(file.clone()) }
+            if file.index != "." { s.staged.push(file.clone()) }
+            if file.worktree != "." { s.unstaged.push(file.clone()) }
+        }
+        s.files.push(move file)
+    }
+    s.clean = s.files.is_empty()
+    s
+}
+
+priv fn status(root: str, json: bool) -> str needs { std.sys.Env, std.sys.Process, lizard.git.Interest } fails { lizard.git.Problem } {
+    let s = status_data(root,false)?
+    if json { return std.json.encode(s) }
+    let title = s.branch.head ?? "detached or unborn"
+    let text = "${s.repositoryName}  $title  (${s.files.len()} changes)"
+    for f in s.files { text.push("\n${f.kind} ${lizard.core.display(f.path)}") }
+    text
+}

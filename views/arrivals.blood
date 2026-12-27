@@ -1,0 +1,23 @@
+namespace lizard
+
+// This entry point only requests a preview. Recovery independently
+// verifies the receipt, upstream, physical checkout and working files.
+priv fn landed_button(a: App, mut v: ui.View<Msg>, width: f32) {
+    if a.read_only || a.stale || a.locked || !a.overview() || a.repo.session != "" || a.scope_id != "" ||
+        a.table_search() || a.find_ref || !a.repo.changes.is_empty() { return }
+    let t = a.repo.timeline
+    if t.cursor != t.entries.len() { return }
+    let .Some(item) = t.boundary(false) else { return }
+    let .Some(landing) = item.landing else { return }
+    if item.branch != a.repo.branch || item.after != a.repo.head { return }
+    let present = for r in a.repo.refs {
+        if r.kind == .Remote && r.id == item.after && "refs/remotes/${r.name}" == landing.tracking { break true }
+    } else { false }
+    let room = width-108.0
+    if !present || room<130.0 { return }
+    let label = if a.workspace.preferences.portuguese { "✓  ${landing.count} novos   ·   Desfazer…" } else { "✓  ${landing.count} received   ·   Undo…" }
+    let style = ui.Style { radius: 6.0,bg: .Some(ui.Color.from_rgb(GREEN,0.10)),hover_bg: .Some(ui.Color.from_rgb(GREEN,0.19)),
+        color: .Some(color(GREEN)),font: ui.Font.sized(11.5,ui.FACE_MEDIUM) }
+    label_button(mut v,"landed",label,style,9.0,22.0,.Recover(false))
+    v.describe(0,"Review undo of ${landing.count} incoming commits on ${item.branch}")
+}

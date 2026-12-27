@@ -1,0 +1,55 @@
+namespace lizard.git
+
+test "rewrite preview is inert and all three edits keep the final tree, trailers and rollback" {
+    provide { std.sys.Host, Always } {
+        std.r#test.with_temp_dir("rewrite") { root =>
+            let _ = seed(root)?
+            std.sys.write_text("$root/a", "revised\n")?
+            let _ = run(root, ["commit", "-am", "First local", "-m", "Refs: ABC"])?
+            let first = line(root, ["rev-parse", "HEAD"])?
+            std.sys.write_text("$root/b", "new\n")?
+            let _ = run(root, ["add", "b"])?
+            let _ = run(root, ["commit", "-m", "Second local"])?
+            let second = line(root, ["rev-parse", "HEAD"])?
+            let _ = run(root, ["commit", "--allow-empty", "-m", "Third local"])?
+            let current = line(root, ["rev-parse", "HEAD"])?
+            let tree = line(root, ["rev-parse", "HEAD^{tree}"])?
+            for op in [lizard.core.Operation.Reword, .Squash, .Earlier] {
+                let request = lizard.core.Request { op, value: "New title", id: if op == .Reword { first.clone() } else { second.clone() } }
+                let objects = run(root, ["count-objects", "-v"])?
+                let p = plan(root, current, "main", .Run(request))?
+                assert objects == run(root, ["count-objects", "-v"])?
+                let _ = execute(p, false)?
+                assert tree == line(root, ["rev-parse", "HEAD^{tree}"])?
+                let log = load(root, "", 5)?
+                assert log.commits[0].subject == "Third local"
+                if op == .Reword {
+                    assert log.commits[2].subject == "New title" && log.commits[2].body.contains("Refs: ABC")
+                } else if op == .Earlier {
+                    assert log.commits[1].subject == "First local" && log.commits[2].subject == "Second local"
+                } else { assert log.commits.len() == 3 && log.commits[1].body.contains("Second local") }
+                apply_to(root, .Recover(false))?
+                assert line(root, ["rev-parse", "HEAD"])? == current
+            }
+            let _ = run(root, ["tag", "release", first.clone()])?
+            assert (try act_on(root, .Reword, "Oops", first)).is_err()
+        }?
+    }
+}
+
+test "bisect validates ancestry and restores the original checkout" {
+    provide { std.sys.Host, Always } {
+        std.r#test.with_temp_dir("bisect") { root =>
+            let base = seed(root)?
+            for n in 1..6u64 { let _ = run(root, ["commit", "--allow-empty", "-m", "change $n"])? }
+            let head = line(root, ["rev-parse", "HEAD"])?
+            act_on(root, .Bisect, "", base)?
+            assert load(root, "", 1)?.session == "BISECT_START"
+            assert line(root, ["rev-parse", "HEAD"])? != head
+            act_on(root, .Good)?
+            act_on(root, .EndBisect)?
+            let done = load(root, "", 1)?
+            assert done.head == head && done.branch == "main" && done.session == ""
+        }?
+    }
+}

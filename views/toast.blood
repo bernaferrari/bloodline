@@ -1,0 +1,53 @@
+namespace lizard
+
+priv const TOAST_SECONDS: u64 = 6
+
+priv fn App.toast_action(a: App) -> bool {
+    !a.read_only && (a.pending_switch_branch != "" || a.dropped_stash_id != "" || a.set_aside_stash_id != "")
+}
+
+// Results and problems rise in the corner, where a next step can sit beside
+// them. Guidance for the current mode stays in the status bar.
+pub fn App.has_toast(a: App) -> bool {
+    if a.error != "" { return true }
+    if a.writing || a.transport || a.stopping || a.notice == "" { return false }
+    a.toast_action() || a.notice.starts_with("Completed") || a.notice.starts_with("Copied") || a.notice.starts_with("Exported") || a.notice.starts_with("Removed") || a.notice == "Cancelled" || a.notice == "Decision recorded"
+}
+
+// Problems and offers wait for an answer. A plain result leaves by itself.
+pub fn App.toast_expires(a: App) -> bool { a.has_toast() && a.error == "" && !a.toast_action() }
+
+pub fn App.age_toast(mut a: App, seconds: u64) -> bool {
+    if seconds < TOAST_SECONDS || !a.toast_expires() { return false }
+    a.notice = ""
+    true
+}
+
+priv fn toast(a: App, mut v: ui.View<Msg>) {
+    let warn = a.error != ""
+    let raw = if warn { a.error.clone() } else { a.notice.clone() }
+    let label = if raw.len() > 320 { "${raw[0..raw.floor_char_boundary(320)]}…" } else { move raw }
+    let w = std.num.min(400.0f32,v.width()-32.0)
+    let ink = if warn { GOLD } else { GREEN }
+    v.col("toast-place",ui.Box { w: .Fill,h: .Fill,justify: .End,pad: ui.Insets { left: 16.0,bottom: STATUS_H+14.0,specified: true } }) { mut v =>
+        let card = v.style(ui.Style { bg: .Some(color(PANEL)),border: .Some(color(LINE)),border_w: 1.0,radius: 11.0,clip_children: true,overlay: true,blocks_input: true,
+            shadow_blur: 30.0,shadow_dy: 10.0,shadow_alpha: 0.36,fade_enter: true,enter_dy: 10.0,fade_exit: true,
+            transition: .Curve(ui.motion.Spring { duration: 0.2,bounce: 0.0 }) })
+        v.col("toast",ui.Box { w: .Fixed(w),h: .Hug,gap: 9.0,pad: ui.Insets.xy(14.0,12.0),style: card }) { mut v =>
+            v.row("line",ui.Box { gap: 10.0,align: .Start }) { mut v =>
+                txt(mut v,"state",if warn { "!" } else { "●" },if warn { 13.0 } else { 10.0 },ink)
+                v.text_box("status",label,.Fixed(w-104.0),.Hug,font(mut v,12.5,INK,ui.FACE_MEDIUM))
+                v.space()
+                quiet(mut v,"dismiss","×",.Clear)
+                v.describe(0,a.translate("Dismiss"))
+            }
+            if a.toast_action() { v.row("actions",ui.Box { gap: 6.0,align: .Center }) { mut v =>
+                v.space()
+                if a.pending_switch_branch != "" {
+                    button(mut v,"set-aside",fit(mut v,"Set aside & switch to ${a.pending_switch_branch}",w-60.0,12.5,ui.FACE_MEDIUM),.SetAsidePending,true)
+                } else if a.dropped_stash_id != "" { button(mut v,"undo-drop","Undo drop",.UndoDrop,false) }
+                else if a.set_aside_stash_id != "" { button(mut v,"restore-aside","Restore set-aside edits",.RestoreSetAside,false) }
+            } }
+        }
+    }
+}

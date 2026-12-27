@@ -1,0 +1,138 @@
+namespace lizard
+
+pub struct Places {
+    commit: str = "", history_y: i64 = 0, inspecting: bool = false
+    path: str = "", side: lizard.core.Side = .Work, files_y: i64 = 0, file_row: u64 = 0
+}
+
+// The table and inspector use different row heights and different headers.
+// Anchor the selected row to the same screen position across the transition.
+priv fn App.list_top(a: App) -> i64 {
+    (a.body_height(a.height)-a.list_height(a.height)).to_i64()
+}
+
+pub fn App.keep_visible(mut a: App) {
+    if a.selected>=a.count() { a.offset = 0; return }
+    let row = a.row_height().to_i64()
+    let h = std.num.max(row,a.list_height(a.height).to_i64())
+    let y = a.row_top(a.selected).to_i64()
+    let bottom = std.num.max(0i64,a.list_total().to_i64()-h)
+    // The first file of a group keeps its heading in view.
+    let above = if a.heads(a.selected) { y-GROUP_H.to_i64() } else { y }
+    a.offset = std.num.clamp(a.offset,std.num.max(0i64,y+row-h),std.num.max(std.num.max(0i64,y+row-h),std.num.min(bottom,above)))
+}
+
+pub fn App.inspect_row(mut a: App,i: u64,open: bool) {
+    if i>=a.count() { return }
+    let old_y = a.list_top()+a.row_top(i).to_i64()-a.offset
+    let ordinary = a.form==.None && !a.browsing && a.editor.is_none() && a.detail=="" && !a.files && !a.finding && a.error=="" && !a.stale
+    let same = i==a.selected && ordinary && (
+        (a.target is .Some(.Commit(id)) && a.page==.History && a.oid()==id && a.base=="") ||
+        (a.target is .Some(.File { path,side }) && a.page==.Changes && a.repo.changes[a.visible_changes[i]].path==path && a.repo.changes[a.visible_changes[i]].side==side))
+    a.inspecting = open && a.page==.History
+    if !open { a.base = "" }
+    if !same { a.select(i) }
+    a.offset = a.list_top()+a.row_top(i).to_i64()-old_y
+    a.keep_visible()
+}
+
+pub fn App.remember_page(mut a: App) {
+    if a.page==.History {
+        a.places.commit = a.oid()
+        a.places.history_y = a.offset
+        a.places.inspecting = a.inspecting
+    } else if a.page==.Changes && a.selected<a.visible_changes.len() {
+        let change = a.repo.changes[a.visible_changes[a.selected]]
+        a.places.path = change.path.clone()
+        a.places.side = change.side
+        a.places.files_y = a.offset
+        a.places.file_row = a.selected
+    }
+}
+
+pub fn App.file_position(a: App,path: str,side: lizard.core.Side) -> Option<u64> {
+    if path=="" { return .None }
+    for i in 0..a.visible_changes.len() {
+        let c = a.repo.changes[a.visible_changes[i]]
+        if c.side==side && c.path==path { return .Some(i) }
+    }
+    .None
+}
+
+// A refresh can move a path to the other side of the index, or remove
+// it entirely. Never apply this fallback to a live diff or staging action.
+pub fn App.restore_file(a: App) -> u64 {
+    if a.file_position(a.places.path,a.places.side) is .Some(i) { return i }
+    for i in 0..a.visible_changes.len() {
+        if a.repo.changes[a.visible_changes[i]].path==a.places.path { return i }
+    }
+    std.num.min(a.places.file_row,a.visible_changes.len().saturating_sub(1))
+}
+
+pub fn App.visit_page(mut a: App,page: Page) {
+    if a.page==page && a.form==.None && !a.browsing && !a.wide && !a.finding && !a.files && a.detail=="" && a.editor.is_none() {
+        if a.inspecting { a.inspect_row(a.selected,false); return }
+        if a.overview() || (page==.Changes && a.target is .Some(.File { .. })) { return }
+    }
+    a.remember_page()
+    a.inspecting = false
+    a.filter_open = false
+    a.wide = false
+    a.page = page
+    a.base = ""
+    a.notice = ""
+    a.offset = 0
+    let pos = 0u64
+    if page==.History && a.places.commit!="" {
+        for i in 0..a.rows.len() {
+            if a.repo.commits[a.rows[i]].id!=a.places.commit { continue }
+            pos = i
+            a.offset = a.places.history_y
+            a.inspecting = a.places.inspecting
+            break
+        }
+    } else if page==.Changes {
+        pos = a.restore_file()
+        a.offset = a.places.files_y
+    }
+    a.select(pos)
+    a.keep_visible()
+}
+
+// File headers are ordered by unified line, including in split mode.
+// Translate just the top row, never scan the entire split diff per file.
+priv fn App.top_line(a: App) -> u64 {
+    let row = (a.patch_offset/21).to_u64()
+    if a.split && !a.patch.plain && row<a.patch.pairs.len() {
+        let pair = a.patch.pairs[row]
+        return pair.left ?? (pair.right ?? 0)
+    }
+    row
+}
+
+pub fn App.follow_file(mut a: App) {
+    let index = a.top_line()
+    let lo = 0u64
+    let hi = a.patch.files.len()
+    while lo<hi {
+        let mid = lo+(hi-lo)/2
+        if a.patch.files[mid].start<=index { lo=mid+1 } else { hi=mid }
+    }
+    a.file = lo.saturating_sub(1)
+}
+
+pub fn App.flip_layout(mut a: App) {
+    let first = a.top_line()
+    a.split = !a.split
+    a.patch_offset = a.row_index(first).to_i64()*21 + a.patch_offset%21
+}
+
+pub fn App.file_neighbor(a: App,forward: bool) -> u64 {
+    let n = a.patch.files.len()
+    if n<2 || a.file>=n { return 0 }
+    if forward { (a.file+1)%n } else { (a.file+n-1)%n }
+}
+
+pub fn App.current_header(a: App,line: u64) -> bool {
+    a.patch.files.len()>1 && a.file<a.patch.files.len() && a.patch.files[a.file].start==line
+}

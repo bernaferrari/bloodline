@@ -1,0 +1,176 @@
+namespace lizard
+
+test "keyboard access restores focus when a branch picker is dismissed or selected" {
+    for cherry in [true,false] {
+        let a = picker_demo()
+        if cherry { a.act(.Choose(.Pick)) } else { a.act(.Join(.Open)) }
+        let scene = ui.Scene.open<Msg>(4096,1020.0,620.0)
+        let sh = ui.FakeShell {}
+        for cancel in [true,false] {
+            let _ = scene.step_with(a,mut sh,ui.OutlineText {},draw)
+            scene.input_with(mut a,.Key { key: .Char { ch: 'b' },mods: ui.Mods { cmd: true } },draw,update)
+            let _ = scene.step_with(a,mut sh,ui.OutlineText {},draw)
+            assert a.picker.open && scene.focused() == branch_field_key()
+            let opener = a.picker_opener()
+            scene.input_with(mut a,.Commit { text: "pre" },draw,update)
+            let _ = scene.step_with(a,mut sh,ui.OutlineText {},draw)
+            assert a.picker.rows == [2u64] && a.keyboard_status().contains("preview")
+            scene.input_with(mut a,.Key { key: if cancel { .Escape } else { .Enter } },draw,update)
+            let _ = scene.step_with(a,mut sh,ui.OutlineText {},draw)
+            assert !a.picker.open && scene.focused() == opener && !a.writing
+            if !cancel {
+                if cherry { assert a.pick_destination().name == "preview" }
+                else { assert a.studio.peer == 2 }
+            }
+        }
+    }
+}
+
+test "keyboard access keeps the focused branch stable during external changes" {
+    let a = picker_demo()
+    for i in 0..18u64 { a.repo.refs.push(lizard.core.Ref { kind: .Local,name: "extra/$i",id: "m" }) }
+    a.act(.Join(.Open))
+    a.act(.BranchPicker(.Open))
+    a.act(.BranchPicker(.Jump(.Next)))
+    assert a.picker.cursor == 6 && a.picker.offset == 48
+    a.act(.BranchPicker(.Jump(.Last)))
+    assert a.picker.cursor == 20 && a.picker.offset == 720
+    a.act(.BranchPicker(.Jump(.First)))
+    assert a.picker.cursor == 0 && a.picker.offset == 0
+    a.accept(Reply { ticket: a.ticket,outcome: .Observed("changed") })
+    assert a.picker.open && a.pending.is_none() && a.stale
+    a.act(.BranchPicker(.Select(1,"refs/heads/preview","x")))
+    assert !a.picker.open && a.studio.peer == 1 && a.error != ""
+}
+
+test "keyboard access remaps actions from help and synchronizes command labels and dispatch" {
+    let a = picker_demo()
+    let scene = ui.Scene.open<Msg>(4096,1020.0,620.0)
+    let sh = ui.FakeShell {}
+    let _ = scene.step_with(a,mut sh,ui.OutlineText {},draw)
+    scene.input_with(mut a,.Key { key: .Char { ch: '/' },mods: ui.Mods { cmd: true } },draw,update)
+    let _ = scene.step_with(a,mut sh,ui.OutlineText {},draw)
+    assert a.form == .Shortcuts && scene.focused()==shortcut_focus(0)
+    scene.input_with(mut a,.Key { key: .Right },draw,update)
+    let _ = scene.step_with(a,mut sh,ui.OutlineText {},draw)
+    assert a.shortcut_group == 1 && scene.focused() == shortcut_focus(1)
+    let keys = dialog_key().child("shortcuts").child("keys")
+    scene.input_with(mut a,.Activate { id: keys.index(10).child("key") },draw,update)
+    let _ = scene.step_with(a,mut sh,ui.OutlineText {},draw)
+    assert a.binding == .Some(10)
+    scene.input_with(mut a,.Key { key: .Char { ch: 'i' } },draw,update)
+    let _ = scene.step_with(a,mut sh,ui.OutlineText {},draw)
+    assert a.binding.is_none() && a.workspace.preferences.shifted == "niubgdpfj" && a.workspace.preferences.valid()
+    scene.input_with(mut a,.Key { key: .Escape },draw,update)
+    let _ = scene.step_with(a,mut sh,ui.OutlineText {},draw)
+    scene.input_with(mut a,.Key { key: .Char { ch: 'i' },mods: ui.Mods { cmd: true,shift: true } },draw,update)
+    assert a.form == .Sync && a.pending.is_none()
+    a.act(.Compose(.Palette))
+    for query in ["Cmd+Shift+I","Ctrl Shift I","⇧⌘I","Mod+Shift+I"] {
+        a.act(.Edit(query.clone()))
+        let rows = a.palette_rows()
+        assert rows.len() == 1 && rows[0].label == "Sync" && rows[0].key == shortcut(a,10)
+    }
+    a.act(.ResetKeys)
+    assert a.workspace.preferences.shifted == lizard.core.DEFAULT_SHIFT
+}
+
+test "keyboard access restores old workspace defaults and keeps animation settings independent" {
+    let p = std.json.decode<lizard.core.Preferences>("{\"keys\":\"norf213bk\",\"theme\":\"Crimson\"}")?
+    assert p.valid() && p.key_at(4) == "2" && p.key_at(12) == "b" && !p.reduce_motion
+    let a = picker_demo()
+    a.workspace.preferences = p
+    assert a.crimson_art()
+    a.act(.Option(8))
+    assert !a.crimson_art() && !a.workspace.preferences.contrast
+    let saved = std.json.decode<lizard.core.Preferences>(std.json.encode(a.workspace.preferences))?
+    assert saved.reduce_motion && saved.shows_calendar() && saved.valid()
+    a.act(.Settings)
+    a.act(.KeyboardHelp)
+    a.act(.Cancel)
+    assert a.form == .Settings
+    a.act(.SetMode(0,false))
+    a.act(.SetMode(0,false))
+    assert !a.workspace.compact
+    a.act(.SetMode(0,true))
+    assert a.workspace.compact
+}
+
+test "keyboard access supports localized command names and keeps English searches and Git content" {
+    let a = picker_demo()
+    a.act(.Option(6))
+    a.act(.Compose(.Palette))
+    for search in ["Switch branch","Trocar de ramo"] {
+        a.act(.Edit(search.clone()))
+        let rows = a.palette_rows()
+        assert !rows.is_empty() && rows[0].label == "Trocar de ramo"
+    }
+    a.act(.Edit("ctrl+shift+u"))
+    assert a.keyboard_status().contains("Sincronizar")
+    a.act(.Edit("atalhos de teclado"))
+    a.act(.Prepare)
+    assert a.form == .Shortcuts && a.repo.branch == "main"
+    a.act(.Cancel)
+    a.act(.Compose(.Palette))
+    a.act(.Edit("configuração do git"))
+    a.act(.Prepare)
+    assert a.form == .Settings && a.pending is .Some(job) && job.task is .Configuration(_)
+}
+
+test "keyboard access fits narrow localized settings, toolbar, help and native switch controls" {
+    let a = picker_demo()
+    a.read_only = true
+    a.repo.branch = "feature/preserve-very-long-branch-names"
+    a.act(.Option(6))
+    a.act(.Option(5))
+    let scene = ui.Scene.open<Msg>(4096,1020.0,620.0)
+    scene.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    let _ = scene.step_with(a,mut sh,ui.OutlineText {},draw)
+    let bar = ui.key("root").child("app").child("bar")
+    let .Some(icon) = scene.rect_of(bar.child("settings")) else { assert false; return }
+    assert icon.x+icon.w<=1020.0
+    scene.input_with(mut a,.Key { key: .Char { ch: ',' },mods: ui.Mods { cmd: true } },draw,update)
+    let _ = scene.step_with(a,mut sh,ui.OutlineText {},draw)
+    let detail = dialog_key()
+    let prefs = detail.child("settings").child("prefs")
+    let .Some(left) = scene.rect_of(prefs.child("opt1").child("label")) else { assert false; return }
+    let .Some(right) = scene.rect_of(prefs.child("opt1").child("modes")) else { assert false; return }
+    assert left.x+left.w < right.x && right.x+right.w<1020.0
+    let toggle = prefs.child("opt8").child("switch")
+    scene.input_with(mut a,.Focus { id: toggle },draw,update)
+    scene.input_with(mut a,.Key { key: .Space },draw,update)
+    let _ = scene.step_with(a,mut sh,ui.OutlineText {},draw)
+    assert a.workspace.preferences.reduce_motion && a.workspace.preferences.contrast
+    scene.input_with(mut a,.Key { key: .Char { ch: '/' },mods: ui.Mods { cmd: true } },draw,update)
+    let _ = scene.step_with(a,mut sh,ui.OutlineText {},draw)
+    let help = detail.child("shortcuts")
+    let .Some(key) = scene.rect_of(help.child("keys").index(8).child("key")) else { assert false; return }
+    let .Some(footer) = scene.rect_of(help.child("footer")) else { assert false; return }
+    assert key.y+key.h<=footer.y && footer.y+footer.h<620.0
+}
+
+test "keyboard access restores the exact Gitflow trigger after interrupted window input" {
+    let a = flow_demo("release/v1")
+    let scene = ui.Scene.open<Msg>(4096,1100.0,800.0)
+    let sh = ui.FakeShell {}
+    for role in [FlowRole.Production,.Development,.Topic] {
+        let _ = scene.step_with(a,mut sh,ui.OutlineText {},draw)
+        let step = ui.key("root").child("app").child("body").child("detail").child("flow").child("steps")
+        let key = match role {
+            .Production => step.child("bases").child("Production").child("choose")
+            .Development => step.child("bases").child("Development").child("choose")
+            .Topic => step.child("finish").child("Finish").child("choose")
+        }
+        scene.input_with(mut a,.Activate { id: key },draw,update)
+        let _ = scene.step_with(a,mut sh,ui.OutlineText {},draw)
+        assert a.picker.open && scene.focused()==branch_field_key()
+        scene.input_with(mut a,.Cancel,draw,update)
+        scene.input_with(mut a,.Key { key: .Char { ch: 'k' },mods: ui.Mods { cmd: true } },draw,update)
+        let _ = scene.step_with(a,mut sh,ui.OutlineText {},draw)
+        assert a.form == .Flow && a.picker.open && scene.focused()==branch_field_key()
+        scene.input_with(mut a,.Key { key: .Escape },draw,update)
+        let _ = scene.step_with(a,mut sh,ui.OutlineText {},draw)
+        assert a.form == .Flow && !a.picker.open && scene.focused() == key
+    }
+}

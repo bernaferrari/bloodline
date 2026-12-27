@@ -1,0 +1,116 @@
+namespace lizard.cli
+
+@derive(std.Json) priv struct Tip { name: str, oid: str, remote: bool }
+@derive(std.Json) priv struct Tree {
+    path: str, head: Option<str> = .None, branch: Option<str> = .None, bare: bool = false, detached: bool = false
+    locked: bool = false, lockReason: Option<str> = .None, prunable: bool = false, prunableReason: Option<str> = .None
+}
+@derive(std.Json) priv struct Doctor {
+    schemaVersion: u64 = 1, kind: str = "doctor", gitAvailable: bool, repository: Option<str> = .None
+    repositoryAvailable: bool = false, statusAvailable: bool = false, error: Option<str> = .None
+}
+priv fn tips(root: str) -> Vec<Tip> needs { std.sys.Env, std.sys.Process, lizard.git.Interest } fails { lizard.git.Problem } {
+    let out: Vec<Tip> = []
+    for record in lizard.git.run(root, ["for-each-ref", "--format=%(refname)%00%(objectname)%00%(symref)", "refs/heads", "refs/remotes"])?.lines() {
+        let f = record.split("\x00")
+        if f.len() != 3 || f[2] != "" { continue }
+        let remote = f[0].starts_with("refs/remotes/")
+        let at: u64 = if remote { 13 } else { 11 }
+        out.push(Tip { name: f[0][at..f[0].len()].clone(), oid: f[1].clone(), remote })
+    }
+    out
+}
+priv fn trees(root: str) -> Vec<Tree> needs { std.sys.Env, std.sys.Process, lizard.git.Interest } fails { lizard.git.Problem } {
+    let out: Vec<Tree> = []
+    for record in lizard.git.run(root, ["worktree", "list", "--porcelain", "-z"])?.split("\x00\x00") {
+        let f = record.split("\x00")
+        if !f[0].starts_with("worktree ") { continue }
+        let item = Tree { path: f[0][9..f[0].len()].clone() }
+        for value in f {
+            if value.starts_with("HEAD ") { item.head = .Some(value[5..value.len()].clone()) }
+            if value.starts_with("branch refs/heads/") { item.branch = .Some(value[18..value.len()].clone()) }
+            if value == "bare" { item.bare = true }
+            if value == "detached" { item.detached = true }
+            if value.starts_with("locked") { item.locked = true; if value.len() > 7 { item.lockReason = .Some(value[7..value.len()].clone()) } }
+            if value.starts_with("prunable") { item.prunable = true; if value.len() > 9 { item.prunableReason = .Some(value[9..value.len()].clone()) } }
+        }
+        out.push(move item)
+    }
+    out
+}
+
+priv fn inspect(kind: str, path: str, revision: str, limit: u64, json: bool) -> str needs { std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Process, lizard.git.Interest } fails { lizard.git.Problem } {
+    if kind == "doctor" {
+        let d = Doctor { gitAvailable: (try lizard.git.run(".", ["--version"])).is_ok() }
+        try {
+            let root = lizard.git.line(path, ["rev-parse", "--show-toplevel"])?
+            d.repository = .Some(root.clone())
+            d.repositoryAvailable = true
+            let _ = status(root, true)?
+            d.statusAvailable = true
+        } catch { lizard.git.Problem { message } => d.error = .Some(message.clone()) }
+        return std.json.encode(d)
+    }
+    let root = lizard.git.line(path, ["rev-parse", "--show-toplevel"])?
+    if kind == "stack" || kind == "pull-requests" { return inspect_stack(root, kind == "pull-requests", json)? }
+    if kind == "context" { return context(root)? }
+    if kind == "status" { return status(root, json)? }
+    let name = if kind == "inspect-diff" { "commit-diff" } else { kind.clone() }
+    let prefix = "{\"schemaVersion\":1,\"repository\":${std.json.encode(root)},\"kind\":${std.json.encode(name)}"
+    let text = ""
+    if kind == "inspect-diff" {
+        if !lizard.git.valid_oid(revision) || lizard.git.line(root, ["cat-file", "-t", revision.clone()])? != "commit" {
+            fail lizard.git.Problem { message: "Use a complete commit object ID." }
+        }
+        let body = lizard.git.line(root, ["log", "-1", "--format=%B", revision.clone(), "--"])?
+        let patch = lizard.git.diff(root, .Commit(revision.clone()))?
+        if !json { return "$body\n$patch" }
+        return "$prefix,\"revision\":${std.json.encode(revision)},\"body\":${std.json.encode(body)},\"patch\":${std.json.encode(patch)}}"
+    }
+    if kind == "branches" {
+        let list = tips(root)?
+        if json { return "$prefix,\"branches\":${std.json.encode(list)},\"truncated\":false}" }
+        for t in list { text.push("${t.name}  ${lizard.core.short(t.oid)}\n") }
+        return text.trim()
+    }
+    if kind == "worktrees" {
+        let list = trees(root)?
+        if json { return "$prefix,\"worktrees\":${std.json.encode(list)},\"truncated\":false}" }
+        for t in list { text.push("${lizard.core.display(t.path)}\n") }
+        return text.trim()
+    }
+    if (kind != "graph" && kind != "log") || limit == 0 || limit > 200 { fail lizard.git.Problem { message: "Expected log or graph and a limit from 1 through 200." } }
+    let (_, head) = lizard.git.identity(root)?
+    if head == "" { fail lizard.git.Problem { message: "Repository has no commits." } }
+    let list = lizard.git.run(root, ["log", "-z", "--topo-order", "--max-count=${limit+1}", "--format=%H%x00%P%x00%an%x00%aI%x00%s%x00%x00%ae", head, "--"])?
+    let commits = lizard.git.history(list, true)?
+    let more = commits.len() > limit
+    if more { commits.truncate(limit) }
+    let (rows, width) = lizard.core.graph(commits)
+    let result = "$prefix,\"truncated\":$more,\"commits\":["
+    for i in 0..commits.len() {
+        let c = commits[i]
+        if !json { text.push("${lizard.core.short(c.id)}  ${lizard.core.display(c.author)}  ${c.date}  ${lizard.core.display(c.subject)}\n"); continue }
+        if i > 0 { result.push(",") }
+        result.push("{\"hash\":${std.json.encode(c.id)},\"parents\":${std.json.encode(c.parents)},\"author\":${std.json.encode(c.author)},\"email\":${std.json.encode(c.email)},\"date\":${std.json.encode(c.date)},\"subject\":${std.json.encode(c.subject)}")
+        if kind == "graph" {
+            let row = rows[i]
+            let above: Vec<u64> = []
+            let below: Vec<u64> = []
+            let edges: Vec<Vec<u64>> = []
+            if row.incoming { above.push(row.lane) }
+            for edge in row.edges {
+                if edge.from != row.lane && !above.contains(edge.from) { above.push(edge.from) }
+                if !below.contains(edge.to) { below.push(edge.to) }
+                edges.push([edge.from, edge.to])
+            }
+            let lane = if width == 0 { "null" } else { "${row.lane}" }
+            result.push(",\"lane\":$lane,\"above\":${std.json.encode(above)},\"below\":${std.json.encode(below)},\"edges\":${std.json.encode(edges)},\"overflow\":${width == 0}")
+        }
+        result.push("}")
+    }
+    if !json { return text.trim() }
+    result.push("]")
+    if kind == "graph" { result.push(",\"branches\":${std.json.encode(tips(root)?)}") }
+    "$result}"
+}

@@ -1,0 +1,53 @@
+namespace lizard.git
+
+// A bounded inverted index for exact Git queries. Git determines membership
+// and history order. Cache only commit IDs. Hydration always reads objects.
+priv fn index_hits(path: str, key: str) -> Option<str> needs { std.sys.Fs } {
+    let .Ok(info) = (try std.sys.Fs.lstat(path)) else { return .None }
+    if info.kind != .File || info.nlink != 1 || info.len > 6600000 { return .None }
+    let raw = std.sys.Fs.read_text(path) ?? ""
+    if !raw.starts_with("$key\n") || raw.len() < 130 || raw.byte(129) != '\n' { return .None }
+    let body = raw[130..raw.len()].clone()
+    if raw[65..129] != std.enc.hex_32(std.crypto.sha256(body)) { return .None }
+    .Some(body)
+}
+
+pub fn indexed_page(root: str, request: lizard.core.PageQuery, read_only: bool) -> lizard.core.Slice needs { std.sys.Fs, std.sys.Env, std.sys.Process, Interest } fails { Problem } {
+    let q = request.query
+    if read_only || request.limit > 400 || !(q.starts_with("author:") || q.starts_with("code:") || q.starts_with("path:")) {
+        return page(root,request)?
+    }
+    let dir = private_folder("history-v1",true) ?? ""
+    if dir == "" { return page(root,request)? }
+    let scope = request.scope
+    let cursor = stamp(root,scope)?
+    let stale = Problem { message: "History changed. Refresh to search again." }
+    if request.cursor != "" && cursor != request.cursor { fail stale }
+    let config = run(root,["config","--null","--local","--list"])?
+    let key = std.enc.hex_32(std.crypto.sha256("$root\x00$scope\x00$cursor\x00$q\x00$config"))
+    let path = std.path.join(dir,key[0..1].clone())
+    let saved = index_hits(path,key)
+    let text = if saved is .Some(hits) { hits.clone() } else { run(root,history_args(root,request,true)?)? }
+    let ids = text.lines()
+    if ids.len() > 100000 { return page(root,request)? }
+    let start = std.num.min(request.skip,ids.len())
+    let end = std.num.min(start+request.limit,ids.len())
+    let commits: Vec<lizard.core.Commit> = []
+    if start < end {
+        let args: Vec<str> = ["log","--no-walk=unsorted","-z",LOG_FORMAT,"--end-of-options"]
+        for i in start..end {
+            if !valid_oid(ids[i]) { return page(root,request)? }
+            args.push(ids[i].clone())
+        }
+        args.push("--")
+        commits = history(run(root,args)?,true)?
+        if commits.len() != end-start { fail stale }
+        for i in 0..commits.len() { if commits[i].id != ids[start+i] { fail stale } }
+    }
+    if cursor != stamp(root,scope)? { fail stale }
+    if saved.is_none() && (try regular_or_missing(path)).is_ok() {
+        let checksum = std.enc.hex_32(std.crypto.sha256(text))
+        let _cached = (try std.sys.Fs.write_durable(path,"$key\n$checksum\n$text",.Stable)).is_ok()
+    }
+    lizard.core.Slice { commits, more: ids.len() > end, cursor, query: q.clone() }
+}

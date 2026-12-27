@@ -1,0 +1,74 @@
+namespace lizard
+
+priv fn delta_caption(item: lizard.core.SummaryFile) -> str {
+    let label = match item.kind { .Created => "Added", .Edited => "Modified", .Deleted => "Deleted", .Renamed => "Renamed" }
+    if item.binary { label.push("  ·  Binary") }
+    if item.mode { label.push("  ·  Mode change") }
+    for name in item.symbols { label.push("  ·  $name") }
+    move label
+}
+
+priv fn delta_counts(s: lizard.core.PatchSummary) -> str {
+    let result = ""
+    for pair in [(s.created,"added"),(s.edited,"modified"),(s.deleted,"deleted"),(s.renamed,"renamed"),(s.binary,"binary")] {
+        let (n,label) = pair
+        if n == 0 { continue }
+        if result != "" { result.push("   ·   ") }
+        result.push("$n $label")
+    }
+    move result
+}
+
+priv fn patch_summary(a: App, mut v: ui.View<Msg>, w: f32) {
+    let s = a.report
+    let p = a.patch
+    let count = p.files.len()
+    let file_label = if count == 1 { "1 file" } else { "$count files" }
+    let hunks = if s.hunks == 1 { "1 hunk" } else { "${s.hunks} hunks" }
+    v.col("report",ui.Box { h: .Fill,gap: 14.0,pad: ui.Insets.all(18.0) }) { mut v =>
+        v.row("head",ui.Box { align: .Center,gap: 10.0 }) { mut v =>
+            txt(mut v,"title","Change summary",17.0,INK)
+            v.space()
+            quiet(mut v,"back","Back to diff",.Cancel)
+        }
+        if p.limited {
+            v.text_box("partial","Partial diff. Counts cover the displayed portion only.",.Fill,.Hug,font(mut v,12.5,GOLD,ui.FACE_MEDIUM))
+        }
+        v.col("totals",ui.Box { gap: 9.0,pad: ui.Insets.all(13.0),style: v.style(ui.Style { radius: 10.0,bg: .Some(color(PANEL)) }) }) { mut v =>
+            v.row("counts",ui.Box { align: .Center,gap: 10.0 }) { mut v =>
+                txt(mut v,"files",if s.hunks>0 && w>350.0 { "$file_label   ·   $hunks" } else { file_label.clone() },14.0,INK)
+                v.space()
+                if p.added+p.removed>0 {
+                    mono(mut v,"plus","+${p.added}",12.5,GREEN)
+                    mono(mut v,"minus","−${p.removed}",12.5,RED)
+                    if w>425.0 { change_bar(mut v,p.added,p.removed) }
+                }
+            }
+            v.text_box("kinds",delta_counts(s),.Fill,.Hug,font(mut v,12.0,SOFT,ui.FACE_MEDIUM))
+        }
+        v.row("heading",ui.Box { align: .Center }) { mut v =>
+            txt(mut v,"title",if count>s.largest.len() { "Largest changes" } else { "Changed files" },13.0,SOFT)
+            v.space()
+            if count>s.largest.len() { quiet(mut v,"all","All $count files",.Files) }
+        }
+        v.scroll("paths",ui.Box { h: .Fill,gap: 3.0 }) { mut v =>
+            for item in s.largest {
+                if item.index >= p.files.len() { continue }
+                let file = p.files[item.index]
+                let caption = delta_caption(item)
+                let width = if file.added+file.removed>0 { w-191.0 } else { w-82.0 }
+                v.row_ix(item.index,ui.Box { h: .Fixed(54.0),gap: 8.0,align: .Center,pad: ui.Insets.xy(10.0,0.0),style: clickable(mut v,false,8.0) }) { mut v =>
+                    v.on_click(.File(item.index))
+                    v.describe(0,"Open ${lizard.core.display(file.name)} in the diff")
+                    v.col("info",ui.Box { w: .Fill,gap: 5.0 }) { mut v =>
+                        txt(mut v,"path",fit(mut v,file.name,width,13.0,ui.FACE_MEDIUM),13.0,INK)
+                        txt(mut v,"caption",fit(mut v,caption,width,11.5,ui.FACE_MEDIUM),11.5,DIM)
+                    }
+                    if file.added>0 { mono(mut v,"plus","+${file.added}",11.5,GREEN) }
+                    if file.removed>0 { mono(mut v,"minus","−${file.removed}",11.5,RED) }
+                    chevron(mut v,"open",false)
+                }
+            }
+        }
+    }
+}

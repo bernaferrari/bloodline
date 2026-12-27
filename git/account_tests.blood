@@ -1,0 +1,29 @@
+namespace lizard.git
+
+test "credential round trip isolates hosts and accounts and redacts a revoked credential" {
+    if std.os.target_os() == 2 { return }
+    provide { std.sys.Host, Always } {
+        std.r#test.with_temp_dir("credentials") { home =>
+            provide { std.sys.Env.Test } {
+                std.sys.Env.Test.set("HOME",home)
+                std.sys.Env.Test.set("XDG_CONFIG_HOME",home)
+                std.sys.Env.Test.set("PATH","/usr/bin:/bin")
+                // Exercise the real Git wire protocol against a disposable
+                // backend. The production allowlist must reject this helper.
+                std.sys.write_text("$home/.gitconfig","[credential]\n\thelper = store\n")?
+                assert (try helper("fixture.invalid")).is_err()
+                for user in ["one","two"] {
+                    let _ = credential("fixture.invalid","store",.Save,"username=$user\npassword=dummy-$user\n")?
+                }
+                let read = credential("fixture.invalid","store",.Load,"username=one\n")?
+                assert read.lines().contains("password=dummy-one")
+                assert (try credential("different.invalid","store",.Load,"username=one\n")).is_err()
+                let _ = credential("fixture.invalid","store",.Erase,"username=one\n")?
+                let .Err(error) = (try credential("fixture.invalid","store",.Load,"username=one\n")) else { assert false; return }
+                assert !error.message.contains("dummy") && !error.message.contains("fixture.invalid")
+                assert credential("fixture.invalid","store",.Load,"username=two\n")?.lines().contains("password=dummy-two")
+                let _ = credential("fixture.invalid","store",.Erase,"username=two\n")?
+            }
+        }?
+    }
+}

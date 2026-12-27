@@ -1,0 +1,56 @@
+namespace lizard.git
+
+test "submodule inspector distinguishes recorded staged checked out and local edits offline" {
+    provide { std.sys.Host, Always } {
+        std.r#test.with_temp_dir("modules") { root =>
+            let _ = seed(root)?
+            let child = "$root/my lib"
+            std.sys.Fs.create_dir(child)?
+            let first = seed(child)?
+            let _ = run(root,["update-index","--add","--cacheinfo","160000,$first,my lib"])?
+            let _ = run(root,["commit","-qm","pin"])?
+            let clean = inspect_module(root,"my lib","")?
+            assert clean.status==.Ready && clean.label()=="Up to date" && clean.files.is_empty()
+            let second = add_step(child,"two")?
+            let _ = run(root,["update-index","--cacheinfo","160000,$second,my lib"])?
+            let third = add_step(child,"three")?
+            std.sys.write_text("$child/a","modified")?
+            std.sys.write_text("$child/local","untracked")?
+            let before = run(root,["ls-files","--stage","-z"])?
+            let patch = review(root,.File { side: .Index,path: "my lib" })?
+            assert patch.gitlink && patch.hunks.is_empty()
+            let info = inspect_module(root,"my lib",first)?
+            assert info.recorded==first && info.indexed==second && info.checkout==third && info.label()=="Local edits"
+            assert info.files.len()==2 && info.branch=="main" && info.subjects.len()==3 && info.added==1 && info.removed==0 && info.compared
+            assert run(root,["ls-files","--stage","-z"])?==before && std.sys.Fs.read_text("$child/a")?=="modified"
+            assert !std.sys.Fs.exists("$child/.git/FETCH_HEAD")?
+            let _ = run(child,["config","filter.untrusted.clean","false"])?
+            let blocked = inspect_module(root,"my lib","")?
+            assert blocked.status==.Protected && blocked.indexed==second && blocked.checkout==""
+            let _ = run(root,["update-index","--force-remove","--","my lib"])?
+            let removed = inspect_module(root,"my lib","")?
+            assert removed.recorded==first && removed.indexed=="" && removed.label()=="Removed from index"
+        }?
+    }
+}
+
+test "submodule inspector refuses outside pointers and does not discover the parent as a nested repo" {
+    provide { std.sys.Host, Always } {
+        std.r#test.with_temp_dir("module-guard") { root =>
+            let first = seed(root)?
+            let _ = run(root,["update-index","--add","--cacheinfo","160000,$first,pkg"])?
+            let absent = inspect_module(root,"pkg","")?
+            assert absent.status==.Missing && absent.indexed==first && absent.checkout==""
+            std.sys.Fs.create_dir("$root/pkg")?
+            assert inspect_module(root,"pkg","")?.status==.Missing
+            std.sys.write_text("$root/pkg/.git","gitdir: ../.git\n")?
+            let outside = inspect_module(root,"pkg","")?
+            assert outside.status==.Protected && outside.checkout==""
+            assert (try inspect_module(root,"../pkg",first)).is_err() && (try inspect_module(root,"a","")).is_err()
+            std.sys.Fs.remove("$root/pkg/.git")?
+            std.sys.Fs.create_dir("$root/.git/modules")?
+            let _ = run(root,["init","-b","main","--separate-git-dir=$root/.git/modules/pkg","$root/pkg"])?
+            assert inspect_module(root,"pkg","")?.status==.Unborn
+        }?
+    }
+}

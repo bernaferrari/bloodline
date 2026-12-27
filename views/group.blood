@@ -1,0 +1,40 @@
+namespace lizard
+
+priv fn group_view(a: App, mut v: ui.View<Msg>) {
+    v.col("group",ui.Box { h: .Fill, gap: 16.0, pad: ui.Insets.all(20.0) }) { mut v =>
+        v.row("heading",ui.Box { align: .Center }) { mut v =>
+            headline(mut v,"Restack together")
+            v.space()
+            quiet(mut v,"cancel",if a.group.is_empty() { "Close" } else { "Back" },.Cancel)
+        }
+        rule(mut v,"divider",false)
+        if a.busy { txt(mut v,"busy",if a.writing { "Updating branches…" } else { "Verifying branch tips…" },13.0,SOFT); return }
+        v.scroll("plans",ui.Box { h: .Fill, gap: 12.0 }) { mut v =>
+            if a.group.is_empty() {
+                txt(mut v,"intro","Select two to eight repositories. Each needs one stack with a moved parent. Switch away from the branches to replay first.",13.0,SOFT)
+                for i in 0..a.workspace.tabs.len() {
+                    let path = a.workspace.tabs[i].root
+                    let active = a.included.contains(path)
+                    v.col_ix(i,ui.Box { gap: 5.0, pad: ui.Insets.all(12.0), style: clickable(mut v,active,7.0) }) { mut v =>
+                        v.on_click(.ToggleGroup(i))
+                        txt(mut v,"title",if active { "✓   ${leaf(path)}" } else { leaf(path) },14.0,if active { ACCENT } else { INK })
+                        v.text_box("root",path,.Fill,.Hug,font(mut v,12.0,SOFT,ui.FACE_MONO))
+                    }
+                }
+                if a.included.len() >= 2 && a.included.len() <= 8 { button(mut v,"prepare","Review ${a.included.len()} repositories…",.PreviewGroup,true) }
+            } else {
+                for i in 0..a.group.len() {
+                    let p = a.group[i]
+                    v.col_ix(i,ui.Box { gap: 8.0 }) { mut v =>
+                        v.text_box("path",p.root,.Fill,.Hug,font(mut v,14.0,ACCENT,ui.FACE_MEDIUM))
+                        v.text_box("tips",p.preview,.Fill,.Hug,font(mut v,12.0,INK,ui.FACE_MONO))
+                        rule(mut v,"end",false)
+                    }
+                }
+                txt(mut v,"risk","Git hooks may run. If any update fails, the app tries to restore earlier repositories in reverse order. After an interruption check Activity in each checkout.",13.0,GOLD)
+                if a.group_trust { button(mut v,"apply","Restack ${a.group.len()} repositories",.ApplyGroup,true) }
+                else { button(mut v,"trust","Trust these checkouts",.TrustGroup,false) }
+            }
+        }
+    }
+}

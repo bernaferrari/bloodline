@@ -1,0 +1,83 @@
+namespace lizard.git
+
+test "sync routing uses the exact upstream across preview, server, pull and push" {
+    provide { std.sys.Host, Always } {
+        std.r#test.with_temp_dir("sync-peer") { dir =>
+            let root = "$dir/client"
+            let bare = "$dir/remote"
+            std.sys.Fs.create_dir(root)?
+            let base = seed(root)?
+            let _ = run(root,["switch","-c","build"])?
+            let tip = add_step(root,"incoming")?
+            let _ = run(root,["switch","main"])?
+            let _ = run(dir,["init","--bare","-b","main",bare.clone()])?
+            let _ = run(root,["remote","add","origin","$dir/offline"])?
+            let _ = run(root,["remote","add","mirror",bare.clone()])?
+            let _ = run(root,["push","mirror","main:main","build:releases/next","build:same-id"])?
+            let _ = run(root,["branch","--set-upstream-to=mirror/releases/next","main"])?
+            let x = exchange(root,"")?
+            assert x.remote == "mirror" && x.tip == tip && x.behind == 1 && x.ahead == 0
+            assert x.route.tracking == "refs/remotes/mirror/releases/next" && x.route.destination == "refs/heads/releases/next"
+            assert exchange(root,"origin")?.route.tracking == "refs/remotes/origin/main"
+            let check = server(root,"mirror")?
+            assert advertised(root,check)?.current == tip
+            let pull = lizard.core.Action.Run(lizard.core.Request { op: .Pull,value: x.remote.clone(),id: x.tip.clone(),sync: .Some(x.route.clone()) })
+            let p = plan(root,base,"main",pull)?
+            assert p.arguments.contains(tip) && !p.arguments.contains(base)
+            let _ = run(root,["branch","--set-upstream-to=mirror/same-id","main"])?
+            assert (try advertised(root,check)).is_err()
+            assert (try execute(p,false)).is_err()
+            for op in [lizard.core.Operation.Merge,.Rebase] {
+                let r = lizard.core.Request { op,value: x.remote.clone(),id: x.tip.clone(),sync: .Some(x.route.clone()) }
+                assert (try operation(root,"main",base,r)).is_err()
+            }
+            assert line(root,["rev-parse","HEAD"])? == base
+            let _ = run(root,["branch","--set-upstream-to=mirror/releases/next","main"])?
+            let _ = execute(p,false)?
+            assert line(root,["rev-parse","HEAD"])? == tip
+            let local = add_step(root,"local")?
+            let y = exchange(root,"")?
+            assert y.ahead == 1 && y.behind == 0
+            let push = lizard.core.Action.Run(lizard.core.Request { op: .Push,value: y.remote.clone(),id: y.tip.clone(),sync: .Some(y.route.clone()) })
+            let candidate = plan(root,local,"main",push)?
+            assert candidate.arguments.contains("--force-with-lease=refs/heads/releases/next:$tip")
+            assert candidate.arguments.contains("$local:refs/heads/releases/next")
+            let _ = execute(candidate,false)?
+            assert resolve_ref(bare,"refs/heads/main")? == base
+            assert resolve_ref(bare,"refs/heads/releases/next")? == local
+            assert resolve_ref(bare,"refs/heads/same-id")? == tip
+        }?
+    }
+}
+
+test "sync routing blocks a newly appeared tracking tip before publication" {
+    provide { std.sys.Host,Always } {
+        std.r#test.with_temp_dir("publish") { root =>
+            let id = seed(root)?
+            let _ = run(root,["remote","add","origin","$root/offline"])?
+            let x = exchange(root,"")?
+            assert x.tip == "" && x.route.destination == "refs/heads/main"
+            let _ = run(root,["update-ref","refs/remotes/origin/main",id.clone()])?
+            let action = lizard.core.Action.Run(lizard.core.Request { op: .Push,value: x.remote.clone(),id: "",sync: .Some(x.route.clone()) })
+            assert (try plan(root,id,"main",action)).is_err()
+        }?
+    }
+}
+
+test "sync routing distinguishes custom fetch destinations from missing mappings" {
+    provide { std.sys.Host,Always } {
+        std.r#test.with_temp_dir("custom-sync") { root =>
+            let head = seed(root)?
+            let _ = run(root,["remote","add","mirror","$root/offline"])?
+            let _ = run(root,["config","remote.mirror.fetch","+refs/heads/*:refs/remotes/mirror/alias/*"])?
+            let _ = run(root,["config","branch.main.remote","mirror"])?
+            let _ = run(root,["config","branch.main.merge","refs/heads/trunk"])?
+            let _ = run(root,["update-ref","refs/remotes/mirror/alias/trunk",head.clone()])?
+            let x = exchange(root,"")?
+            assert x.route.tracking == "refs/remotes/mirror/alias/trunk" && x.route.destination == "refs/heads/trunk"
+            assert x.tip == head
+            let _ = run(root,["config","remote.mirror.fetch","+refs/heads/demo:refs/remotes/mirror/demo"])?
+            assert (try exchange(root,"mirror")).is_err()
+        }?
+    }
+}

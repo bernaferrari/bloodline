@@ -1,0 +1,144 @@
+namespace lizard
+
+priv fn terminal_key() -> ui.Id { ui.key("root").child("app").child("terminal") }
+// The drawn grid decides how many cells the shell has.
+pub fn App.measure_terminal(mut a: App, scene: ui.Scene<Msg>) -> bool {
+    let grid = terminal_key().child("grid")
+    let .Some(r) = scene.rect_of(grid) else { return false }
+    let .Some(probe) = scene.rect_of(grid.child("ruler").child("ten")) else { return false }
+    a.fit_terminal(r.w-32.0,r.h-8.0,probe.w*0.1)
+}
+priv fn terminal_grid() -> ui.Id { terminal_key().child("grid") }
+priv const TERMINAL_RUNS: u64 = 1400
+
+// Blood reports Ctrl as `cmd` outside macOS. There a terminal needs Ctrl for
+// its program, so copy and paste add Shift.
+@derive(Copy, Eq) priv enum ShellChord { Plain, Control, Copy, Paste, Window }
+priv fn terminal_toggle(mac: bool) -> ui.Mods { ui.Mods { cmd: !mac,ctrl: mac } }
+priv fn shell_chord(key: ui.KeyIn, mods: ui.Mods, mac: bool) -> ShellChord {
+    if key == (.Char { ch: '`' }) && mods == terminal_toggle(mac) { return .Window }
+    if mods.cmd && (mac || mods.shift) {
+        return match key { .Char { ch: 'c' | 'C' } => .Copy, .Char { ch: 'v' | 'V' } => .Paste, _ => .Window }
+    }
+    if mac { return if mods.ctrl { .Control } else { .Plain } }
+    if mods.ctrl { return .Window }
+    if mods.cmd { .Control } else { .Plain }
+}
+priv fn press_of(key: ui.KeyIn) -> Option<lizard.core.Press> {
+    match key {
+        .Enter => .Some(.Enter), .Tab => .Some(.Tab), .Escape => .Some(.Escape), .Backspace => .Some(.Backspace), .Space => .Some(.Space)
+        .Delete => .Some(.Delete), .Home => .Some(.Home), .End => .Some(.End), .PageUp => .Some(.PageUp), .PageDown => .Some(.PageDown)
+        .Left => .Some(.Left), .Right => .Some(.Right), .Up => .Some(.Up), .Down => .Some(.Down)
+        .Char { ch } => .Some(.Char(ch))
+        _ => .None
+    }
+}
+
+priv fn terminal_panel(a: App, mut v: ui.View<Msg>, width: f32) {
+    let h = a.terminal_height(v.height())
+    if h <= 0.0 { return }
+    let t = a.terminal
+    let mono = ui.Font.sized(12.0,ui.FACE_MONO)
+    let cell = v.measure_text("0000000000",mono)*0.1
+    v.col("terminal",ui.Box { h: .Fixed(h),style: surface(mut v,PANEL) }) { mut v =>
+        rule(mut v,"top",false)
+        v.row("head",ui.Box { h: .Fixed(TERMINAL_HEAD-1.0),align: .Center,gap: 8.0,pad: ui.Insets { left: 16.0,right: 10.0,specified: true } }) { mut v =>
+            icon(mut v,"icon","terminal",12.0,SOFT)
+            txt(mut v,"name",a.translate("Terminal"),12.5,INK)
+            txt(mut v,"place",fit(mut v,leaf(t.root),220.0,12.0,ui.FACE_MEDIUM),12.0,DIM)
+            if !t.live && !t.starting { txt(mut v,"state",a.translate("Shell ended"),12.0,GOLD) }
+            v.space()
+            if t.root != a.repo.root { quiet(mut v,"here","${a.translate("Restart in")} ${leaf(a.repo.root)}",.Terminal(.Restart)) }
+            else if !t.live && !t.starting { quiet(mut v,"again",a.translate("Start again"),.Terminal(.Restart)) }
+            quiet(mut v,"tall",a.translate(if t.tall { "Smaller" } else { "Larger" }),.Terminal(.Tall))
+            quiet(mut v,"hide",a.translate("Hide"),.Terminal(.Toggle))
+            quiet(mut v,"end",a.translate("End"),.Terminal(.End))
+            v.describe(0,a.translate("End the shell and close the terminal"))
+        }
+        let s = t.screen
+        let first = s.total().saturating_sub(s.lines.len()+t.back)
+        v.col("grid",ui.Box { w: .Fill,h: .Fill,pad: ui.Insets.xy(16.0,4.0),style: v.style(ui.Style { clip_children: true }) }) { mut v =>
+            if t.problem != "" { v.text_box("problem",a.translate(t.problem),.Fill,.Hug,font(mut v,13.0,GOLD,ui.FACE_MEDIUM)); return }
+            v.row("ruler",ui.Box { h: .Fixed(0.0),style: v.style(ui.Style { clip_children: true }) }) { mut v =>
+                v.text("ten","0000000000",v.style(ui.Style { color: .Some(color(PANEL)),font: mono }))
+            }
+            let budget = TERMINAL_RUNS
+            for row in 0..s.lines.len() { terminal_line(a,mut v,row,first+row,cell,mut budget) }
+        }
+        // The program owns every key while the grid has the focus. Command
+        // chords still reach the window.
+        v.on_input() { move e =>
+            let spot = lizard.core.Spot { line: first+(std.num.max(0.0f32,e.y-4.0)/TERMINAL_LINE).to_u64(),x: (std.num.max(0.0f32,e.x-16.0)/cell).to_u64() }
+            match e.kind {
+                .Text { text } => .Send(.Terminal(.Text(text.clone())))
+                .Key { key,.. } => {
+                    let chord = shell_chord(key,e.mods,std.os.target_os() == 1)
+                    if chord == .Copy { return .Send(.Terminal(.Copy)) }
+                    if chord == .Paste { return .Send(.Terminal(.Paste)) }
+                    if chord == .Window { return .Pass }
+                    let .Some(press) = press_of(key) else { return .Pass }
+                    if e.mods.shift && key == .PageUp { return .Send(.Terminal(.Wheel(-12))) }
+                    if e.mods.shift && key == .PageDown { return .Send(.Terminal(.Wheel(12))) }
+                    .Send(.Terminal(.Press { press,ctrl: chord == .Control,alt: e.mods.opt,shift: e.mods.shift }))
+                }
+                .Down { button: .Left,.. } => .Send(.Terminal(.Mark(spot,true)))
+                .Move => if t.dragging { .Send(.Terminal(.Mark(spot,false))) } else { .Pass }
+                .Up { .. } | .Cancel => if t.dragging { .Send(.Terminal(.Release)) } else { .Pass }
+                .Wheel { dy,.. } => { let lines = std.f32.round(dy/TERMINAL_LINE).to_i64(); .Send(.Terminal(.Wheel(if lines == 0 { if dy > 0.0 { 1i64 } else if dy < 0.0 { -1i64 } else { 0i64 } } else { lines }))) }
+                _ => .Pass
+            }
+        }
+        v.describe(0,"${a.translate("Terminal in")} ${leaf(t.root)}")
+    }
+}
+
+// Cells that look the same are one piece of text, placed on the grid so an
+// unusual glyph can never move what follows it.
+priv fn terminal_line(a: App, mut v: ui.View<Msg>, row: u64, line: u64, cell: f32, mut budget: u64) {
+    let t = a.terminal
+    let s = t.screen
+    // The theme pass recolors the named inks. Program colors stay as they are.
+    let light = colors(a).light
+    let cursor = if t.live && s.shown && t.back == 0 && line == s.history.len()+s.y { s.x } else { std.u64.MAX }
+    let (from,to) = marked_cells(t.mark,line,s.cols)
+    v.row_ix(row,ui.Box { w: .Fill,h: .Fixed(TERMINAL_LINE),align: .Center }) { mut v =>
+        let x: u64 = 0
+        let end = s.cols
+        while end > 0 && s.cell(line,end-1) == (lizard.core.Cell {}) && end-1 != cursor && !(end-1 >= from && end-1 < to) { end -= 1 }
+        while x < end {
+            let c = s.cell(line,x)
+            let picked = x >= from && x < to
+            let stop = x+1
+            let plain = c.ch < 127
+            while stop < end {
+                let next = s.cell(line,stop)
+                let tail = (next.style & lizard.core.T_TAIL) != 0
+                if tail { stop += 1; break }
+                if !plain || next.ch >= 127 || x == cursor || stop == cursor || (stop >= from && stop < to) != picked { break }
+                if budget > 0 && (next.fg != c.fg || next.bg != c.bg || next.style != c.style) { break }
+                stop += 1
+            }
+            budget = budget.saturating_sub(1)
+            let ink = lizard.core.terminal_ink(if (c.style & lizard.core.T_BOLD) != 0 { lizard.core.bright_ink(c.fg) } else { c.fg },if (c.style & lizard.core.T_DIM) != 0 { DIM } else { INK },light)
+            let paper = lizard.core.terminal_ink(c.bg,PANEL,light)
+            if (c.style & lizard.core.T_FLIP) != 0 { let swap = ink; ink = paper; paper = swap }
+            let filled = c.bg != 0 || (c.style & lizard.core.T_FLIP) != 0
+            if picked { paper = SELECTED; filled = true }
+            if x == cursor { ink = PANEL; paper = ACCENT; filled = true }
+            let st = ui.Style { color: .Some(color(ink)),font: ui.Font.sized(12.0,ui.FACE_MONO) }
+            let box = if filled { v.style(ui.Style { bg: .Some(color(paper)) }) } else { ui.StyleId.none() }
+            v.row_ix(x,ui.Box { w: .Fixed((stop-x).to_f32()*cell),h: .Fixed(TERMINAL_LINE),align: .Center,style: box }) { mut v =>
+                v.text("t",s.text(line,x,stop),v.style(st))
+            }
+            x = stop
+        }
+    }
+}
+
+priv fn marked_cells(mark: Option<(lizard.core.Spot,lizard.core.Spot)>, line: u64, cols: u64) -> (u64,u64) {
+    let .Some((a,b)) = mark else { return (0,0) }
+    if a == b { return (0,0) }
+    let (from,to) = if a.line < b.line || (a.line == b.line && a.x <= b.x) { (a,b) } else { (b,a) }
+    if line < from.line || line > to.line { return (0,0) }
+    (if line == from.line { from.x } else { 0u64 },if line == to.line { std.num.min(cols,to.x+1) } else { cols })
+}

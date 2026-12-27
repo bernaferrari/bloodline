@@ -1,0 +1,104 @@
+namespace lizard
+
+test "rebase studio supports pointer reorder inline subject and full reset" {
+    let a = orbit_demo()
+    a.read_only = false
+    a.repo.branch = "main"
+    a.repo.head = "m"
+    a.repo.refs = [lizard.core.Ref { kind: .Local,id: "m",name: "main" },lizard.core.Ref { kind: .Local,id: "a",name: "topic" }]
+    a.act(.Join(.Open))
+    a.act(.Join(.Edit))
+    a.pending = .None
+    a.accept(Reply { ticket: a.ticket,outcome: .Replay([
+        lizard.core.ReplayStep { id: "x",parent: "base",subject: "One" },
+        lizard.core.ReplayStep { id: "m",parent: "x",subject: "Two" }
+    ]) })
+    let scene = ui.Scene.open<Msg>(4096,1020.0,620.0)
+    let sh = ui.FakeShell {}
+    let _ = scene.step_with(a,mut sh,ui.OutlineText {},draw)
+    let sheet = ui.key("root").child("app").child("body").child("studio").child("sheet")
+    let rows = sheet.child("steps")
+    let .Some(pause) = scene.rect_of(rows.index(0).child("pause")) else { assert false; return }
+    let px = pause.x + pause.w*0.5
+    let py = pause.y + pause.h*0.5
+    scene.input_with(mut a,.Down { x: px,y: py },draw,update)
+    scene.input_with(mut a,.Up { x: px,y: py },draw,update)
+    assert a.studio.steps[0].pause_after && a.studio.steps[0].verb == .Pick
+    let _ = scene.step_with(a,mut sh,ui.OutlineText {},draw)
+    scene.input_with(mut a,.Key { key: .Char { ch: 'b' } },draw,update)
+    assert !a.studio.steps[0].pause_after
+    let _ = scene.step_with(a,mut sh,ui.OutlineText {},draw)
+    let .Some(edit) = scene.rect_of(rows.index(0).child("edit")) else { assert false; return }
+    let point = edit.x + edit.w*0.5
+    scene.input_with(mut a,.Down { x: point,y: py },draw,update)
+    scene.input_with(mut a,.Up { x: point,y: py },draw,update)
+    assert a.studio.steps[0].verb == .Edit
+    a.act(.Join(.Restore))
+    let _ = scene.step_with(a,mut sh,ui.OutlineText {},draw)
+    scene.input_with(mut a,.Key { key: .Char { ch: 'e' } },draw,update)
+    assert a.studio.steps[0].verb == .Edit
+    a.act(.Join(.Pause(0)))
+    assert !a.studio.steps[0].pause_after
+    a.act(.Join(.Restore))
+    let _ = scene.step_with(a,mut sh,ui.OutlineText {},draw)
+    let .Some(grip) = scene.rect_of(rows.index(0).child("grip")) else { assert false; return }
+    let x = grip.x+grip.w*0.5
+    let y = grip.y+grip.h*0.5
+    scene.input_with(mut a,.Down { x,y },draw,update)
+    scene.input_with(mut a,.Move { x,y: y+47.0 },draw,update)
+    assert a.drag_target == 1 && a.studio.steps == a.studio.original
+    scene.input_with(mut a,.Up { x,y: y+47.0 },draw,update)
+    assert a.drag_target == std.u64.MAX && a.studio.steps[1].id == "x"
+    let _ = scene.step_with(a,mut sh,ui.OutlineText {},draw)
+    scene.input_with(mut a,.Key { key: .Char { ch: 'r' } },draw,update)
+    let _ = scene.step_with(a,mut sh,ui.OutlineText {},draw)
+    assert a.studio.steps[1].verb == .Reword && a.studio.steps[1].message == "One"
+    let .Some(field) = scene.rect_of(rows.index(1).child("message")) else { assert false; return }
+    assert field.w > 150.0 && field.y+field.h < 620.0
+    scene.input_with(mut a,.Commit { text: "Fresh" },draw,update)
+    assert a.studio.steps[1].message.contains("Fresh")
+    a.act(.Join(.Pause(1)))
+    assert a.studio.steps[1].pause_after && a.studio.steps[1].verb == .Reword
+    a.act(.Join(.Verb(1,.Drop)))
+    assert !a.studio.steps[1].pause_after
+    a.act(.Join(.Restore))
+    assert a.studio.steps == a.studio.original && a.studio.steps[0].id == "x"
+    assert !a.writing && a.pending.is_none()
+}
+
+test "paused todo reuses rebase editor without starting or continuing a replay" {
+    let a = orbit_demo()
+    a.read_only = false
+    a.repo.head = "m"
+    a.repo.session = "rebase-merge"
+    a.repo.paused = true
+    a.page = .Changes
+    a.act(.Choose(.EditTodo))
+    assert a.pending is .Some(job) && job.task is .Remaining { head: "m",.. }
+    a.pending = .None
+    a.accept(Reply { ticket: a.ticket,outcome: .Remaining(lizard.core.Remaining { stamp: "pinned",branch: "feature",steps: [
+        lizard.core.ReplayStep { id: "x",parent: "base",subject: "One" },
+        lizard.core.ReplayStep { id: "m",parent: "x",subject: "Two",pause_after: true }
+    ] }) })
+    assert a.form == .Integration && a.studio.todo_branch == "feature" && a.studio.editing
+    a.act(.Join(.Preview))
+    assert a.pending.is_none()
+    let scene = ui.Scene.open<Msg>(4096,1020.0,620.0)
+    let sh = ui.FakeShell {}
+    let _ = scene.step_with(a,mut sh,ui.OutlineText {},draw)
+    scene.input_with(mut a,.Key { key: .Down,mods: ui.Mods { shift: true } },draw,update)
+    assert a.studio.steps[0].id == "m" && a.studio.steps[0].pause_after
+    let _ = scene.step_with(a,mut sh,ui.OutlineText {},draw)
+    let sheet = ui.key("root").child("app").child("body").child("studio").child("sheet")
+    let .Some(review) = scene.rect_of(sheet.child("footer").child("review")) else { assert false; return }
+    assert review.y + review.h < 620.0 && review.x + review.w < 1020.0
+    scene.input_with(mut a,.Key { key: .Enter },draw,update)
+    assert a.pending is .Some(job) && job.task is .Prepare { head: "m",branch: "",action: .Run(r),.. } &&
+        r.op == .EditTodo && r.todo_stamp == "pinned" && r.steps == a.studio.steps
+    assert !a.writing && a.plan.is_none()
+    a.act(.Cancel)
+    a.act(.Join(.Restore))
+    assert a.studio.steps == a.studio.original
+    a.act(.Cancel)
+    assert a.form == .None && a.page == .Changes && a.repo.paused && !a.writing
+}

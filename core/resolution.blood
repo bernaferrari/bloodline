@@ -1,0 +1,33 @@
+namespace lizard.core
+
+pub struct Resolution {
+    focus: u64 = 0, manual: bool = false, undo: Vec<BeforeChoice> = []
+    path: str, original: str, lines: Vec<str>, ending: str, newline: bool
+}
+
+pub fn resolution(path: str, text: str) -> Resolution {
+    let ending = if text.contains("\r\n") { "\r\n" } else { "\n" }
+    let newline = text.ends_with("\n")
+    let lines = text.split(ending)
+    if newline { lines.truncate(lines.len()-1) }
+    Resolution { path: path.clone(), original: text.clone(), lines, ending, newline }
+}
+
+pub fn Resolution.output(r: Resolution) -> str {
+    let result = ""
+    for i in 0..r.lines.len() {
+        result.push(r.lines[i])
+        if i+1 < r.lines.len() || r.newline { result.push(r.ending) }
+    }
+    result
+}
+
+pub fn Resolution.replace(mut r: Resolution, i: u64, value: Option<str>, add: bool) {
+    if i >= r.lines.len() { return }
+    r.undo = []
+    if add {
+        let _ = r.lines.insert(i+1, "") ?? ()
+    } else if value is .Some(line) { r.lines[i] = line.clone() }
+    else if r.lines.len() == 1 { r.lines[0] = "" }
+    else { let _ = r.lines.remove(i) ?? "" }
+}

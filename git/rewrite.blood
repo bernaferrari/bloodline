@@ -1,0 +1,128 @@
+namespace lizard.git
+
+// Rebuild only parent links and explicitly edited fields. The final tree is
+// invariant. Preview hashes the very same bytes without installing objects.
+priv struct Original {
+    id: str, parent: str, tree: str, title: str, raw: str
+}
+
+priv fn original(root: str, id: str) -> Original needs { std.sys.Env, std.sys.Process, Interest } fails { Problem } {
+    let data = run(root, ["cat-file", "commit", id.clone()])?
+    let end = data.find("\n\n") ?? data.len()
+    if end == data.len() { fail Problem { message: "Malformed commit." } }
+    let headers = data[0..end].clone().lines()
+    if headers.len() != 4 || !headers[0].starts_with("tree ") || !headers[1].starts_with("parent ") ||
+        !headers[2].starts_with("author ") || !headers[3].starts_with("committer ") {
+        fail Problem { message: "History editing stops at roots, merges, signatures and extended headers." }
+    }
+    let tree = headers[0][5..headers[0].len()].clone()
+    let parent = headers[1][7..headers[1].len()].clone()
+    if !valid_oid(tree) || !valid_oid(parent) { fail Problem { message: "Invalid commit ancestry." } }
+    let raw = data[end+2..data.len()].clone()
+    let title = raw[0..raw.find("\n") ?? raw.len()].clone()
+    Original { id: id.clone(), parent, tree, title, raw: data }
+}
+
+priv fn body(c: Original) -> str {
+    let at = c.raw.find("\n\n") ?? c.raw.len()
+    c.raw[at+2..c.raw.len()].clone()
+}
+
+priv fn exchange_tree(root: str, first: Original, second: Original, write: bool) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process, Interest } fails { Problem } {
+    let a = run(root, ["diff", "--no-ext-diff", "--no-textconv", "--name-only", "--no-renames", "-z", first.parent.clone(), first.id.clone(), "--"])?.split("\x00")
+    for path in run(root, ["diff", "--no-ext-diff", "--no-textconv", "--name-only", "--no-renames", "-z", first.id.clone(), second.id.clone(), "--"])?.split("\x00") {
+        if path != "" && a.contains(path) { fail Problem { message: "Reordering requires two commits with independent paths." } }
+    }
+    let args: Vec<str> = ["merge-tree", "--write-tree", "--merge-base=${first.id}", first.parent.clone(), second.id.clone()]
+    let result = if write { line(root, args)? }
+        else {
+            let source = checked_source(root)?
+            try {
+                std.r#test.with_temp_dir("lizard-order") { objects =>
+                    trial(root, Scratch { objects: objects.clone(), source: source.clone() }, args)?.trim()
+                }?
+            } catch {
+                std.sys.IoError { .. } => fail Problem { message: "Cannot isolate the preview." }
+                _ => ?
+            }
+        }
+    if !valid_oid(result) { fail Problem { message: "The selected commits cannot be reordered cleanly." } }
+    result
+}
+
+priv fn rewrite(root: str, branch: str, head: str, r: lizard.core.Request, write: bool) -> Invocation needs { std.sys.Fs, std.sys.Env, std.sys.Process, Interest } fails { Problem } {
+    if branch == "" || !valid_oid(r.id) { fail Problem { message: "Choose a commit on a local branch." } }
+    clean(root, false)?
+    let signing = line(root, ["-c", "color.ui=false", "config", "--type=bool", "--default=false", "--get", "commit.gpgsign"])?
+    if signing != "false" { fail Problem { message: "History editing cannot preserve mandatory commit signing." } }
+    let chain: Vec<Original> = []
+    let current = head.clone()
+    while chain.len() < 24 {
+        let c = original(root, current)?
+        current = c.parent.clone()
+        let chosen = c.id == r.id
+        chain.push(move c)
+        if chosen {
+            if r.op != .Reword { chain.push(original(root, current)?) }
+            break
+        }
+    }
+    let last = chain.len()-1
+    if chain.len() > 24 || (if r.op == .Reword { chain[last].id != r.id } else { last == 0 || chain[last-1].id != r.id }) {
+        fail Problem { message: "Choose one of the last 24 local commits." }
+    }
+    let first = chain[last].clone()
+    let published = line(root, ["for-each-ref", "--contains=${first.id}", "--count=1", "--format=%(refname)", "refs/tags", "refs/remotes"])?
+    if published != "" { fail Problem { message: "History editing stops at published or tagged commits." } }
+    let parent = first.parent.clone()
+    let evidence = "Rewrite $branch without changing files or the index.\nOriginal author and committer headers are retained. Commit hooks do not run.\n"
+    let count = chain.len()
+    while count > 0 {
+        count -= 1
+        let c = chain[count].clone()
+        let message = body(c)
+        let tree = c.tree.clone()
+        if count == last && r.op == .Squash {
+            let next = chain[last-1]
+            message = "${message.trim()}\n\n${body(next)}"
+            tree = next.tree.clone()
+            count -= 1
+        } else if count == last && r.op == .Reword {
+            if r.value.contains("\n") || r.value.trim() == "" { fail Problem { message: "Enter a single new title." } }
+            message = "${r.value}${message[c.title.len()..message.len()]}"
+        } else if r.op == .Earlier && count == last {
+            c = chain[last-1].clone()
+            tree = exchange_tree(root, first, c, write)?
+            message = body(c)
+        } else if r.op == .Earlier && count == last-1 {
+            tree = chain[last-1].tree.clone()
+            c = first.clone()
+            message = body(c)
+        }
+        let start = c.raw.find("author ") ?? c.raw.len()
+        let stop = c.raw.find("\n\n") ?? c.raw.len()
+        let raw = "tree $tree\nparent $parent\n${c.raw[start..stop]}\n\n$message"
+        let args: Vec<str> = ["hash-object", "-t", "commit", "--stdin"]
+        if write { args.push("-w") }
+        let oid = invoke(root, args, false, raw)?.trim()
+        if !valid_oid(oid) { fail Problem { message: "Cannot construct replacement commit." } }
+        evidence.push("\n${lizard.core.short(c.id)}  →  ${lizard.core.short(oid)}\n$message\n")
+        parent = oid
+    }
+    if parent == head { fail Problem { message: "The edit would leave history unchanged." } }
+    Invocation { args: ["update-ref", "--no-deref", "-m", r.op.title(), "refs/heads/$branch", parent, head.clone()], evidence }
+}
+
+priv fn publish_rewrite(p: lizard.core.Plan, r: lizard.core.Request, mut t: lizard.core.Timeline) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process, Interest } fails { Problem } {
+    let actual = rewrite(p.root, p.branch, p.head, r, true)?
+    if actual.args != p.arguments { fail Problem { message: "The result changed. The branch stayed in place." } }
+    let proposed = actual.args[5]
+    if line(p.root, ["rev-parse", "$proposed^{tree}"])? != line(p.root, ["rev-parse", "${p.head}^{tree}"])? {
+        fail Problem { message: "The edit would change the final tree." }
+    }
+    begin(p, mut t)?
+    let result = try run(p.root, actual.args)
+    complete(p, mut t, result.is_ok())?
+    if result is .Err(problem) { fail problem.clone() }
+    p.command.clone()
+}

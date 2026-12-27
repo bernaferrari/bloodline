@@ -1,0 +1,60 @@
+namespace lizard.git
+
+// Git creates "amend" only after the edit instruction has applied. A
+// conflict while applying that same instruction must use conflict recovery.
+priv fn is_edit_stop(dir: str) -> bool needs { std.sys.Fs } fails { Problem } {
+    let done = rebase_file(dir,"done")?.trim().lines()
+    !done.is_empty() && done[done.len()-1].starts_with("edit ") &&
+        (std.sys.Fs.exists(std.path.join(dir,"rebase-merge/amend")) ?? false)
+}
+
+// Bind the authorization to this exact detached stop. An actual amendment
+// replaces HEAD once. Only continuation and abort accept that successor.
+priv fn edit_guard(root: str, dir: str, head: str, changing: bool) -> str needs { std.sys.Fs,std.sys.Process,std.sys.Env,Interest } fails { Problem } {
+    let bad = Problem { message: "Cannot verify this edit stop. Inspect the active rebase in Git." }
+    if !is_edit_stop(dir)? || !valid_oid(head) || identity(root)? != ("",head.clone()) { fail bad }
+    let before = rebase_file(dir,"amend")?.trim()
+    let step = rebase_file(dir,"stopped-sha")?.trim()
+    let original = rebase_file(dir,"orig-head")?.trim()
+    let onto = rebase_file(dir,"onto")?.trim()
+    let name = rebase_file(dir,"head-name")?.trim()
+    let done = rebase_file(dir,"done")?.trim().lines()
+    let fields = done[done.len()-1].split(" ")
+    if fields.len()<2 || fields[1] != step || !valid_oid(step) || !valid_oid(before) || !valid_oid(original) || !valid_oid(onto) ||
+        !name.starts_with("refs/heads/") || resolve_ref(root,name)? != original ||
+        line(root,["rev-parse","--verify","REBASE_HEAD"])? != step || run(root,["ls-files","-u","-z"])? != "" { fail bad }
+    if before != head {
+        if changing || line(root,["rev-parse","--verify","HEAD@{1}"])? != before ||
+            !line(root,["reflog","-1","--format=%gs","HEAD"])?.starts_with("commit (amend):") ||
+            line(root,["rev-parse","HEAD^"])? != line(root,["rev-parse","$before^"])? { fail bad }
+    }
+    let state = resume_evidence(dir,changing)?
+    let digest = fingerprint(root,"$dir\x00$before\x00$step\x00${rebase_file(dir,"done")?}\x00$state")?
+    "Verified edit   $digest"
+}
+
+priv fn amend_step(root: str, head: str, title: str) -> Invocation needs { std.sys.Fs,std.sys.Process,std.sys.Env,Interest } fails { Problem } {
+    let (_,dir) = locations(root)?
+    check_idle(root,true)?
+    let stamp = edit_guard(root,dir,head,true)?
+    let c = original(root,head)?
+    let old = body(c)
+    if title.trim() == "" || title.len()>4096 || title.contains("\r") || title.contains("\n") || title.contains("\x00") ||
+        (old.len()>c.title.len()+1 && !old[c.title.len()..old.len()].starts_with("\n\n")) {
+        fail Problem { message: "Amend requires a single subject line followed by a blank line." }
+    }
+    let patch = run(root,["diff","--cached","--no-ext-diff","--no-textconv","--binary","--"])?
+    if title == c.title && patch == "" { fail Problem { message: "Change the subject or stage a file to amend this commit." } }
+    let status = lizard.core.Snapshot {}
+    status_from_edit(root,mut status)?
+    let message = "$title${old[c.title.len()..old.len()]}"
+    let args: Vec<str> = ["commit","--amend","--cleanup=verbatim","-m",message.clone()]
+    Invocation { args,evidence: "Replace the paused commit $head. The rebase stays paused.\n$stamp\n\n$message\n$patch" }
+}
+
+priv fn status_from_edit(root: str, mut s: lizard.core.Snapshot) needs { std.sys.Process,std.sys.Env,Interest } fails { Problem } {
+    status(porcelain(root)?,mut s)?
+    for change in s.changes {
+        if change.side != .Index { fail Problem { message: "Stage or preserve all remaining changes before amending." } }
+    }
+}

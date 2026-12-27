@@ -1,0 +1,101 @@
+namespace lizard
+
+// Selection belongs to a single loaded file/side and uses the unified row
+// index, shared by both cells of the side-by-side viewer.
+pub struct Partial {
+    drag: Option<LineStroke> = .None
+    rows: Vec<bool> = []
+    count: u64 = 0
+    previous: lizard.core.Patch = lizard.core.Patch {}
+    offset: i64 = 0
+}
+
+pub fn App.can_partial(a: App) -> bool {
+    a.page==.Changes && a.form==.None && a.plan.is_none() && !a.read_only && a.repo.session=="" &&
+        a.target is .Some(.File { side,.. }) && (side==.Work || side==.Index) &&
+        !a.patch.hunks.is_empty() && !a.patch.limited && !a.patch.gitlink
+}
+pub fn App.selecting_lines(a: App) -> bool {
+    !a.partial.rows.is_empty() && a.partial.rows.len()==a.patch.lines.len() && a.can_partial()
+}
+
+pub fn App.enter_lines(mut a: App) {
+    if !a.can_partial() { return }
+    a.partial = Partial {}
+    for _ in a.patch.lines { a.partial.rows.push(false) }
+}
+
+pub fn Partial.set_row(mut p: Partial,i: u64,value: bool) {
+    if i>=p.rows.len() || p.rows[i]==value { return }
+    p.rows[i] = value
+    if value { p.count += 1 } else { p.count -= 1 }
+}
+
+pub fn App.toggle_part(mut a: App,part: u64) {
+    let checked = for i in 0..a.patch.lines.len() {
+        let line = a.patch.lines[i]
+        if line.part==part && (line.tone==.Added || line.tone==.Removed) && !a.partial.rows[i] { break false }
+    } else { true }
+    for i in 0..a.patch.lines.len() {
+        let line = a.patch.lines[i]
+        if line.part==part && (line.tone==.Added || line.tone==.Removed) { a.partial.set_row(i,!checked) }
+    }
+}
+
+pub fn App.prepare_lines(mut a: App) {
+    let .Some(.File { side,path }) = a.target else { return }
+    if !a.selecting_lines() || a.partial.count==0 { return }
+    let picks: Vec<u64> = []
+    let next = 0u64
+    for i in 0..a.patch.lines.len() {
+        let line = a.patch.lines[i]
+        if line.tone!=.Added && line.tone!=.Removed { continue }
+        if a.partial.rows[i] { picks.push(next) }
+        next += 1
+    }
+    a.run_direct(.Lines { path:path.clone(),reverse:side==.Index,parts:a.patch.hunks.clone(),picks })
+}
+
+@derive(Copy,Eq) pub enum LineDrag { Begin(u64,u64), Extend(u64), Finish(u64), Cancel }
+pub struct LineStroke {
+    baseline: Vec<bool>, count: u64
+    row: u64, end: u64, left: bool, check: bool
+}
+
+// A stroke always uses the state of its first checkbox. Recompute from the
+// saved checks on reversal so passing over a checked line never loses it.
+// In split mode, stay in the first column even over gaps or paired edits.
+pub fn App.drag_lines(mut a: App,event: LineDrag) {
+    if !a.selecting_lines() { a.partial.drag = .None; return }
+    if event is .Begin(index,row) {
+        if a.partial.drag.is_some() || index>=a.patch.lines.len() || a.row_index(index)!=row { return }
+        let line = a.patch.lines[index]
+        if line.tone!=.Added && line.tone!=.Removed { return }
+        let check = !a.partial.rows[index]
+        a.partial.drag = .Some(LineStroke { baseline:a.partial.rows.clone(),count:a.partial.count,row,end:row,left:line.tone==.Removed,check })
+        a.partial.set_row(index,check)
+        return
+    }
+    let .Some(stroke) = std.mem.replace(mut a.partial.drag,.None) else { return }
+    if event==.Cancel {
+        a.partial.rows = move stroke.baseline
+        a.partial.count = stroke.count
+        return
+    }
+    let target = match event { .Extend(row) | .Finish(row) => row, _ => return }
+    if stroke.end!=target {
+        a.partial.rows = stroke.baseline.clone()
+        a.partial.count = stroke.count
+        let limit = if a.split { a.patch.pairs.len() } else { a.patch.lines.len() }
+        if target>=limit { return }
+        for i in std.num.min(stroke.row,target)..std.num.max(stroke.row,target)+1 {
+            let index = if !a.split { i }
+                else if stroke.left { a.patch.pairs[i].left ?? continue }
+                else { a.patch.pairs[i].right ?? continue }
+            let line = a.patch.lines[index]
+            if line.tone==.Added || line.tone==.Removed { a.partial.set_row(index,stroke.check) }
+        }
+        stroke.end = target
+    }
+    if event is .Extend(_) { a.partial.drag = .Some(move stroke) }
+}

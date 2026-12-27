@@ -1,0 +1,180 @@
+namespace lizard.core
+
+// One catalog for discovery, keyboard navigation and review. Git owns the
+// separate policy and argument construction for each operation.
+@derive(Copy, Eq) pub enum PullStrategy { FastForward, Merge, Rebase }
+@derive(Copy, Eq) pub enum MaintKind { Gc, Fsck, PruneRemotes, PruneWorktrees, CommitGraph }
+
+pub fn MaintKind.note(k: MaintKind) -> str {
+    match k {
+        .Gc => "Packs objects and removes unreachable ones past Git's grace period"
+        .Fsck => "Reads every object and reports broken ones"
+        .PruneRemotes => "Drops origin branches that no longer exist there"
+        .PruneWorktrees => "Drops records of worktree folders that are gone"
+        .CommitGraph => "Writes an index that makes graphs and searches faster"
+    }
+}
+pub fn MaintKind.title(k: MaintKind) -> str {
+    match k {
+        .Gc => "Compact repository"
+        .Fsck => "Check for damage"
+        .PruneRemotes => "Forget deleted remote branches"
+        .PruneWorktrees => "Forget missing worktrees"
+        .CommitGraph => "Speed up history"
+    }
+}
+
+@derive(Copy, Eq) pub enum Operation {
+    InitModule, UpdateModule, SyncModule(bool), CloneModule, AddModule, RemoveModule, FetchModule, TipModule, Rules(RuleKind), Hook(bool), CreateSample, EnableSample
+    Lfs(LfsCommand)
+    Configure(ConfigKey)
+    Maintenance(MaintKind)
+    Bisect, Good, Bad, Skip, EndBisect, Reword, Squash, Earlier, Land, Restack, ReplayStack, RollbackStack, Agent, Switch, SetAsideSwitch, SwitchRemote, CreateSwitch, Rename, DeleteBranch, ForceDeleteBranch, DeleteTag, Link, Unlink, PruneWorktrees
+    Save, ApplyStash, Pop, Drop, StashBranch, RestoreDroppedStash
+    DiscardFile, DiscardAll
+    Merge, FastForward, Rebase, Pick, Revert, SoftReset, MixedReset, HardReset, Uncommit
+    ContinueMerge, AbortMerge, ContinueRebase, AbortRebase, AmendStep, EditTodo, ContinuePick, AbortPick, ContinueRevert, AbortRevert
+    Ours, Theirs, Resolved
+    Connect, AddRemote, SetRemoteUrl, RemoveRemote, SetUpstream, Track, PublishTag, DeleteRemote, Fetch, Pull, Push
+}
+
+@derive(Copy, Eq) pub enum Options {
+    Default, Fetch { prune: bool }, Push { force_with_lease: bool }, Pull { strategy: PullStrategy }, Stash { untracked: bool, keep_index: bool }
+    Merge { no_ff: bool, squash: bool, no_commit: bool }, NoCommit
+}
+// Pin both the position passed to Git and the parent shown in the UI.
+@derive(Eq) pub struct Mainline { number: u64, id: str }
+pub const PICK_LIMIT: u64 = 20
+@derive(Eq) pub struct PickResult {
+    sources: Vec<PickSource>, destination: Vec<PickSource> = [], conflicts: Vec<str> = [], patch_bytes: u64
+}
+@derive(Eq) pub struct PickSource { id: str, parent: str, subject: str }
+@derive(Eq) pub struct Request { op: Operation, cleanup: Option<FlowCleanup> = .None, lfs: LfsEvidence = LfsEvidence {}, module: Option<ModuleInput> = .None, sync: Option<SyncTarget> = .None, picks: Vec<PickSource> = [], todo_stamp: str = "", join_message: str = "", mainline: Option<Mainline> = .None, reference: str = "", steps: Vec<ReplayStep> = [], options: Options = .Default, value: str = "", id: str = "" }
+
+pub fn Operation.title(op: Operation) -> str {
+    match op {
+        .Rules(.Ignore) => "Save .gitignore"
+        .Rules(.Track) => "Track with LFS"
+        .Rules(.Untrack) => "Untrack from LFS"
+        .CreateSample => "Create sample"
+        .EnableSample => "Enable sample"
+        .Hook(enable) => if enable { "Enable hook" } else { "Disable hook" }
+        .AddModule => "Add submodule"
+        .CloneModule => "Clone submodule"
+        .FetchModule => "Fetch branch"
+        .TipModule => "Use fetched commit"
+        .RemoveModule => "Remove submodule"
+        .InitModule => "Initialize submodule"
+        .UpdateModule => "Update checkout"
+        .SyncModule(false) => "Sync registered URL"
+        .SyncModule(true) => "Sync checkout origin"
+        .Lfs(k) => k.title()
+        .Configure(k) => "Set ${k.title()} locally"
+        .Maintenance(k) => k.title()
+        .Bisect => "Start bisect from good commit"
+        .Good => "Mark current good"
+        .Bad => "Mark current bad"
+        .Skip => "Skip bisect step"
+        .EndBisect => "End bisect"
+        .Reword => "Edit commit title"
+        .Squash => "Squash into previous commit"
+        .Earlier => "Move before previous commit"
+        .Land => "Land locally"
+        .ReplayStack => "Restack descendants"
+        .RollbackStack => "Undo restack"
+        .Restack => "Restack branch"
+        .Agent => "Create agent checkout"
+        .Switch => "Switch branch"
+        .SetAsideSwitch => "Set aside edits and switch"
+        .SwitchRemote => "Checkout remote branch"
+        .CreateSwitch => "Create and switch"
+        .Rename => "Rename current branch"
+        .DeleteBranch => "Delete merged branch"
+        .ForceDeleteBranch => "Force delete branch"
+        .DeleteTag => "Delete local tag"
+        .Link => "Add detached worktree"
+        .Unlink => "Remove clean worktree"
+        .PruneWorktrees => "Prune stale worktrees"
+        .Save => "Stash changes"
+        .ApplyStash => "Apply stash"
+        .Pop => "Pop stash"
+        .Drop => "Drop stash"
+        .StashBranch => "Create branch from stash"
+        .RestoreDroppedStash => "Restore dropped stash"
+        .DiscardFile => "Discard file changes"
+        .DiscardAll => "Discard all changes"
+        .Merge => "Merge commit"
+        .FastForward => "Fast-forward"
+        .Rebase => "Rebase onto commit"
+        .Pick => "Cherry-pick"
+        .Revert => "Revert commit"
+        .SoftReset => "Reset and keep staged"
+        .MixedReset => "Reset and unstage"
+        .HardReset => "Hard reset (discard edits)"
+        .Uncommit => "Uncommit HEAD"
+        .ContinueMerge => "Finish merge"
+        .AbortMerge => "Abort merge"
+        .AmendStep => "Amend replayed commit"
+        .EditTodo => "Edit remaining commits"
+        .ContinueRebase => "Continue rebase"
+        .AbortRebase => "Abort rebase"
+        .ContinuePick => "Continue cherry-pick"
+        .AbortPick => "Abort cherry-pick"
+        .ContinueRevert => "Continue revert"
+        .AbortRevert => "Abort revert"
+        .Ours => "Use ours"
+        .Theirs => "Use theirs"
+        .Resolved => "Stage resolution"
+        .Connect => "Connect origin"
+        .AddRemote => "Add remote"
+        .SetRemoteUrl => "Update remote URL"
+        .RemoveRemote => "Remove remote"
+        .SetUpstream => "Set upstream branch"
+        .Track => "Track remote branch"
+        .PublishTag => "Publish tag"
+        .DeleteRemote => "Delete remote branch"
+        .Fetch => "Fetch remote"
+        .Pull => "Pull"
+        .Push => "Push current branch"
+    }
+}
+
+pub fn Operation.hint(op: Operation) -> str {
+    match op {
+        .Configure(k) => k.hint()
+        .Reword | .AmendStep => "New commit title"
+        .Switch | .SetAsideSwitch | .DeleteBranch | .ForceDeleteBranch => "Local branch"
+        .SwitchRemote => "Remote branch · origin/topic"
+        .CreateSwitch | .Rename | .StashBranch => "New branch name"
+        .DeleteTag => "Local tag"
+        .Agent => "New directory for the isolated agent branch"
+        .Link => "Absolute path to a new folder"
+        .Unlink => "Absolute path to a linked checkout"
+        .Save => "Stash message"
+        .Connect | .SetRemoteUrl => "Credential-free HTTPS, SSH or local path"
+        .AddRemote => "Remote name and URL · upstream https://..."
+        .RemoveRemote => "Remote name"
+        .SetUpstream | .Track | .DeleteRemote => "Remote and branch · origin/topic"
+        .PublishTag => "Remote and local tag · origin/v1.0"
+        .Fetch | .Pull | .Push => "Remote name"
+        _ => ""
+    }
+}
+
+pub fn Operation.marker(op: Operation) -> str {
+    match op {
+        .Good | .Bad | .Skip | .EndBisect => "BISECT_START"
+        .ContinueMerge | .AbortMerge => "MERGE_HEAD"
+        .ContinueRebase | .AbortRebase | .AmendStep | .EditTodo => "rebase-merge"
+        .ContinuePick | .AbortPick => "CHERRY_PICK_HEAD"
+        .ContinueRevert | .AbortRevert => "REVERT_HEAD"
+        _ => ""
+    }
+}
+pub fn Operation.resolving(op: Operation) -> bool { op == .Ours || op == .Theirs || op == .Resolved }
+pub fn Operation.network(op: Operation) -> bool { op == .Connect || op == .AddRemote || op == .SetRemoteUrl || op == .RemoveRemote || op == .SetUpstream || op == .Fetch || op == .Pull || op == .Push || op == .PublishTag || op == .DeleteRemote || op == .Track }
+pub fn Operation.selected(op: Operation) -> bool {
+    match op { .Bisect | .Reword | .Squash | .Earlier | .Merge | .FastForward | .Rebase | .Pick | .Revert | .MixedReset | .SoftReset | .HardReset | .CreateSwitch | .Link | .Agent => true, _ => false }
+}
+
+pub fn Operation.rewrites(op: Operation) -> bool { op == .Reword || op == .Squash || op == .Earlier }

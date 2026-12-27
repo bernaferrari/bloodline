@@ -1,0 +1,108 @@
+namespace lizard
+
+priv fn lfs_size(n: u64) -> str {
+    if n<1024 { return "$n B" }
+    let unit = if n<1048576 { 1024u64 } else if n<1073741824 { 1048576u64 } else { 1073741824u64 }
+    let suffix = if unit==1024 { "KiB" } else if unit==1048576 { "MiB" } else { "GiB" }
+    "${n/unit}.${(n%unit)*10/unit} $suffix"
+}
+
+priv fn cache_status(mut v: ui.View<Msg>, state: lizard.core.CacheState) {
+    match state {
+        .Cached => badge(mut v,"status","Cached",GREEN)
+        .Invalid => badge(mut v,"status","Wrong size",RED)
+        .Missing => badge(mut v,"status","Unavailable",GOLD)
+    }
+}
+
+priv fn lfs_detail(a: App,mut v: ui.View<Msg>,item: lizard.core.LfsItem) {
+    v.scroll("object",ui.Box { h: .Fill,pad: ui.Insets.all(18.0),gap: 14.0 }) { mut v =>
+        v.row("headline",ui.Box { align: .Center,gap: 9.0 }) { mut v =>
+            headline(mut v,"LFS object")
+            cache_status(mut v,item.state)
+            v.space()
+            quiet(mut v,"back","Back",.Cancel)
+        }
+        rule(mut v,"start",false)
+        if !a.read_only { quiet(mut v,"sync","Transfers and locks…",.Lfs(.Sync)) }
+        txt(mut v,"name","Indexed path",12.0,DIM)
+        v.text_box("path",lizard.core.display(item.path),.Fill,.Hug,font(mut v,13.0,INK,ui.FACE_MEDIUM))
+        txt(mut v,"size","${item.size} bytes",13.0,SOFT)
+        v.row("object",ui.Box { align: .Center }) { mut v =>
+            txt(mut v,"key","SHA-256",12.0,DIM)
+            v.space()
+            quiet(mut v,"copy","Copy ID",.Lfs(.Copy))
+        }
+        mono(mut v,"first",item.oid[0..32],12.0,ACCENT)
+        mono(mut v,"second",item.oid[32..64],12.0,ACCENT)
+        rule(mut v,"end",false)
+        let note = if item.state==.Missing { "No safe local copy in this repository’s default LFS cache. Bloodline stays offline." }
+            else if item.state==.Invalid { "The cached file has a different size from the pointer. Export is disabled." }
+            else if a.read_only { "Open a writable window to export a copy." }
+            else if item.size>lizard.core.LFS_EXPORT_LIMIT { "This file exceeds the 64 MiB export limit." }
+            else { "Export only files you trust. Bloodline checks the pointer, size and SHA-256 before creating a new file outside this checkout." }
+        v.text_box("explain",note,.Fill,.Hug,font(mut v,13.0,SOFT,ui.FACE_REGULAR))
+        if !a.read_only && item.state==.Cached && item.size<=lizard.core.LFS_EXPORT_LIMIT {
+            button(mut v,"save",if a.writing { "Verifying…" } else { "Export copy…" },.Lfs(.Export),true)
+        }
+    }
+}
+
+priv fn lfs_panel(a: App,mut v: ui.View<Msg>,w: f32,inv: lizard.core.LfsInventory) {
+    let panel = a.lfs
+    if panel.sync { lfs_remote_panel(a,mut v,w,inv); return }
+    if panel.selected is .Some(i) && i<inv.items.len() { lfs_detail(a,mut v,inv.items[i]); return }
+    let n = panel.visible.len()
+    v.col("lfs-head",ui.Box { h: .Fixed(133.0),pad: ui.Insets.xy(15.0,11.0),gap: 9.0 }) { mut v =>
+        v.row("title",ui.Box { align: .Center,gap: 6.0 }) { mut v =>
+            headline(mut v,"Git LFS")
+            v.space()
+            if !a.read_only { quiet(mut v,"sync","Sync…",.Lfs(.Sync)) }
+            quiet(mut v,"refresh","Refresh",.Lfs(.Refresh))
+            quiet(mut v,"back","Back",.Cancel)
+        }
+        input(mut v,"filter","Find a path or SHA-256",panel.query,BG) { move text => .Lfs(.Query(move text)) }
+        v.row("counts",ui.Box { align: .Center,gap: 8.0 }) { mut v =>
+            txt(mut v,"total","${inv.cached} of ${inv.items.len()} cached",12.0,SOFT)
+            v.space()
+            button(mut v,"issues",if panel.unavailable { "Show all" } else { "Unavailable" },.Lfs(.Unavailable),panel.unavailable)
+        }
+    }
+    rule(mut v,"top",false)
+    let h = a.body_height(v.height())-176.0
+    let at = visible(n,panel.offset,h,56.0)
+    if n==0 {
+        v.col("empty",ui.Box { h: .Fill,pad: ui.Insets.all(16.0) }) { mut v =>
+            let msg = if inv.items.is_empty() { "No standard LFS pointers in the index." }
+                else if panel.unavailable && panel.query=="" { "Every listed file has a local copy." } else { "No matching files." }
+            v.text_box("message",msg,.Fill,.Hug,font(mut v,13.0,SOFT,ui.FACE_REGULAR))
+        }
+    } else {
+        v.list("pointers",ui.Box { h: .Fill },at) { mut v =>
+            for pos in at.first..at.end {
+                let idx = panel.visible[pos]
+                let item = inv.items[idx]
+                v.row_ix(pos,ui.Box { h: .Fixed(56.0),gap: 8.0,pad: ui.Insets.xy(15.0,0.0),align: .Center,style: clickable(mut v,false,6.0) }) { mut v =>
+                    v.on_click(.Lfs(.Select(idx)))
+                    v.col("labels",ui.Box { w: .Fill,gap: 5.0 }) { mut v =>
+                        txt(mut v,"path",fit(mut v,item.path,w-146.0,13.0,ui.FACE_MEDIUM),13.0,INK)
+                        v.row("meta",ui.Box { gap: 10.0,align: .Center }) { mut v =>
+                            mono(mut v,"id",item.oid[0..10],11.5,ACCENT)
+                            txt(mut v,"size",lfs_size(item.size),11.5,SOFT)
+                        }
+                    }
+                    cache_status(mut v,item.state)
+                    chevron(mut v,"open",false)
+                }
+                v.describe(0,"Inspect ${lizard.core.display(item.path)} · ${item.size} bytes")
+            }
+        }
+        wheel(mut v,.Lfs,panel.offset,n.to_f32()*56.0-h)
+    }
+    rule(mut v,"end",false)
+    v.row("scope",ui.Box { h: .Fixed(41.0),pad: ui.Insets.xy(15.0,0.0),align: .Center }) { mut v =>
+        txt(mut v,"count",if inv.incomplete { "First 5,000 pointers only" } else { "$n shown  ·  Index" },12.0,SOFT)
+        v.space()
+        badge(mut v,"offline","Offline",ACCENT)
+    }
+}

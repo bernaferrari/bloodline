@@ -1,0 +1,308 @@
+namespace lizard
+
+@derive(Eq,Copy) pub enum Orbit {
+    Enter, Exit, Inspect, Pick(u64), Step(bool), Jump(bool), Turn(i64,i64), Grip, Drag(f32,f32,f32), Release(u64), CancelDrag, Zoom(f32), Reset, Trace, Parent(u64), MoreParents, ReturnToChild, Highlight, Faces, Flow, Replay, Pause, Speed, Scrub(f32)
+}
+
+@derive(Eq,Copy) pub enum Spotlight { None, Parents, Author }
+
+@derive(Copy,Eq) pub struct OrbitStop { row:u64, first:u64 }
+
+pub struct Observatory {
+    open: bool = false, first: u64 = 0, focus: u64 = 0
+    camera: lizard.core.Camera = lizard.core.Camera {}
+    grip: lizard.core.Camera = lizard.core.Camera {}
+    faces: Option<bool> = .None, system_reduced: bool = false
+    spotlight: Spotlight = .None, flowing: bool = true, phase: f32 = 0.0
+    parents: Vec<Option<u64>> = [], trail: Vec<OrbitStop> = [], parent_page: u64 = 0
+    seeking: bool = false
+    measured: u64 = std.u64.MAX
+    dragging: bool = false, last_y: f32 = 0.0
+    playing: bool = false, paused: bool = false, reduced: bool = false
+    elapsed: f32 = 0.0, speed: f32 = 1.0, count: u64 = 0, merges: u64 = 0
+    registered: bool = false, glass: bool = false
+}
+
+priv fn Observatory.seek(mut o: Observatory, row: u64, count: u64) {
+    o.focus = std.num.min(row,count.saturating_sub(1))
+    if o.focus < o.first || o.focus >= o.first+lizard.core.SPAN {
+        o.first = std.num.min(o.focus.saturating_sub(lizard.core.SPAN/2), count.saturating_sub(lizard.core.SPAN))
+    }
+}
+priv fn turn(camera: lizard.core.Camera, dx: f32, dy: f32) -> lizard.core.Camera {
+    lizard.core.Camera { yaw: camera.yaw+dx,
+        pitch: std.num.clamp(camera.pitch+dy,-1.12f32,1.12f32), zoom: camera.zoom }
+}
+
+pub fn Observatory.merge_at(o: Observatory, index: u64) -> bool {
+    index < o.count && (o.merges & (1u64 << index)) != 0
+}
+
+priv fn Observatory.beat(o: Observatory) -> f32 {
+    if o.merge_at(o.focus-o.first) { 1.26f32 } else if o.focus == o.first { 1.04f32 } else { 0.74f32 }
+}
+
+pub fn Observatory.progress(o: Observatory) -> f32 {
+    if !o.playing || o.reduced || o.seeking { 1.0f32 } else { std.num.min(1.0f32,o.elapsed/o.beat()) }
+}
+
+// One clock for the rail, camera, paths and orbs. The playhead crosses
+// each tick halfway through its beat. Leave the last third still.
+priv fn ramp(t: f32, start: f32, end: f32) -> f32 {
+    let x = std.num.clamp((t-start)/(end-start),0.0f32,1.0f32)
+    x*x*(3.0-2.0*x)
+}
+
+pub fn Observatory.travel(o: Observatory,row: u64) -> f32 {
+    if !o.playing || row!=o.focus { return 1.0 }
+    ramp(o.progress(),0.0,0.5)
+}
+
+pub fn Observatory.reveal(o: Observatory,row: u64) -> f32 {
+    if !o.playing || row!=o.focus { return 1.0 }
+    // The oldest commit starts the sequence without an incoming path.
+    if row+1==o.first+o.count { return ramp(o.progress(),0.0,0.13) }
+    ramp(o.progress(),0.37,0.5)
+}
+
+pub fn Observatory.glint(o: Observatory,g: lizard.core.Lineage) -> f32 {
+    if !o.playing || o.reduced || o.seeking || !o.merge_at(o.focus-o.first) { return 0.0 }
+    let t = o.progress()
+    if t<=0.44 || t>=0.64 { return 0.0 }
+    // A filtered merge with one visible parent looks like an ordinary step.
+    let paths = 0u64
+    for edge in g.links {
+        if edge.child+o.first==o.focus && edge.parent>edge.child { paths+=1 }
+    }
+    if paths<2 { return 0.0 }
+    ramp(t,0.44,0.5)*(1.0-ramp(t,0.5,0.64))
+}
+
+priv fn App.start_replay(mut a: App) {
+    a.sky.count = std.num.min(lizard.core.SPAN,a.rows.len()-a.sky.first)
+    a.sky.merges = 0
+    for i in 0..a.sky.count {
+        if a.repo.commits[a.rows[a.sky.first+i]].parents.len()>1 { a.sky.merges |= 1u64 << i }
+    }
+    a.sky.seeking = false
+    a.sky.playing = true
+    a.sky.paused = false
+    a.sky.spotlight = .None
+    a.sky.elapsed = 0.0
+    a.sky.focus = a.sky.first+a.sky.count-1
+}
+
+// Resolve all parents together on selection changes. A missing parent keeps
+// its Git position so "second parent" never silently turns into "first".
+priv fn App.orbit_parents(mut a: App) {
+    let o = a.sky
+    let commit = a.repo.commits[a.rows[o.focus]]
+    let remaining: Map<str,u64> = Map.new()
+    let slots: Vec<Option<u64>> = []
+    for i in 0..commit.parents.len() {
+        remaining.insert(commit.parents[i].clone(),i)
+        slots.push(.None)
+    }
+    let needed = slots.len()
+    // Search the current page first, then the rest of the loaded result.
+    for k in 0..a.rows.len() {
+        if needed==0 { break }
+        let row = (o.focus+1+k)%a.rows.len()
+        if remaining.lookup(a.repo.commits[a.rows[row]].id) is .Some(i) && slots[i].is_none() {
+            slots[i] = .Some(row)
+            needed -= 1
+        }
+    }
+    a.sky.parents = move slots
+    a.sky.parent_page = 0
+}
+
+priv fn Observatory.frame_step(mut o: Observatory, older: bool) {
+    let target = if older { std.num.min(o.focus+1,o.first+o.count-1) } else { std.num.max(o.first,o.focus.saturating_sub(1)) }
+    o.focus = target
+    o.paused = true
+    o.seeking = true
+    o.elapsed = o.beat()
+}
+
+pub fn App.orbit(mut a: App, op: Orbit) {
+    if op == .Enter {
+        if !a.overview() || a.home || a.rows.is_empty() { return }
+        a.sky.open = true
+        a.sky.trail.clear()
+        a.sky.parents.clear()
+        a.sky.reduced = a.sky.system_reduced || a.workspace.preferences.reduce_motion
+        a.sky.first = 0
+        a.sky.measured = std.u64.MAX
+        a.sizes = []
+        a.sky.seek(a.selected,a.rows.len())
+        a.sky.dragging = false
+        a.sky.camera = lizard.core.Camera {}
+        a.sky.spotlight = .None
+        a.sky.playing = false
+        return
+    }
+    if !a.sky.open { return }
+    if a.sky.playing && op is .Step(older) { a.sky.frame_step(older); return }
+    let before = a.sky.focus
+    let tracing = a.sky.spotlight==.Parents
+    if tracing && op is .Pick(target) {
+        for i in 0..a.sky.parents.len() {
+            if a.sky.parents[i]==.Some(target) { a.orbit(.Parent(i)); return }
+        }
+    }
+    if op is .Pick(_) || op is .Step(_) || op is .Jump(_) || op == .Trace || op == .Highlight {
+        a.sky.playing = false
+        a.sky.trail.clear()
+    }
+    match op {
+        .Enter => {}
+        .Exit => a.sky.open = false
+        .Inspect => {
+            a.sky.open = false
+            if a.sky.focus >= a.rows.len() { return }
+            a.act(.Select(a.sky.focus))
+            a.offset = std.num.max(0i64,(a.selected.to_f32()*a.row_height()-a.list_height(a.height)*0.45).to_i64())
+        }
+        .Pick(i) => a.sky.seek(i,a.rows.len())
+        .Step(older) => a.sky.seek(if older { a.sky.focus+1 } else { a.sky.focus.saturating_sub(1) },a.rows.len())
+        .Jump(older) => a.sky.seek(if older { a.sky.focus+lizard.core.SPAN } else { a.sky.focus.saturating_sub(lizard.core.SPAN) },a.rows.len())
+        .Grip => { a.sky.grip = a.sky.camera; a.sky.dragging = false; a.sky.last_y = 0.0 }
+        .Drag(x,y,span) => {
+            if !a.sky.dragging && x*x+y*y < 16.0 { return }
+            a.sky.dragging = true
+            let rate = 3.141593/(std.num.max(600.0f32,span)*std.f32.sqrt(a.sky.grip.zoom))
+            let base = a.sky.grip
+            base.pitch = a.sky.camera.pitch
+            a.sky.camera = turn(base,x*rate,(y-a.sky.last_y)*rate)
+            a.sky.last_y = y
+        }
+        .Release(row) => {
+            if !a.sky.dragging && row < a.rows.len() { a.orbit(.Pick(row)) }
+            a.sky.dragging = false
+        }
+        .CancelDrag => { a.sky.camera = a.sky.grip; a.sky.dragging = false }
+        .Turn(x,y) => a.sky.camera = turn(a.sky.camera,x.to_f32()*0.004,y.to_f32()*0.004)
+        .Zoom(delta) => a.sky.camera.zoom = std.num.clamp(a.sky.camera.zoom-delta*0.002,0.50f32,2.6f32)
+        .Reset => a.sky.camera = lizard.core.Camera {}
+        .Parent(index) => {
+            if !tracing || index>=a.sky.parents.len() { return }
+            let row = a.sky.parents[index] ?? return
+            if row==before || row>=a.rows.len() { return }
+            if a.sky.trail.len()==128 { let _ = a.sky.trail.remove(0) ?? return }
+            a.sky.trail.push(OrbitStop { row:before,first:a.sky.first })
+            a.sky.seek(row,a.rows.len())
+        }
+        .MoreParents => if tracing && a.sky.parents.len()>2 {
+            let next = a.sky.parent_page+2
+            a.sky.parent_page = if next>=a.sky.parents.len() { 0u64 } else { next }
+        }
+        .ReturnToChild => if tracing {
+            let stop = a.sky.trail.pop() ?? return
+            if stop.row>=a.rows.len() { return }
+            a.sky.first = stop.first
+            a.sky.seek(stop.row,a.rows.len())
+        }
+        .Trace => a.sky.spotlight = if a.sky.spotlight == .Parents { .None } else { .Parents }
+        .Highlight => a.sky.spotlight = if a.sky.spotlight == .Author { .None } else { .Author }
+        .Faces => a.sky.faces = .Some(!a.show_faces())
+        .Flow => if !a.sky.reduced { a.sky.flowing = !a.sky.flowing }
+        .Replay => if a.sky.playing { a.sky.playing = false } else { a.start_replay() }
+        .Pause => if a.sky.playing { a.sky.paused = !a.sky.paused } else { a.start_replay() }
+        .Speed => a.sky.speed = if a.sky.speed == 1.0 { 2.0f32 } else if a.sky.speed == 2.0 { 0.5f32 } else { 1.0f32 }
+        .Scrub(position) => if a.sky.playing {
+            let at = std.num.clamp(position,0.0f32,0.99999f32)*a.sky.count.to_f32()
+            a.sky.focus = a.sky.first+a.sky.count-1-at.to_u64()
+            a.sky.elapsed = (at-at.to_u64().to_f32())*a.sky.beat()
+            a.sky.seeking = true
+            a.sky.paused = true
+        }
+    }
+    if a.sky.spotlight==.Parents && (!tracing || before!=a.sky.focus) { a.orbit_parents() }
+    if tracing && a.sky.spotlight!=.Parents { a.sky.parents.clear(); a.sky.trail.clear() }
+}
+
+// Keep row indices relative to the visible slice, just like Lineage.
+// Only fall back to matching display names when both addresses are absent.
+pub fn App.by_author(a: App) -> Vec<u64> {
+    let o = a.sky
+    let target = a.repo.commits[a.rows[o.focus]]
+    let email = std.text.lower(target.email)
+    let found: Vec<u64> = []
+    for row in o.first..std.num.min(o.first+lizard.core.SPAN,a.rows.len()) {
+        let c = a.repo.commits[a.rows[row]]
+        if row == o.focus || (email != "" && std.text.lower(c.email) == email) ||
+           (email == "" && c.email == "" && c.author != "" && c.author == target.author) {
+            found.push(row-o.first)
+        }
+    }
+    move found
+}
+
+pub fn App.show_faces(a: App) -> bool { a.sky.faces ?? a.workspace.preferences.graph_avatars }
+
+pub fn Observatory.moving(o: Observatory) -> bool { o.open && (if o.playing { !o.paused } else { o.glass && o.flowing && !o.reduced }) }
+
+// Use elapsed time instead of frame count. Stop at the newest commit in
+// this window, leaving the user in control of selection and inspection.
+pub fn Observatory.advance(mut o: Observatory, dt: f32) {
+    if !o.open || (o.playing && o.paused) { return }
+    if !o.playing && o.flowing && o.glass && !o.reduced {
+        o.phase += dt
+        if o.phase >= 8.0 { o.phase -= 8.0 }
+    }
+    if !o.playing { return }
+    o.elapsed += dt*o.speed
+    while o.playing && o.elapsed >= o.beat() {
+        o.elapsed -= o.beat()
+        o.seeking = false
+        if o.focus == o.first { o.playing = false }
+        else { o.focus -= 1 }
+    }
+}
+
+priv fn sky_keys(mut v: ui.View<Msg>) {
+    let none = ui.Mods {}
+    v.key(.Escape,none,.Orbit(.Exit))
+    v.key(.Char { ch: 'r' },none,.Orbit(.Replay))
+    v.key(.Char { ch: 'h' },none,.Orbit(.Highlight))
+    v.key(.Char { ch: 'a' },none,.Orbit(.Faces))
+    v.key(.Space,none,.Orbit(.Pause))
+    v.key(.Enter,none,.Orbit(.Inspect))
+    v.key(.Left,none,.Orbit(.Step(true)))
+    v.key(.Right,none,.Orbit(.Step(false)))
+    v.key(.PageDown,none,.Orbit(.Jump(true)))
+    v.key(.PageUp,none,.Orbit(.Jump(false)))
+    v.key(.Up,none,.Orbit(.Turn(0,-36)))
+    v.key(.Down,none,.Orbit(.Turn(0,36)))
+    v.key(.Left,ui.Mods { shift: true },.Orbit(.Turn(-42,0)))
+    v.key(.Right,ui.Mods { shift: true },.Orbit(.Turn(42,0)))
+    v.key(.Char { ch: '0' },none,.Orbit(.Reset))
+    v.key(.Char { ch: '=' },none,.Orbit(.Zoom(-80.0)))
+    v.key(.Char { ch: '-' },none,.Orbit(.Zoom(80.0)))
+    v.key(.Char { ch: 't' },none,.Orbit(.Trace))
+    v.key(.Char { ch: 'b' },none,.Orbit(.ReturnToChild))
+    for i in 0..9u64 { v.key(.Char { ch:'1'+i.to_u32() },none,.Orbit(.Parent(i))) }
+}
+
+
+pub fn App.measure_visible(mut a: App) {
+    if !a.sky.open || a.sky.measured == a.sky.first || a.pending.is_some() || a.busy { return }
+    let ids: Vec<str> = []
+    for i in a.sky.first..std.num.min(a.rows.len(),a.sky.first+lizard.core.SPAN) {
+        ids.push(a.repo.commits[a.rows[i]].id.clone())
+    }
+    a.sky.measured = a.sky.first
+    a.pending = .Some(Job { ticket: a.ticket,task: .Impact { root: a.repo.root.clone(),first: a.sky.first,ids } })
+}
+
+// Move a zoomed replay with the advancing tip instead of teleporting
+// the entire graph between two commits. No extra pan in reduced motion.
+pub fn Observatory.anchor(o: Observatory, g: lizard.core.Lineage) -> (f32,f32) {
+    let index = o.focus-o.first
+    let next = g.nodes[index]
+    if !o.playing || o.reduced || index+1>=g.nodes.len() { return (next.x,next.y) }
+    let prev = g.nodes[index+1]
+    let eased = o.travel(o.focus)
+    (prev.x+(next.x-prev.x)*eased,prev.y+(next.y-prev.y)*eased)
+}

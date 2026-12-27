@@ -1,0 +1,19 @@
+namespace lizard.core
+
+// A fetch refspec may rename a branch. Keep both the local tracking
+// ref for reads and the server-side destination for push leases.
+@derive(Eq) pub struct SyncTarget { tracking: str = "", destination: str = "", configured: bool = false }
+
+pub struct Exchange {
+    route: SyncTarget = SyncTarget {}
+    remote: str, branch: str, head: str, tip: str = "", base: str = "", checked_out: bool = true
+    ahead: u64 = 0, behind: u64 = 0
+    incoming: Vec<Commit> = [], outgoing: Vec<Commit> = []
+}
+
+@derive(Eq) pub struct Advertisement { name: str, id: str, local: str, known: str, tag: bool }
+@derive(Eq) pub struct Server {
+    route: SyncTarget = SyncTarget {}
+    remote: str, branch: str, head: str, endpoint: str
+    checked: bool = false, current: str = "", count: u64 = 0, refs: Vec<Advertisement> = []
+}

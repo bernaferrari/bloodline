@@ -1,0 +1,126 @@
+namespace lizard
+
+priv fn assist_sheet(a: App, mut v: ui.View<Msg>, w: f32) {
+    match a.assist.stage {
+        .Setup => assist_setup(a,mut v,w)
+        .Brief => assist_brief(a,mut v,w)
+        .Answer => assist_answer(a,mut v,w)
+    }
+}
+
+priv fn note(mut v: ui.View<Msg>, key: str, text: str, ink: u32) { v.text_box(key,text,.Fill,.Hug,font(mut v,12.5,ink,ui.FACE_REGULAR)) }
+
+priv fn assist_setup(a: App, mut v: ui.View<Msg>, w: f32) {
+    let p = a.assist
+    let shaped = lizard.core.provider(p.local,p.address,p.model)
+    let kept = !p.local && a.workspace.provider.keyed != "" && a.workspace.provider.keyed == shaped.host()
+    v.key(.Enter,ui.Mods {},.Assist(.Allow))
+    sheet_head(a,mut v,"AI provider") { mut _v => }
+    v.col("body",ui.Box { h: .Fill,gap: 9.0,pad: ui.Insets.all(20.0) }) { mut v =>
+        v.row("kind",ui.Box { h: .Fixed(32.0),gap: 7.0 }) { mut v =>
+            toggle(mut v,"hosted",a.translate("Hosted"),.Assist(.Kind(false)),!p.local)
+            toggle(mut v,"local",a.translate("On your own server"),.Assist(.Kind(true)),p.local)
+        }
+        note(mut v,"about",a.translate(if p.local { "Uses the Ollama interface. Plain http works only for this computer." } else { "Any service with the OpenAI chat interface over https." }),DIM)
+        txt(mut v,"address-label",a.translate("Address"),12.5,SOFT)
+        input(mut v,"address",if p.local { "http://localhost:11434" } else { "https://api.example.com" },p.address,BG) { move text => .Assist(.Address(move text)) }
+        txt(mut v,"model-label",a.translate("Model"),12.5,SOFT)
+        input(mut v,"model",a.translate("Name of the model"),p.model,BG) { move text => .Assist(.Model(move text)) }
+        if !p.local {
+            v.row("key-head",ui.Box { h: .Fixed(24.0),align: .Center,gap: 8.0 }) { mut v =>
+                txt(mut v,"label",a.translate("API key"),12.5,SOFT)
+                v.space()
+                if p.key != "" { txt(mut v,"count","${p.key.len()} ${a.translate("characters, hidden")}",12.0,DIM) }
+                else if kept { txt(mut v,"saved",a.translate("Saved in the system credential store"),12.0,GREEN); quiet(mut v,"forget",a.translate("Remove"),.Assist(.Forget)); v.describe(0,a.translate("Remove the saved API key")) }
+            }
+            // The text has the color of its field, so a key is never on screen.
+            let hidden = v.style(ui.Style { radius: 8.0,bg: .Some(color(BG)),border: .Some(color(LINE)),hover_border: .Some(color(BUTTON_HOVER)),border_w: 1.0,
+                color: .Some(color(if p.key == "" { DIM } else { BG })),caret_ink: .Some(color(ACCENT)),font: ui.Font.sized(13.0,ui.FACE_REGULAR),pad: ui.Insets.xy(10.0,5.0) })
+            v.field("key",a.translate(if kept { "Paste a new key to replace it" } else { "Paste the key" }),p.key,ui.FieldSpec { w: .Fill,h: .Fixed(32.0),style: hidden }) { move text => .Assist(.Key(move text)) }
+        }
+        note(mut v,"promise",a.translate("Nothing is sent until you press Send. You see the exact text first."),SOFT)
+        v.row("actions",ui.Box { h: .Fixed(38.0),align: .Center,justify: .End }) { mut v => button(mut v,"allow",a.translate("Allow this address"),.Assist(.Allow),true) }
+    }
+    sheet_foot(a,mut v,w,if a.locked { "Saving the key…" } else { "↵   Allow      Esc   Close" })
+}
+
+priv fn assist_brief(a: App, mut v: ui.View<Msg>, w: f32) {
+    let p = a.workspace.provider
+    let short = p.host()
+    if a.assist.brief.is_some() && !a.assist.asking { v.key(.Enter,ui.Mods {},.Assist(.Send)) }
+    sheet_head(a,mut v,if a.writes_message() { "Suggest a commit message" } else { "Review with AI" }) { mut v => if !a.assist.asking { quiet(mut v,"provider",a.translate("Provider…"),.Assist(.Setup)) } }
+    v.col("body",ui.Box { h: .Fill,gap: 12.0,pad: ui.Insets.all(20.0) }) { mut v =>
+        let .Some(b) = a.assist.brief else {
+            txt(mut v,"wait",a.translate(if a.sheet_problem == "" { "Reading the changes…" } else { "Nothing was sent." }),13.0,SOFT)
+            return
+        }
+        v.row("to",ui.Box { h: .Fixed(22.0),align: .Center,gap: 8.0 }) { mut v =>
+            icon(mut v,"icon","arrow.up.right",12.0,ACCENT)
+            txt(mut v,"host",fit(mut v,short,w*0.4,13.5,ui.FACE_MEDIUM),13.5,INK)
+            txt(mut v,"model",fit(mut v,p.model,w*0.3,12.5,ui.FACE_MEDIUM),12.5,SOFT)
+            v.space()
+            txt(mut v,"size","${b.files} ${a.translate(if b.files == 1 { "file" } else { "files" })} · ${grouped_number(b.text.len(),a.workspace.preferences.portuguese)} ${a.translate("characters")}",12.0,SOFT)
+        }
+        if b.hidden > 0 || b.held > 0 || b.cut {
+            v.row("care",ui.Box { h: .Fixed(22.0),align: .Center,gap: 7.0 }) { mut v =>
+                if b.hidden > 0 { badge(mut v,"hidden","${b.hidden} ${a.translate("private values hidden")}",GREEN) }
+                if b.held > 0 { badge(mut v,"held","${b.held} ${a.translate("files left out")}",GREEN) }
+                if b.cut { badge(mut v,"cut",a.translate("Only the first part fits"),GOLD) }
+            }
+        }
+        v.scroll("text",ui.Box { h: .Fill,style: v.style(ui.Style { bg: .Some(color(BG)),radius: 8.0,clip_children: true }),pad: ui.Insets.all(12.0) }) { mut v =>
+            v.text_box("exact",plain_lines(b.text,40000),.Fill,.Hug,font(mut v,11.5,SOFT,ui.FACE_MONO))
+        }
+        v.row("actions",ui.Box { h: .Fixed(38.0),align: .Center,gap: 8.0 }) { mut v =>
+            if a.assist.asking { txt(mut v,"asking",a.translate("Waiting for the answer…    Esc to stop"),13.0,ACCENT); return }
+            txt(mut v,"note",a.translate("This is everything that will be sent."),12.5,DIM)
+            v.space()
+            button(mut v,"send","${a.translate("Send to")} ${fit(mut v,short,w*0.35,12.5,ui.FACE_MEDIUM)}",.Assist(.Send),true)
+        }
+    }
+    sheet_foot(a,mut v,w,if a.assist.asking { "Esc   Stop" } else { "↵   Send      Esc   Close" })
+}
+
+priv fn advice_list(a: App, mut v: ui.View<Msg>, key: str, title: str, list: Vec<str>, ink: u32) {
+    if list.is_empty() { return }
+    v.col(key,ui.Box { w: .Fill,h: .Hug,gap: 6.0 }) { mut v =>
+        txt(mut v,"title",a.translate(title),12.5,ink)
+        for i in 0..list.len() {
+            v.row_ix(i,ui.Box { h: .Hug,gap: 8.0 }) { mut v =>
+                txt(mut v,"dot","•",13.0,DIM)
+                v.text_box("text",lizard.core.display(list[i]),.Fill,.Hug,font(mut v,13.0,INK,ui.FACE_REGULAR))
+            }
+        }
+    }
+}
+
+priv fn assist_answer(a: App, mut v: ui.View<Msg>, w: f32) {
+    let r = a.assist.advice
+    let message = a.writes_message()
+    if message {
+        v.key(.Enter,ui.Mods {},.Assist(.Use))
+        v.key(.Down,ui.Mods {},.Step(true))
+        v.key(.Up,ui.Mods {},.Step(false))
+    }
+    sheet_head(a,mut v,if message { "Suggested messages" } else { "AI review" }) { mut v => quiet(mut v,"copy",a.translate("Copy"),.Assist(.Copy)) }
+    v.scroll("body",ui.Box { h: .Fill,gap: 14.0,pad: ui.Insets.all(20.0) }) { mut v =>
+        if message {
+            for i in 0..r.messages.len() {
+                let on = i == a.assist.cursor
+                v.col_ix(i,ui.Box { w: .Fill,h: .Hug,gap: 5.0,pad: ui.Insets.all(12.0),style: clickable(mut v,on,8.0) }) { mut v =>
+                    v.on_click(.Assist(.Pick(i)))
+                    v.text_box("text",plain_lines(r.messages[i],3000).trim(),.Fill,.Hug,font(mut v,13.5,INK,ui.FACE_MEDIUM))
+                }
+                v.describe(if on { ui.SELECTED } else { 0u8 },r.messages[i])
+            }
+        } else {
+            v.text_box("summary",plain_lines(r.summary,8000).trim(),.Fill,.Hug,font(mut v,13.5,INK,ui.FACE_REGULAR))
+            advice_list(a,mut v,"risks","Risks",r.risks,GOLD)
+            advice_list(a,mut v,"suggestions","Suggestions",r.suggestions,ACCENT)
+            advice_list(a,mut v,"tests","What to test",r.tests,GREEN)
+        }
+        note(mut v,"care",a.translate(if message { "Check the text. It only fills the message field." } else { "A model wrote this and it can be wrong. Nothing was posted." }),DIM)
+    }
+    if message { v.row("use",ui.Box { h: .Fixed(52.0),align: .Center,justify: .End,pad: ui.Insets.xy(20.0,0.0) }) { mut v => button(mut v,"apply",a.translate("Use this message"),.Assist(.Use),true) } }
+    sheet_foot(a,mut v,w,if message { "↑ ↓   Choose      ↵   Use      Esc   Close" } else { "Esc   Close" })
+}

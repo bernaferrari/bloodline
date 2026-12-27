@@ -1,0 +1,89 @@
+namespace lizard.core
+
+// One tag or one move of HEAD, with what is needed to recognise it again.
+pub struct RefEntry {
+    name: str, id: str, title: str = "", note: str = "", who: str = "", date: str = ""
+    // Reflog only: where HEAD was before this move, and Git's own word for it.
+    before: str = "", term: str = ""
+    annotated: bool = false, commit: bool = true
+}
+pub const BROWSE_LIMIT: u64 = 2000
+
+priv fn full_id(id: str) -> bool {
+    if id.len() != 40 && id.len() != 64 { return false }
+    for i in 0..id.len() { let b = id.byte(i); if !((b >= 48 && b <= 57) || (b >= 97 && b <= 102)) { return false } }
+    true
+}
+
+pub fn tag_entries(raw: str) -> Vec<RefEntry> {
+    let list: Vec<RefEntry> = []
+    for record in raw.split("\x1e\n") {
+        let f = record.split("\x00")
+        if f.len() < 9 || f[0] == "" || !full_id(f[1]) { continue }
+        let annotated = f[2] == "tag"
+        let id = if annotated { f[3].clone() } else { f[1].clone() }
+        if !full_id(id) { continue }
+        list.push(RefEntry { name: f[0].clone(),id,annotated,commit: (if annotated { f[4] == "commit" } else { f[2] == "commit" }),
+            date: f[5].clone(),who: f[6].clone(),title: f[7].clone(),note: f[8].trim() })
+    }
+    list
+}
+
+pub fn log_entries(raw: str) -> Vec<RefEntry> {
+    let list: Vec<RefEntry> = []
+    for record in raw.split("\x1e\n") {
+        let f = record.split("\x00")
+        if f.len() < 4 || !full_id(f[0]) { continue }
+        let open = f[1].find("{") ?? continue
+        let date = if f[1].ends_with("}") { f[1][open+1..f[1].len()-1].clone() } else { "" }
+        let (name,term) = move_title(f[2])
+        list.push(RefEntry { name,term,id: f[0].clone(),title: f[3].clone(),note: f[2].clone(),date })
+    }
+    // Each line's older neighbour is where HEAD came from.
+    for i in 1..std.num.max(1u64,list.len()) { if i < list.len() { list[i-1].before = list[i].id.clone() } }
+    list
+}
+
+// Plain words for what moved HEAD, and the Git term next to them.
+pub fn move_title(subject: str) -> (str,str) {
+    let head = subject[0..subject.find(":") ?? subject.len()].trim()
+    let low = std.text.lower(head)
+    let word = low[0..low.find(" ") ?? low.len()].clone()
+    if low.starts_with("commit (amend)") { return ("Edited the last commit","commit --amend") }
+    if low.starts_with("commit (initial)") { return ("Saved the first commit","commit") }
+    if low.starts_with("commit (merge)") { return ("Finished a merge","commit") }
+    if low.starts_with("commit (cherry-pick)") { return ("Copied a commit","cherry-pick") }
+    if low.contains("(start)") { return ("Started a rebase","rebase") }
+    if low.contains("(finish)") { return ("Finished a rebase","rebase") }
+    if low.contains("(abort)") { return ("Cancelled a rebase","rebase") }
+    match word {
+        "commit" => ("Saved a commit","commit"), "checkout" => ("Switched","checkout"), "reset" => ("Moved the branch","reset")
+        "merge" => ("Merged","merge"), "rebase" => ("Replayed a commit","rebase"), "pull" | "pull:" => ("Pulled","pull")
+        "cherry-pick" => ("Copied a commit","cherry-pick"), "revert" => ("Reverted a commit","revert"), "clone" => ("Cloned","clone")
+        "branch" => ("Moved the branch","branch"), _ => ("HEAD moved",word.clone())
+    }
+}
+
+pub fn RefEntry.matches(e: RefEntry, needle: str) -> bool {
+    needle == "" || std.text.lower(e.name).contains(needle) || std.text.lower(e.title).contains(needle) || std.text.lower(e.note).contains(needle) || e.id.starts_with(needle) || e.date.starts_with(needle)
+}
+
+// How many commits a replay removes, when it does nothing else.
+pub fn only_drops(steps: Vec<ReplayStep>) -> u64 {
+    let n: u64 = 0
+    for s in steps {
+        if s.verb == .Drop { n += 1 } else if s.verb != .Pick || s.pause_after || s.message != "" { return 0 }
+    }
+    n
+}
+
+test "tag and reflog records keep annotations, times and the previous position" {
+    let a = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    let b = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    let tags = tag_entries("v2\x00$a\x00tag\x00$b\x00commit\x002026-12-24\x00Ana\x00Second\x00Line one\nline two\n\x1e\nv1\x00$b\x00commit\x00\x00\x002026-12-01\x00\x00First\x00\x1e\nbad\x00zz\x1e\n")
+    assert tags.len() == 2 && tags[0].id == b && tags[0].annotated && tags[0].note == "Line one\nline two" && !tags[1].annotated && tags[1].commit
+    let log = log_entries("$a\x00HEAD@{2026-12-24 10:30}\x00commit (amend): New words\x00New words\x1e\n$b\x00HEAD@{2026-12-23 09:00}\x00checkout: moving from x to y\x00Old\x1e\n")
+    assert log.len() == 2 && log[0].before == b && log[0].date == "2026-12-24 10:30" && log[0].term == "commit --amend" && log[1].before == "" && log[1].name == "Switched"
+    assert log[1].matches("moving from") && log[1].matches("bbbb") && !log[1].matches("amend")
+    assert tag_entries("").is_empty() && log_entries("").is_empty()
+}

@@ -1,0 +1,78 @@
+namespace lizard
+
+priv fn inbox_view(a: App, mut v: ui.View<Msg>, w: f32) {
+    v.col("inbox", ui.Box { h: .Fill, gap: 16.0, pad: ui.Insets.all(22.0) }) { mut v =>
+        v.row("title", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+            headline(mut v, "Agent requests")
+            v.space()
+            if a.reviewing.is_none() && !a.busy { quiet(mut v,"reload","Reload",.Inbox) }
+            quiet(mut v,"back",if a.reviewing.is_some() { "Back" } else { "Close" },.Cancel)
+        }
+        rule(mut v,"line",false)
+        if a.busy { txt(mut v,"busy","Checking requests…",13.0,SOFT); return }
+        if a.reviewing is .Some(i) && i < a.requests.len() {
+            let t = a.requests[i]
+            let git = t.commandId != ""
+            let done = t.state == "approved"
+            v.scroll("request",ui.Box { h: .Fill, gap: 12.0 }) { mut v =>
+                v.row("identity",ui.Box { align: .Center, gap: 9.0 }) { mut v =>
+                    badge(mut v,"kind",if git { "Git operation" } else { "Permission only" },if git { ACCENT } else { GOLD })
+                    txt(mut v,"who",fit(mut v,t.requester,w-250.0,12.0,ui.FACE_MEDIUM),12.0,SOFT)
+                    v.space()
+                    txt(mut v,"state",t.state,12.0,DIM)
+                }
+                v.text_box("title",request_title(t),.Fill,.Hug,font(mut v,18.0,INK,ui.FACE_SEMIBOLD))
+                v.text_box("repo",t.root,.Fill,.Hug,font(mut v,12.0,SOFT,ui.FACE_MONO))
+                let st = v.style(ui.Style { radius: 9.0, border: .Some(color(LINE)), border_w: 1.0, bg: .Some(color(BG)) })
+                v.col("payload",ui.Box { pad: ui.Insets.all(15.0), gap: 8.0, style: st }) { mut v =>
+                    if t.commandId == "git.stage" && (lizard.core.requested(t.commandId,t.input) ?? .None) is .Some(.Batch { paths, .. }) {
+                        for n in 0..paths.len() {
+                            v.text_box("path$n",paths[n],.Fill,.Hug,font(mut v,12.5,INK,ui.FACE_MONO))
+                        }
+                    } else {
+                        let raw = std.json.format_pretty(t.input) ?? t.input.clone()
+                        v.text_box("input",raw,.Fill,.Hug,font(mut v,12.0,INK,ui.FACE_MONO))
+                    }
+                }
+                let note = if t.state == "running" { "Execution started. Check Activity before retrying." }
+                    else if git { "Review the exact changes before applying. This request expires five minutes after submission." }
+                    else { "Your answer is visible to the requester. The app never runs this command. Permission expires ten minutes after submission." }
+                v.text_box("note",note,.Fill,.Hug,font(mut v,13.0,if git { SOFT } else { GOLD },ui.FACE_REGULAR))
+                if t.state != "running" {
+                    v.row("confirm",ui.Box { gap: 8.0 }) { mut v =>
+                        button(mut v,"deny",if done { "Revoke permission" } else { "Deny" },.Decide(false),false)
+                        if !done { button(mut v,"allow",if git { "Review changes…" } else { "Allow this request" },.Decide(true),git) }
+                    }
+                }
+                mono(mut v,"id",t.id,10.5,DIM)
+            }
+            return
+        }
+        if a.requests.is_empty() { txt(mut v,"none","No active requests for this checkout.",13.0,SOFT); return }
+        v.scroll("requests",ui.Box { h: .Fill, gap: 6.0 }) { mut v =>
+            for i in 0..a.requests.len() {
+                let t = a.requests[i]
+                v.col_ix(i,ui.Box { pad: ui.Insets.all(12.0), gap: 7.0, style: clickable(mut v,false,8.0) }) { mut v =>
+                    v.on_click(.InspectRequest(i))
+                    let title = request_title(t)
+                    txt(mut v,"kind",title,14.0,INK)
+                    txt(mut v,"who",fit(mut v,"${t.state}   ·   ${t.requester}",w-80.0,12.0,ui.FACE_MEDIUM),12.0,SOFT)
+                }
+            }
+        }
+    }
+}
+
+priv fn request_title(t: lizard.core.Ticket) -> str {
+    if t.commandId == "" { return std.json.Cursor.new(t.input).str_or("kind","Permission") ?? "Permission" }
+    if (lizard.core.requested(t.commandId,t.input) ?? .None) is .Some(action) {
+        match action {
+            .Batch { paths, .. } => return if paths.len() == 1 { "Stage one file" } else { "Stage ${paths.len()} files" }
+            .Record(draft) => return if draft.amend { "Amend the last commit" } else { "Create a commit" }
+            .Run(r) => return r.op.title()
+            .Recover(redo) => return if redo { "Redo the last operation" } else { "Undo the last operation" }
+            _ => {}
+        }
+    }
+    t.commandId.clone()
+}

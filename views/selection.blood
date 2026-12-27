@@ -1,0 +1,33 @@
+namespace lizard
+
+priv fn selection_input(mut v: ui.View<Msg>, row: u64, id: str, travel: Travel) {
+    // One handler per row. A second on_input would replace this one.
+    v.on_input() { move e =>
+        if asks_menu(e) { return .Send(menu_at(e,.Commit(row,id.clone()))) }
+        if e.kind is .Down { button: .Left, .. } && (e.mods.cmd || e.mods.ctrl || e.mods.shift) {
+            return .Send(.Mark(row,id.clone(),e.mods.shift))
+        }
+        scrolled(travel,e)
+    }
+}
+
+priv fn selection_bar(a: App, mut v: ui.View<Msg>, w: f32) {
+    v.spacer("in",.Fixed(14.0),.Hug)
+    let count = a.marks.len()
+    let label = if a.workspace.preferences.portuguese { "$count na seleção" } else { "$count selected" }
+    txt(mut v,"count",label,12.0,ACCENT)
+    if w>830.0 {
+        v.spacer("gap",.Fixed(14.0),.Hug)
+        mono(mut v,"first",lizard.core.short(a.marks[0].id),11.5,SOFT)
+        if count>1 { mono(mut v,"last","  →  ${lizard.core.short(a.marks[count-1].id)}",11.5,SOFT) }
+    }
+    v.space()
+    quiet(mut v,"copy","Copy IDs",.Selection(.Copy))
+    if !a.read_only { quiet(mut v,"pin","Pin",.Selection(.Pin)) }
+    if count == 2 { quiet(mut v,"compare",a.translate("Compare"),.Selection(.Compare)) }
+    if !a.read_only && a.repo.session == "" { quiet(mut v,"pick","Cherry-pick…",.Selection(.Pick)) }
+    if !a.read_only && a.repo.session == "" && a.repo.branch != "" { quiet(mut v,"revert","Revert…",.Selection(.Revert)) }
+    if !a.read_only && a.repo.session == "" && a.repo.branch != "" { quiet(mut v,"drop",a.translate("Drop…"),.Selection(.Drop)) }
+    quiet(mut v,"clear",a.translate("Clear"),.Selection(.Clear))
+    v.spacer("end",.Fixed(6.0),.Hug)
+}

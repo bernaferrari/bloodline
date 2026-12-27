@@ -1,0 +1,118 @@
+namespace lizard.git
+
+// Read only stage-zero regular blobs. Asking the index for object sizes
+// avoids piping the contents of large non-LFS files through the application.
+priv const LFS_FORMAT: str = "--format=%(objectmode) %(objectname) %(stage) %(objectsize)%x09%(path)"
+
+priv fn lfs_pointer(pointer: str) -> Option<(str,u64)> {
+    let lines = pointer.lines()
+    if lines.len() != 3 || lines[0] != "version https://git-lfs.github.com/spec/v1" ||
+        !lines[1].starts_with("oid sha256:") || !lines[2].starts_with("size ") { return .None }
+    let oid = lines[1][11..lines[1].len()].clone()
+    let size = std.num.parse_u64(lines[2][5..lines[2].len()]) ?? return .None
+    if oid.len()!=64 || !valid_oid(oid) || lines[2]!="size $size" { return .None }
+    .Some((move oid,size))
+}
+
+priv fn cache_file(common: str, oid: str) -> Option<str> needs { std.sys.Fs } {
+    if oid.len()!=64 || !valid_oid(oid) { return .None }
+    physical_file(common,"lfs/objects/${oid[0..2]}/${oid[2..4]}/$oid")
+}
+
+priv fn verified_lfs(common: str, oid: str, size: u64, limit: u64) -> Option<std.bytes.Bytes> needs { std.sys.Fs } {
+    if size>limit { return .None }
+    let file = cache_file(common,oid) ?? return .None
+    let data = std.sys.Fs.read_regular_bounded_nofollow(file,size) ?? return .None
+    if size != data.len() || std.enc.hex_32(std.crypto.sha256(data.view_of())) != oid { return .None }
+    .Some(move data)
+}
+
+priv struct Candidate { path: str, blob: str, len: u64 }
+
+priv fn collect_pointers(mut inv: lizard.core.LfsInventory, batch: Vec<Candidate>) needs { std.sys.Fs,std.sys.Env,std.sys.Process,Interest } fails { Problem } {
+    if batch.is_empty() { return }
+    let input = ""
+    for row in batch { input.push("${row.blob}\n") }
+    let bytes = capture(inv.root,["cat-file","--batch"],false,input,.None)?
+    let pos = 0u64
+    let bad = Problem { message: "Git returned incomplete LFS pointer data. Refresh the inventory." }
+    for row in batch {
+        let header = "${row.blob} blob ${row.len}\n"
+        let start = pos+header.len()
+        let end = start+row.len
+        if end>=bytes.len() || bytes.byte(end)!='\n' || (bytes.to_str_range(pos,start) ?? "")!=header { fail bad }
+        pos = end+1
+        // Most blobs in the pointer size range are ordinary files, including binary ones.
+        let text = bytes.to_str_range(start,end) ?? continue
+        let (oid,size) = lfs_pointer(text) ?? continue
+        if inv.items.len()>=5000 { inv.incomplete = true; return }
+        let state: lizard.core.CacheState = if cache_file(inv.common,oid) is .Some(path) && (try std.sys.Fs.lstat(path)) is .Ok(st) {
+            if st.len==size { .Cached } else { .Invalid }
+        } else { .Missing }
+        if state==.Cached { inv.cached += 1 }
+        inv.items.push(lizard.core.LfsItem { path: row.path.clone(),blob: row.blob.clone(),oid: move oid,size,state })
+    }
+    if pos!=bytes.len() { fail bad }
+}
+
+priv fn scan_pointers(root: str, path: str) -> lizard.core.LfsInventory needs { std.sys.Fs,std.sys.Env,std.sys.Process,Interest } fails { Problem } {
+    let (common,dir) = locations(root)?
+    let inv = lizard.core.LfsInventory { root: root.clone(), common, dir }
+    let args: Vec<str> = ["ls-files","-z",LFS_FORMAT]
+    if path!="" { args.push("--"); args.push(path.clone()) }
+    let entries = run(root,args)?
+    let batch: Vec<Candidate> = []
+    for row in entries.split("\x00") {
+        if !(row.starts_with("100644 ") || row.starts_with("100755 ")) { continue }
+        let tab = row.find("\t") ?? continue
+        let fields = row[0..tab].clone().split(" ")
+        if fields.len()!=4 || fields[2]!="0" || !valid_oid(fields[1]) { continue }
+        // A standard v1 pointer with a decimal u64 size is 125–148 bytes.
+        let len = std.num.parse_u64(fields[3]) ?? continue
+        if len<125 || len>148 { continue }
+        batch.push(Candidate { path: row[tab+1..row.len()].clone(),blob: fields[1].clone(),len })
+        // Bound each stdin write below 4 KiB, even with SHA-256 repositories.
+        if batch.len()==60 {
+            collect_pointers(mut inv,batch)?
+            if inv.incomplete { return move inv }
+            batch = []
+        }
+    }
+    collect_pointers(mut inv,batch)?
+    move inv
+}
+
+pub fn lfs_inventory(root: str) -> lizard.core.LfsInventory needs { std.sys.Fs,std.sys.Env,std.sys.Process,Interest } fails { Problem } {
+    let inv = scan_pointers(root,"")?
+    inv.client = lfs_client()!=""
+    for name in run(root,["remote"])?.lines() {
+        if lfs_name(name) { inv.remotes.push(name.clone()) }
+    }
+    move inv
+}
+
+pub struct LfsExport {
+    root: str, common: str, dir: str, item: lizard.core.LfsItem, destination: str
+}
+
+pub fn export_lfs(request: LfsExport, read_only: bool) needs { std.sys.Fs,std.sys.Env,std.sys.Process,Interest } fails { Problem } {
+    if read_only { fail Problem { message: "Export requires a writable window." } }
+    let row = request.item
+    let stale = Problem { message: "Checkout or pointer changed. Refresh the LFS inventory." }
+    if row.path=="" || row.state!=.Cached || row.size>lizard.core.LFS_EXPORT_LIMIT { fail stale }
+    let current = scan_pointers(request.root,row.path)?
+    if current.common!=request.common || current.dir!=request.dir || current.items.len()!=1 { fail stale }
+    let item = current.items[0]
+    if item.path!=row.path || item.blob!=row.blob || item.oid!=row.oid || item.size!=row.size { fail stale }
+    let data = verified_lfs(current.common,item.oid,item.size,lizard.core.LFS_EXPORT_LIMIT) ?? fail Problem { message: "Missing or damaged cache file. Size and SHA-256 must match before export." }
+    let path = request.destination
+    let base = std.sys.Fs.resolve(request.root) ?? fail stale
+    if !path.starts_with("/") || path.contains("\\") || path.contains("\x00") || std.text.lower(path).contains("/.git/") ||
+        path.starts_with("$base/") || path.starts_with("${current.common}/") || path.starts_with("${current.dir}/") {
+        fail Problem { message: "Choose a new file outside this checkout and its Git directories." }
+    }
+    canonical_new(path)?
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path),.ReadWriteCreateNew,384u32) ?? fail Problem { message: "Could not create a new file. Existing files are never overwritten." }
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd,data.view_of()) ?? fail Problem { message: "Could not finish export. A partial copy may remain at the chosen path." }
+}

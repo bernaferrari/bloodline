@@ -1,0 +1,39 @@
+namespace lizard.cli
+
+@derive(std.Json) priv struct SearchReport {
+    schemaVersion: u64 = 1, kind: str = "search", repository: str, query: str
+    truncated: bool, commits: Vec<lizard.git.SearchHit>
+}
+
+priv fn search_cli(args: Vec<str>) -> str needs { std.sys.Env,std.sys.Process,lizard.git.Interest } fails { lizard.git.Problem } {
+    let usage = lizard.git.Problem { message: "Usage: gg search <query> [repository] [--limit N] [--json]" }
+    if args.len()<2 { fail usage }
+    let first = if args[1] == "--" { 2u64 } else { 1u64 }
+    if first >= args.len() || (first == 1 && args[first].starts_with("-")) { fail usage }
+    let query = args[first]
+    let repo = ""
+    let json = false
+    let limit: u64 = 50
+    let i = first+1
+    while i < args.len() {
+        let arg = args[i]
+        if arg == "--json" { json = true }
+        else if arg == "--limit" && i+1<args.len() {
+            i += 1
+            limit = std.num.parse_u64(args[i]) ?? fail usage
+        } else if !arg.starts_with("-") && repo == "" { repo = arg.clone() }
+        else { fail usage }
+        i += 1
+    }
+    let root = lizard.git.line(if repo == "" { "." } else { repo },["rev-parse","--show-toplevel"])?
+    let result = lizard.git.search_everywhere(root,query,limit)?
+    if json {
+        return std.json.encode(SearchReport { repository: root,query: query.trim(),truncated: result.truncated,commits: move result.commits })
+    }
+    let text = ""
+    for c in result.commits {
+        text.push("${lizard.core.short(c.hash)}  ${c.author}  ${c.subject}  [${c.matchedBy}]\n")
+    }
+    if result.truncated { text.push("More matches available. Increase --limit or narrow your search.") }
+    escape(text.trim())
+}

@@ -1,0 +1,25 @@
+namespace lizard
+
+test "integration diagrams distinguish staged forced and edited histories" {
+    let p = lizard.core.Projection { local: 0,incoming: 2,rebase: false,conflict: false }
+    assert history_effect(p) == .Advance
+    p.forced = true
+    assert history_effect(p) == .Join
+    p.forced = false
+    p.squash = true
+    assert history_effect(p) == .Stage
+    p.squash = false
+    p.local = 3
+    assert history_effect(p) == .Join
+    p.rebase = true
+    assert history_effect(p) == .Replay
+    p.incoming = 0
+    assert history_effect(p) == .Unchanged
+    p.edited = true
+    assert history_effect(p) == .Replay
+    let steps: Vec<lizard.core.ReplayStep> = []
+    for verb in [lizard.core.ReplayVerb.Pick,.Squash,.Reword,.Drop,.Fixup] {
+        steps.push(lizard.core.ReplayStep { id: "",parent: "",subject: "test",verb })
+    }
+    assert replay_count(steps,5) == 2
+}

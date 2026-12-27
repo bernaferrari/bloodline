@@ -1,0 +1,100 @@
+namespace lizard.git
+
+pub fn editable(root: str, path: str) -> lizard.core.Resolution needs { std.sys.Env, std.sys.Fs, std.sys.Process, Interest } fails { Problem } {
+    let records = run(root, ["ls-files", "-u", "-z", "--", path.clone()])?
+    if records == "" || path.contains("\n") || path.contains("\t") || path.contains("\"") || path.contains("\\") || path.contains("\r") {
+        fail Problem { message: "This path cannot be edited inline." }
+    }
+    for item in records.split("\x00") {
+        if item != "" && (!item.ends_with("\t$path") || !item.starts_with("100")) { fail Problem { message: "Select a single regular file." } }
+    }
+    let full = std.path.join(root, path)
+    regular_or_missing(full)?
+    let text = try {
+        let st = std.sys.Fs.lstat(full)?
+        if st.len > 2097152 || std.sys.Fs.resolve(full)? != full { fail Problem { message: "Select a UTF-8 file up to 2 MiB in this checkout." } }
+        std.sys.Fs.read_text(full)?
+    } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => fail Problem { message: "Cannot edit missing or non-UTF-8 files inline." }
+        _ => ?
+    }
+    if text.contains("\x00") || text.replace("\r\n", "\n").contains("\r") {
+        fail Problem { message: "Inline editing requires UTF-8 text without NUL bytes." }
+    }
+    let resolved = lizard.core.resolution(path, text)
+    // Upgrade 2-way conflict markers to diff3 on demand using Git stage blobs
+    // so users always see the common ancestor when available.
+    let existing = resolved.blocks()
+    let has_base = for b in existing { if b.ancestor < b.split { break true } } else { false }
+    if !has_base && !existing.is_empty() {
+        let stages = stage_oids(root, path)
+        if stages.0 != "" && stages.1 != "" && stages.2 != "" {
+            let group = MergeStages { ours: stages.1.clone(), base: stages.0.clone(), theirs: stages.2.clone() }
+            if merge_file_diff3(root, group) is .Some(merged) {
+                let upgraded = lizard.core.resolution(path, merged)
+                if !upgraded.blocks().is_empty() {
+                    upgraded.original = resolved.original.clone()
+                    return upgraded
+                }
+            }
+        }
+    }
+    move resolved
+}
+
+priv fn stage_oids(root: str, path: str) -> (str, str, str) needs { std.sys.Env, std.sys.Process, Interest } {
+    let base = ""
+    let ours = ""
+    let theirs = ""
+    let raw = (try run(root, ["ls-files", "-u", "-z", "--", path.clone()])).ok() ?? ""
+    for item in raw.split("\x00") {
+        if item == "" { continue }
+        let parts = item.split("\t")
+        if parts.len() != 2 { continue }
+        let meta = parts[0].split(" ")
+        if meta.len() < 3 { continue }
+        if meta[2] == "1" { base = meta[1].clone() }
+        else if meta[2] == "2" { ours = meta[1].clone() }
+        else if meta[2] == "3" { theirs = meta[1].clone() }
+    }
+    (base, ours, theirs)
+}
+
+priv fn revision_lines(raw: str, sign: str) -> (str, u64) {
+    let text = ""
+    let lines = raw.split("\n")
+    let n = if raw.ends_with("\n") || raw == "" { lines.len()-1 } else { lines.len() }
+    for i in 0..n { text.push("$sign${lines[i]}\n") }
+    if raw != "" && !raw.ends_with("\n") { text.push("\\ No newline at end of file\n") }
+    (text, n)
+}
+
+pub fn has_conflict_markers(text: str) -> bool {
+    for line in text.lines() {
+        if line.starts_with("<<<<<<<") || line.starts_with("=======") || line.starts_with(">>>>>>>") {
+            return true
+        }
+    }
+    false
+}
+
+priv fn edit_patch(root: str, action: lizard.core.Action) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, Interest } fails { Problem } {
+    let (path, original, changed) = match action {
+        .EditFile { path, original, changed } | .ResolveAndStage { path, original, changed } => (path.clone(), original.clone(), changed.clone())
+        _ => fail Problem { message: "Expected a file edit." }
+    }
+    if editable(root, path)?.original != original { fail Problem { message: "The working copy changed. Reopen the editor." } }
+    if action is .ResolveAndStage { .. } && has_conflict_markers(changed) {
+        fail Problem { message: "Conflict markers remain in the file. Resolve all blocks before staging." }
+    }
+    if original == changed && !(action is .ResolveAndStage { .. }) { fail Problem { message: "Make a change first." } }
+    if changed.contains("\x00") || changed.len() > 2097152 { fail Problem { message: "Inline edits support up to 2 MiB of UTF-8 text." } }
+    if original == changed { return "" }
+    let (minus, a) = revision_lines(original, "-")
+    let (plus, b) = revision_lines(changed, "+")
+    let old = if a == 0 { "0" } else { "1" }
+    let new = if b == 0 { "0" } else { "1" }
+    let patch = "diff --git a/$path b/$path\n--- a/$path\t\n+++ b/$path\t\n@@ -$old,$a +$new,$b @@\n$minus$plus"
+    let _ = invoke(root, ["apply", "--check", "--whitespace=nowarn"], false, patch)?
+    patch
+}

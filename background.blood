@@ -1,0 +1,36 @@
+namespace lizard
+
+// When the next quiet fetch may start. Times come from the window's clock,
+// so the rules can be tested without waiting.
+pub struct Fetcher { root: str = "", due: u64 = 0, seen: u64 = 0, calm: u64 = 0, failures: u64 = 0, refused: bool = false }
+
+priv const SECOND: u64 = 1_000_000_000
+
+// Only a repository at rest qualifies: no review, form, editor, unfinished
+// Git operation or running task, and no other work in the last five seconds.
+pub fn App.fetch_due(mut a: App, now: u64) -> bool {
+    let every = a.workspace.preferences.fetch_every
+    if a.fetcher.root != a.repo.root { a.fetcher = Fetcher { root: a.repo.root.clone(),due: now+20*SECOND } }
+    if a.fetcher.seen != a.ticket { a.fetcher.seen = a.ticket; a.fetcher.calm = now }
+    if every == 0 || a.read_only || a.fetcher.refused || a.repo.root == "" || a.home || a.repo.remotes.is_empty() { return false }
+    if a.trusted_dir == "" || a.trusted_dir != a.repo.git_dir || a.repo.session != "" || a.repo.timeline.pending { return false }
+    if a.busy || a.locked || a.writing || a.pending.is_some() || a.form != .None || a.plan.is_some() || a.editor.is_some() || a.code.open || a.sheet != .None || a.identity_prompt.is_some() { return false }
+    if now < a.fetcher.due || now-a.fetcher.calm < 5*SECOND { return false }
+    // A cancelled fetch gets another chance after a minute.
+    a.fetcher.due = now+60*SECOND
+    true
+}
+
+pub fn App.arrived(mut a: App, info: lizard.core.Arrival, now: u64) {
+    if info.root != a.fetcher.root || info.root != a.repo.root { return }
+    let every = std.num.max(1u64,a.workspace.preferences.fetch_every)*60*SECOND
+    if info.refused { a.fetcher.refused = true; return }
+    a.fetcher.failures = if info.failed && !info.changed { std.num.min(4u64,a.fetcher.failures+1) } else { 0 }
+    a.fetcher.due = now+every*(1u64 << a.fetcher.failures)
+    if !info.changed { return }
+    // Refresh in place only when nothing on screen would move.
+    if a.overview() && a.scope_id == "" && a.repo.commits.len() <= 200 && a.query == "" && a.marks.is_empty() && !a.find_ref && !a.busy && a.menu.is_none() {
+        a.open(a.repo.root.clone())
+        a.notice = "New commits arrived from the server."
+    } else { a.stale = true }
+}

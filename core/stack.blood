@@ -1,0 +1,66 @@
+namespace lizard.core
+
+// Compatible read model for Git Lizard's common-dir git-lizard/stacks.json.
+// Unknown fields remain in the original document, which Blood never rewrites.
+@derive(std.Json) pub struct Restack { id: Option<str>, state: str }
+@derive(std.Json) pub struct ReviewLink { number: Option<u64>, url: Option<str>, state: Option<str> }
+pub struct Stack {
+    source: str = ""
+    updated: u64 = 0, active: Option<Restack> = .None, layers: Vec<Layer> = [], truncated: bool = false
+}
+pub struct Layer {
+    rollback: bool = false
+    stored_base: Option<str>, stored_status: str, updated: Option<u64>, link: Option<ReviewLink>
+    id: str, title: str, name: str, base: str, parent_id: str, recorded: str, expected_base: str
+    tip: str = "", parent: str = "", status: str, review: str, interrupted: bool
+}
+
+pub fn stacks(text: str, refs: Vec<Ref>) -> Stack fails { std.json.Bad } {
+    let doc = std.json.Cursor.new(text)
+    let branches = doc.field("branches")?
+    let result = Stack { updated: doc.u64_or("updatedAt", 0)? }
+    if doc.get_field("activeRestack")? is .Some(v) && v.kind()? != .Null {
+        result.active = .Some(Restack { id: v.opt_str("id")?, state: v.str_or("state", "unknown")? })
+    }
+    let interrupted = result.active.is_some()
+    let names: Map<str, str> = Map.new()
+    let tips: Map<str, str> = Map.new()
+    for r in refs { if r.kind == .Local { tips.insert(r.name.clone(), r.id.clone()) } }
+    while branches.next_elem()? is .Some(node) {
+        let .Some(id) = node.opt_str("id")? else { continue }
+        let .Some(name) = node.opt_str("name")? else { continue }
+        names.insert(id.clone(), name.clone())
+        if result.layers.len() >= 500 { result.truncated = true; continue }
+        let title = node.str_or("title", name)?
+        let recorded = node.opt_str("commitHash")? ?? ""
+        let stored_base = node.opt_str("baseBranch")?
+        let base = stored_base.clone() ?? ""
+        let parent_id = node.opt_str("parentId")? ?? ""
+        let expected_base = node.opt_str("parentTip")? ?? node.str_or("baseTip", "")?
+        let status = node.opt_str("status")? ?? "unknown"
+        let number = node.opt_u64("prNumber")?
+        let state = node.opt_str("prState")?
+        let url = node.opt_str("prUrl")?
+        let review = if number is .Some(n) { "#$n   ${state.clone() ?? "unknown"}" } else { "" }
+        let link: Option<ReviewLink> = if number.is_some() || url.is_some() { .Some(ReviewLink { number, url, state }) } else { .None }
+        result.layers.push(Layer { id, name, title, base, parent_id, recorded, expected_base, stored_base,
+            stored_status: status.clone(), updated: node.opt_u64("lastUpdated")?, link, status, review, interrupted })
+    }
+    for layer in mut result.layers {
+        if layer.parent_id != "" { layer.base = names.lookup(layer.parent_id) ?? "" }
+        layer.parent = tips.lookup(layer.base) ?? ""
+        layer.tip = tips.lookup(layer.name) ?? ""
+        if interrupted { layer.status = "Restack interrupted" }
+        else if layer.tip == "" || layer.parent == "" { layer.status = "Missing branch" }
+        else if layer.recorded != layer.tip { layer.status = "Branch moved" }
+        else if layer.expected_base != "" && layer.expected_base != layer.parent { layer.status = "Parent moved" }
+    }
+    result
+}
+
+test "stack parent IDs resolve to live refs and flag a diverged parent" {
+    let refs: Vec<Ref> = [Ref { kind: .Local, name: "main", id: "a" }, Ref { kind: .Local, name: "topic", id: "b" }]
+    let doc = "{\"branches\":[{\"id\":\"1\",\"name\":\"topic\",\"baseBranch\":\"main\",\"parentTip\":\"x\",\"commitHash\":\"b\",\"prNumber\":12}]}"
+    let layers = stacks(doc, refs)?.layers
+    assert layers[0].parent == "a" && layers[0].status == "Parent moved" && layers[0].review.contains("#12")
+}

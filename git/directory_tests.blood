@@ -1,0 +1,45 @@
+namespace lizard.git
+
+test "immutable directories preserve tagged nested entries links gitlinks and byte paths" {
+    provide { std.sys.Host, Always } {
+        std.r#test.with_temp_dir("snapshot") { root =>
+            let first = seed(root)?
+            let file = line(root,["rev-parse","HEAD:a"])?
+            let data = std.bytes.Bytes.new()
+            data.push_str("100644 $file\tzeta/nested/file\x00120000 $file\tzeta/link\x00160000 $first\tzeta/module\x00100644 $file\tzeta-/item\x00")
+            if std.os.target_os() != 2 {
+                data.push_str("100644 $file\tzeta/nested/odd-")
+                data.push_byte(255)
+                data.push_byte(0)
+                data.push_str("100644 $file\t")
+                data.push_byte(255)
+                data.push_str("/x\x00")
+            }
+            let _ = collect(command(root,["update-index","-z","--index-info"],.None),"test",data.view_of(),false,false,false)?
+            let tree = line(root,["write-tree"])?
+            let commit = line(root,["commit-tree",tree,"-p",first.clone(),"-m","Snapshot"])?
+            let _ = run(root,["tag","-a","snapshot",commit.clone(),"-m","Archive"])?
+            let tag = line(root,["rev-parse","snapshot^{commit}"])?
+            let _ = run(root,["read-tree",first.clone()])?
+            std.sys.write_text("$root/a","different\n")?
+            let top = entries(root,tag)?
+            assert top[top.len()-1].path == "a" && top[top.len()-1].mode == "100644"
+            let z = if std.os.target_os() == 2 { 0u64 } else { 1u64 }
+            assert top[z].path == "zeta" && top[z+1].path == "zeta-" && top[z].mode == "040000"
+            let folder = entries(root,top[z].oid,top[z].path)?
+            assert folder.len() == 3 && folder[0].path == "zeta/nested"
+            assert blob(root,folder[1])? == "Symbolic link to first\n"
+            assert blob(root,folder[2])? == "Submodule at $first"
+            let nested = entries(root,folder[0].oid,folder[0].path)?
+            let flat = entries(root,tag,"",true)?
+            assert flat.len()>top.len() && !flat.contains(top[z])
+            for entry in nested { assert flat.contains(entry) && blob(root,entry)? == "first\n" }
+            if std.os.target_os() != 2 {
+                let bytes = entries(root,top[0].oid,top[0].path)?
+                assert bytes[0].path == "//bytes:ff2f78" && flat.contains(bytes[0])
+                assert nested[0].path == "//bytes:7a6574612f6e65737465642f6f64642dff"
+            }
+            assert std.sys.Fs.read_text("$root/a")? == "different\n" && identity(root)? == ("main",first)
+        }?
+    }
+}

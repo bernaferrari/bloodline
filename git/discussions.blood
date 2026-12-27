@@ -1,0 +1,54 @@
+namespace lizard.git
+
+priv fn checked_detail(d: lizard.core.Destination,number: u64,auth: str) -> lizard.core.PullRequest needs { std.sys.Env,std.sys.Process,Interest } fails { Problem } {
+    let bad = Problem { message:"This request is no longer open or the provider could not confirm both commits." }
+    if number==0 || d.host=="" { fail bad }
+    let raw=https(d.api("/$number"),auth,true)?
+    let item=lizard.core.remote_info(raw,d.host) ?? fail bad
+    if item.number!=number || !valid_oid(item.head) || !valid_oid(item.base) || (d.host=="gitlab.com" && !valid_oid(item.start)) { fail bad }
+    move item
+}
+
+// Count provider rows before filtering deleted posts, system messages and
+// nested replies. A GitLab discussion may hold many displayable comments.
+priv fn fetch_posts(d: lizard.core.Destination,number: u64,cursor: lizard.core.DiscussionCursor) -> lizard.core.DiscussionChunk needs { ReviewWire } fails { Problem } {
+    let bad=Problem {message:"Could not read this page of comments. Check access or open the request in your browser."}
+    if !cursor.primary && !(d.host=="github.com" && cursor.general) { fail bad }
+    let result=lizard.core.DiscussionChunk {}
+    let next=lizard.core.DiscussionCursor {page:cursor.page+1,primary:false,general:false}
+    for general in [false,true] {
+        if general && (!cursor.general || d.host!="github.com") || !general && !cursor.primary { continue }
+        let url=d.post_url(number,cursor,general)
+        if url=="" { fail bad }
+        let raw=ReviewWire.get(url)?
+        let batch=lizard.core.read_posts(raw,d.host,general) ?? fail bad
+        if d.host=="bitbucket.org" && batch.next!="" {
+            next.token=d.next_token(number,batch.next)
+            if next.token=="" || next.token==cursor.token { result.limited=true }
+            else { next.primary=true }
+        } else if batch.records>=100 && (d.host=="github.com" || d.host=="gitlab.com") {
+            if general { next.general=true } else { next.primary=true }
+        }
+        for post in move batch.posts {
+            if result.posts.len()>=lizard.core.DISCUSSION_MAX { result.limited=true; break }
+            post.page=cursor.page
+            post.token=cursor.token.clone()
+            result.posts.push(move post)
+        }
+    }
+    if !result.limited && (next.primary || next.general) {
+        if next.page>10000 { result.limited=true }
+        else { result.next=.Some(move next) }
+    }
+    move result
+}
+
+pub fn load_discussion(root: str,expected: str,number: u64,saved: bool,cursor: lizard.core.DiscussionCursor) -> lizard.core.Discussion needs { std.sys.Env,std.sys.Process,Interest } fails { Problem } {
+    let d=lizard.core.destination(expected)
+    if d.host=="" || project(root)!=expected || number==0 { fail Problem { message:"Check the review connection and origin." } }
+    let auth=if saved { review_header(d.host)? } else { "" }
+    let review=checked_detail(d,number,auth)?
+    let chunk=provide { ReviewHTTPS(auth) } { fetch_posts(d,number,cursor)? }
+    if project(root)!=expected { fail Problem { message:"Origin changed. Refresh the checkout." } }
+    lizard.core.Discussion { project:expected.clone(),root:root.clone(),review,cursor:cursor.clone(),posts:move chunk.posts,next:move chunk.next,limited:chunk.limited }
+}

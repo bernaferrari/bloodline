@@ -1,0 +1,54 @@
+namespace lizard.core
+
+// Keep pins when closing the last tab. A subject is just a display hint
+// for objects outside the loaded graph, never a revision or a ref name.
+@derive(std.Json, Eq) pub struct Bookmark { root: str, id: str, subject: str }
+
+pub fn Workspace.pinned(ws: Workspace, root: str, id: str) -> bool {
+    for item in ws.bookmarks { if item.root == root && item.id == id { return true } }
+    false
+}
+
+pub fn Workspace.pin(mut ws: Workspace, root: str, id: str, subject: str) {
+    if root == "" || id == "" || ws.pinned(root,id) { return }
+    let end = subject.floor_char_boundary(std.num.min(192u64,subject.len()))
+    let item = Bookmark { root: root.clone(),id: id.clone(),subject: subject[0..end].clone() }
+    let _ = ws.bookmarks.insert(0,move item) ?? ()
+}
+
+pub fn Workspace.unpin(mut ws: Workspace, root: str, id: str) {
+    for i in 0..ws.bookmarks.len() {
+        if ws.bookmarks[i].root == root && ws.bookmarks[i].id == id {
+            let _ = ws.bookmarks.remove(i) ?? return
+            return
+        }
+    }
+}
+
+// Replay only local membership changes. Another window may have unpinned
+// an entry we still display, or added the same entry independently.
+pub fn Workspace.merge_bookmarks(local: Workspace, base: Workspace, disk: Workspace) -> Vec<Bookmark> {
+    let result: Vec<Bookmark> = []
+    for item in local.bookmarks {
+        if !base.pinned(item.root,item.id) && !disk.pinned(item.root,item.id) { result.push(item.clone()) }
+    }
+    for item in disk.bookmarks {
+        if !base.pinned(item.root,item.id) || local.pinned(item.root,item.id) { result.push(item.clone()) }
+    }
+    move result
+}
+
+test "bookmarks default to empty in v1 workspaces and survive closing tabs" {
+    let ws = std.json.decode<Workspace>("{\"tabs\":[{\"root\":\"/checkout\"}],\"recent\":[\"/checkout\"],\"compact\":true}")?
+    assert ws.bookmarks.is_empty() && ws.compact && ws.tabs.len() == 1
+    ws.pin("/checkout","a","First")
+    ws.pin("/checkout","b","Second")
+    ws.pin("/checkout","a","Duplicate")
+    ws.tabs = []
+    let restored = std.json.decode<Workspace>(std.json.encode(ws))?
+    let _ = restored.visit("/other")
+    assert !restored.pinned("/other","a")
+    let _ = restored.visit("/checkout")
+    assert restored.pinned("/checkout","a") && restored.bookmarks.len() == 2
+    assert restored.bookmarks[0].subject == "Second"
+}

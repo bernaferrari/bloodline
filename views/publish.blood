@@ -1,0 +1,88 @@
+namespace lizard
+
+priv fn publish_view(a: App, mut v: ui.View<Msg>, w: f32, s: Publishing) {
+    let p = s.form
+    let q = p.proposal
+    let creating = p.number==0
+    let d=lizard.core.destination(q.project)
+    let single=d.host!="github.com"
+    let line_only=single && p.include_notes
+    let approval=single && p.verdict==.Approve
+    v.col("publish",ui.Box { h:.Fill,gap:14.0,pad:ui.Insets.all(18.0) }) { mut v =>
+        v.row("top",ui.Box { align:.Center }) { mut v =>
+            headline(mut v,if s.confirming { "Confirm on ${d.label}" } else if creating { "Open on ${d.label}" } else if p.thread.is_some() { "Reply to thread" } else { "Submit a review" })
+            v.space()
+            if !a.busy { quiet(mut v,"back",if s.confirming && !p.toggle { "Edit" } else { "Back" },.Publish(.Back)) }
+        }
+        v.scroll("content",ui.Box { h:.Fill,gap:14.0 }) { mut v =>
+            v.col("destination",ui.Box { gap:9.0,pad:ui.Insets.all(13.0),style:surface(mut v,PANEL) }) { mut v =>
+                let label = if creating { q.project.clone() } else { "${q.project} #${p.number}" }
+                v.text_box("repo",label,.Fixed(w-68.0),.Hug,font(mut v,13.0,ACCENT,ui.FACE_MEDIUM))
+                v.text_box("subject",q.title,.Fixed(w-68.0),.Hug,font(mut v,16.0,INK,ui.FACE_SEMIBOLD))
+                v.text_box("direction","${q.source}  →  ${q.target}",.Fixed(w-68.0),.Hug,font(mut v,12.5,SOFT,ui.FACE_MEDIUM))
+                mono(mut v,"tip","${lizard.core.short(q.tip)}  →  ${lizard.core.short(q.base)}",11.5,DIM)
+            }
+            if p.thread is .Some(post) {
+                v.col("reply",ui.Box { gap:6.0,pad:ui.Insets.all(12.0),style:surface(mut v,PANEL) }) { mut v =>
+                    txt(mut v,"author",fit(mut v,post.author,w-80.0,13.0,ui.FACE_MEDIUM),13.0,ACCENT)
+                    if post.path!="" { mono(mut v,"file",fit(mut v,post.path,w-80.0,12.0,ui.FACE_MONO),12.0,DIM) }
+                    v.text_box("quote",post.body,.Fixed(w-72.0),.Hug,font(mut v,12.5,SOFT,ui.FACE_REGULAR))
+                }
+            }
+            if s.confirming || a.busy {
+                badge(mut v,"action",p.title(),ACCENT)
+                if p.body.trim()!="" { v.text_box("message",p.body,.Fixed(w-44.0),.Hug,font(mut v,13.0,INK,ui.FACE_REGULAR)) }
+            } else {
+                if creating && d.can_draft() {
+                    toggle(mut v,"draft",if p.draft { "Draft ✓" } else { "Create as draft" },.Publish(.Draft),p.draft)
+                } else if !creating && p.thread.is_none() && !line_only {
+                    v.row("options",ui.Box { gap:6.0 }) { mut v =>
+                        toggle(mut v,"comment","Comment",.Publish(.Decide(.Comment)),p.verdict==.Comment)
+                        if d.can_approve() { toggle(mut v,"approve","Approve",.Publish(.Decide(.Approve)),p.verdict==.Approve) }
+                        if !single { toggle(mut v,"changes","Request changes",.Publish(.Decide(.Changes)),p.verdict==.Changes) }
+                    }
+                }
+                let hint = if p.thread.is_some() { "Write a reply" } else if creating { "Description (optional)" } else if p.verdict==.Approve { "Message (optional)" } else { "Write a review summary" }
+                if !line_only && !approval && !p.toggle {
+                    v.field("body",hint,p.body,ui.FieldSpec { w:.Fill,h:.Fixed(36.0),style:input_style(mut v, p.body == "", BG) }) { move body => .Publish(.Body(move body)) }
+                } else if approval { txt(mut v,"only","Approval posts separately from comments.",12.0,SOFT) }
+                if !p.comments.is_empty() && !approval && (!single || p.body.trim()=="") {
+                    if single {
+                        button(mut v,"mode",if line_only { "Back to summary" } else { "Send one line note…" },.Publish(.Notes),false)
+                        if line_only {
+                            v.row("note-index",ui.Box { gap:8.0,align:.Center }) { mut v =>
+                                if p.note_index>0 { quiet(mut v,"prev","Previous",.Publish(.NoteIndex(p.note_index-1))) }
+                                txt(mut v,"counter","Note ${p.note_index+1} of ${p.comments.len()}",12.0,SOFT)
+                                if p.note_index+1<p.comments.len() { quiet(mut v,"next","Next",.Publish(.NoteIndex(p.note_index+1))) }
+                            }
+                        }
+                    } else {
+                    button(mut v,"notes",if p.include_notes { "Include line notes ✓" } else { "Include ${p.comments.len()} line notes" },.Publish(.Notes),p.include_notes)
+                    }
+                }
+            }
+            if p.include_notes {
+                for i in 0..p.comments.len() {
+                    if single && i!=p.note_index { continue }
+                    let c = p.comments[i]
+                    v.col_ix(i,ui.Box { gap:5.0 }) { mut v =>
+                        let sign = if c.side=="LEFT" { "−" } else { "+" }
+                        mono(mut v,"line",fit(mut v,"${c.path}  $sign${c.line}",w-48.0,12.0,ui.FACE_MONO),12.0,ACCENT)
+                        v.text_box("text",c.body,.Fixed(w-48.0),.Hug,font(mut v,13.0,SOFT,ui.FACE_REGULAR))
+                    }
+                }
+            }
+        }
+        rule(mut v,"rule",false)
+        if a.busy { txt(mut v,"busy","Checking ${d.label} and submitting…",13.0,SOFT) }
+        else if p.payload()=="" { txt(mut v,"invalid",if approval { "Remove the message before approving separately." } else if !creating && p.body.trim()=="" { "Enter a comment or select a line note." } else { "Check the title and the length of your comments." },12.0,GOLD) }
+        else {
+            v.text_box("hint",if s.confirming { "This sends the content shown above using your saved ${d.label} credential." } else { "You can check everything before sending." },.Fixed(w-40.0),.Hug,font(mut v,12.0,SOFT,ui.FACE_REGULAR))
+            v.row("footer",ui.Box { align:.Center }) { mut v =>
+                v.space()
+                if s.confirming { button(mut v,"send",p.title(),.Publish(.Send),true) }
+                else { button(mut v,"preview","Review submission…",.Publish(.Preview),true) }
+            }
+        }
+    }
+}

@@ -1,0 +1,121 @@
+namespace lizard
+
+@derive(Copy,Eq) pub enum CompareAction { Open, Pick(bool), Move(bool), Select(u64), Since(bool), Previous }
+@derive(Eq) pub struct Endpoint { id: str = "", title: str = "", kind: Option<lizard.core.Kind> = .None }
+@derive(Eq) pub struct Endpoints { base: Endpoint, tip: Endpoint, since: bool = false }
+pub struct Comparison {
+    pair: Endpoints = Endpoints { base: Endpoint {},tip: Endpoint {} }, previous: Vec<Endpoints> = []
+    facts: Option<lizard.core.ComparisonFacts> = .None, picking_base: Option<bool> = .None
+    filter: str = "", choices: Vec<Endpoint> = [], cursor: u64 = 0
+}
+
+priv fn named_tip(r: lizard.core.Ref) -> Endpoint {
+    Endpoint { id: r.id.clone(),title: r.name.clone(),kind: .Some(r.kind) }
+}
+
+priv fn endpoint(s: lizard.core.Snapshot, id: str) -> Endpoint {
+    if id == s.head && s.branch != "" { return Endpoint { id: id.clone(),title: s.branch.clone(),kind: .Some(.Local) } }
+    for r in s.refs { if r.on_graph() && r.id == id { return named_tip(r) } }
+    Endpoint { id: id.clone(),title: lizard.core.short(id) }
+}
+
+pub fn App.begin_pair(mut a: App, base: str, tip: str) {
+    a.comparison = Comparison {}
+    a.load_pair(Endpoints { base: endpoint(a.repo,base),tip: endpoint(a.repo,tip) },false)
+}
+
+pub fn App.load_pair(mut a: App, move next: Endpoints, remember: bool) {
+    if remember && next != a.comparison.pair {
+        if a.comparison.previous.len() == 32 { let _ = a.comparison.previous.remove(0) ?? return }
+        a.comparison.previous.push(a.comparison.pair.clone())
+    }
+    a.comparison.picking_base = .None
+    a.comparison.choices = []
+    a.comparison.facts = .None
+    a.notice = ""
+    if a.base != "" { a.base = next.base.id.clone() }
+    a.reset_review(.Pair { base: next.base.id.clone(),tip: next.tip.id.clone() })
+    a.queue(.CompareTips { root: a.repo.root.clone(),base: next.base.id.clone(),tip: next.tip.id.clone(),since: next.since,reading: a.workspace.preferences.reading() })
+    a.comparison.pair = move next
+}
+
+// Build choices on opening or filtering, never in the draw loop. A row is
+// a snapshot of the exact object, so a moving ref cannot retarget a click.
+pub fn App.filter_tips(mut a: App, q: str) {
+    if a.comparison.picking_base.is_none() { return }
+    let needle = std.text.lower(q.trim())
+    let items: Vec<Endpoint> = []
+    for r in a.repo.refs {
+        if !r.on_graph() { continue }
+        if needle == "" || std.text.lower(r.name).contains(needle) || r.id.starts_with(needle) { items.push(named_tip(r)) }
+    }
+    for c in a.repo.commits {
+        if needle == "" || c.id.starts_with(needle) || std.text.lower(c.subject).contains(needle) {
+            items.push(Endpoint { id: c.id.clone(),title: c.subject.clone() })
+        }
+    }
+    a.comparison.filter = q.clone()
+    a.comparison.choices = move items
+    a.comparison.cursor = 0
+    if needle == "" {
+        let current = if a.comparison.picking_base == .Some(true) { a.comparison.pair.base } else { a.comparison.pair.tip }
+        for i in 0..a.comparison.choices.len() {
+            let e = a.comparison.choices[i]
+            if current == e || (current.kind.is_none() && e.kind.is_none() && current.id == e.id) {
+                a.comparison.cursor = i
+                break
+            }
+        }
+    }
+}
+
+pub fn App.compare_action(mut a: App, op: CompareAction) {
+    if op == .Open {
+        if a.repo.head == "" { return }
+        let other = endpoint(a.repo,a.repo.head)
+        for r in a.repo.refs {
+            if !r.on_graph() || r.id == a.repo.head { continue }
+            if a.focused(r) { other = named_tip(r); break }
+            if other.id == a.repo.head { other = named_tip(r) }
+        }
+        a.form = .None
+        a.page = .History
+        a.base = ""
+        a.comparison = Comparison {}
+        a.load_pair(Endpoints { base: endpoint(a.repo,a.repo.head),tip: move other },false)
+        a.compare_action(.Pick(false))
+        return
+    }
+    if !(a.target is .Some(.Pair { .. })) || a.form != .None { return }
+    let pair = a.comparison.pair.clone()
+    match op {
+        .Open => {}
+        .Pick(base) => {
+            if a.comparison.picking_base == .Some(base) { a.comparison.picking_base = .None; return }
+            a.comparison.picking_base = .Some(base)
+            a.filter_tips("")
+        }
+        .Move(down) => {
+            let i = a.comparison.cursor
+            a.comparison.cursor = if down { std.num.min(i+1,a.comparison.choices.len().saturating_sub(1)) } else { i.saturating_sub(1) }
+        }
+        .Select(i) => {
+            let .Some(base) = a.comparison.picking_base else { return }
+            if i >= a.comparison.choices.len() { return }
+            let choice = a.comparison.choices[i].clone()
+            if base { pair.base = move choice } else { pair.tip = move choice }
+            a.load_pair(move pair,true)
+        }
+        .Previous => {
+            let previous = a.comparison.previous.pop() ?? return
+            a.load_pair(move previous,false)
+        }
+        .Since(since) => if pair.since != since { pair.since = since; a.load_pair(move pair,true) }
+    }
+}
+
+pub fn App.swap_pair(mut a: App) {
+    if !(a.target is .Some(.Pair { .. })) { return }
+    let p = a.comparison.pair
+    a.load_pair(Endpoints { base: p.tip.clone(),tip: p.base.clone(),since: p.since },true)
+}

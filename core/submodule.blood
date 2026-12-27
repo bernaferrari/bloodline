@@ -1,0 +1,47 @@
+namespace lizard.core
+
+@derive(Eq) pub struct ModuleInput { url: str = "", branch: str = "", path: str = "" }
+pub fn Operation.module_transfer(op: Operation) -> bool {
+    op==.AddModule || op==.CloneModule || op==.FetchModule
+}
+pub fn Operation.is_module(op: Operation) -> bool {
+    op.module_transfer() || op==.RemoveModule || op==.TipModule || op==.UpdateModule || op==.InitModule || op is .SyncModule(_)
+}
+
+@derive(Eq,Copy) pub enum ModuleStatus { Missing, Protected, Unborn, Ready }
+pub struct Submodule {
+    root: str, path: str, selected: str = "", recorded: str = "", indexed: str = ""
+    topic: str = "", remote_tip: str = "", can_remove: bool = false
+    registered: bool = false, can_init: bool = false, sync_parent: bool = false, sync_origin: bool = false
+    status: ModuleStatus = .Missing, checkout: str = "", branch: str = ""
+    removed: u64 = 0, added: u64 = 0, compared: bool = false
+    files: Vec<Change> = [], subjects: Vec<Setting> = []
+}
+
+pub fn Submodule.label(m: Submodule) -> str {
+    if m.recorded == "" && m.indexed == "" { return "Historical pin" }
+    if m.indexed == "" { return "Removed from index" }
+    match m.status {
+        .Missing => if m.registered { "Registered" } else { "No checkout" }
+        .Protected => "Inspection unavailable"
+        .Unborn => "No commits"
+        .Ready => if !m.files.is_empty() { "Local edits" } else if m.indexed != m.checkout { "Different commit" }
+            else if m.recorded != m.indexed { "Staged" } else { "Up to date" }
+    }
+}
+
+pub fn Submodule.guidance(m: Submodule) -> str {
+    if m.recorded == "" && m.indexed == "" { return "This submodule is absent from the current revision and index." }
+    if m.indexed == "" { return "Review the staged removal in the parent repository." }
+    match m.status {
+        .Missing => if m.registered { "Registered locally. Clone to populate this path at the staged commit." }
+            else if m.can_init { "Initialize to register the source for this checkout. No files will be downloaded." }
+            else { "Review the source and initialize this submodule in Git. Bloodline requires a committed HTTPS source without local overrides." }
+        .Protected => "Only the parent repository’s pins are shown. Check the nested checkout and its Git configuration separately."
+        .Unborn => "The nested checkout has no commit to stage."
+        .Ready => if !m.files.is_empty() { "Review local work in the submodule first. Staging its path in the parent saves only a commit ID." }
+            else if m.indexed != m.checkout { "Update the checkout to match the index, or review the checkout in Changes to stage its commit in the parent." }
+            else if m.recorded != m.indexed { "The staged pin matches the checkout. Review the parent’s staged changes before committing." }
+            else { "The parent, index and local checkout point to the same commit." }
+    }
+}

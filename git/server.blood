@@ -1,0 +1,46 @@
+namespace lizard.git
+
+// A server check is separate from fetch. Never update FETCH_HEAD, refs or
+// objects here. Ref names from the wire are data, never revision expressions.
+pub fn server(root: str, name: str) -> lizard.core.Server needs { std.sys.Env, std.sys.Process, Interest } fails { Problem } {
+    let (branch,head) = identity(root)?
+    if name == "" || name.starts_with("-") || name.contains("\n") { fail Problem { message: "Invalid remote name." } }
+    let endpoint = transport_destination(root,name,false)?
+    let (_,route) = sync_target(root,branch,name)?
+    lizard.core.Server { remote: name.clone(), branch, head, endpoint,route }
+}
+
+pub fn advertised(root: str, expected: lizard.core.Server) -> lizard.core.Server needs { std.sys.Env, std.sys.Process, Interest } fails { Problem } {
+    let name = expected.remote
+    let live = server(root,name)?
+    let moved = Problem { message: "Checkout or remote changed. Reopen Sync." }
+    if live != expected { fail moved }
+    let tips: Map<str,str> = Map.new()
+    for record in run(root,["for-each-ref","--format=%(refname)%00%(objectname)","refs/heads","refs/remotes","refs/tags"])?.lines() {
+        let f = record.split("\x00")
+        if f.len() == 2 { tips.insert(f[0].clone(),f[1].clone()) }
+    }
+    let raw = run(root,["ls-remote","--refs","--heads","--tags","--",name.clone()])?
+    if live != server(root,name)? { fail moved }
+    for row in raw.lines() {
+        let f = row.split("\t")
+        if f.len() != 2 || !valid_oid(f[0]) || (!f[1].starts_with("refs/heads/") && !f[1].starts_with("refs/tags/")) {
+            fail Problem { message: "Invalid server reference list." }
+        }
+        let tag = f[1].starts_with("refs/tags/")
+        let start = if tag { 10u64 } else { 11u64 }
+        let topic = f[1][start..f[1].len()].clone()
+        if !lizard.core.printable(topic) || topic.starts_with("-") { continue }
+        let local = tips.lookup(f[1]) ?? ""
+        let known = if tag { local.clone() } else { tips.lookup("refs/remotes/$name/$topic") ?? "" }
+        if !tag && f[1] == expected.route.destination {
+            live.current = f[0].clone()
+            local = expected.head.clone()
+            known = tips.lookup(expected.route.tracking) ?? ""
+        }
+        if live.refs.len() < 2000 { live.refs.push(lizard.core.Advertisement { name: topic, id: f[0].clone(), local, known, tag }) }
+        live.count += 1
+    }
+    live.checked = true
+    live
+}

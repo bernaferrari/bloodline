@@ -1,0 +1,31 @@
+namespace lizard
+
+test "pull request reviews compare from the merge base and keep notes on the exact range without posting" {
+    let pr = lizard.core.PullRequest { number: 4,title: "Title",author: "Me",source: "feature",destination: "main",head: "tip",base: "base",decision: "",mergeable: "",draft: false }
+    let a = App { form: .Reviews,read_only: true,pulls: .Some([pr]) }
+    a.repo.root = "/test"
+    a.act(.ReviewPair(0))
+    assert a.pending is .Some(j) && j.task is .CompareTips { base: "base",tip: "tip",since: true,.. }
+    assert a.comparison.pair.tip.title == "feature" && a.comparison.pair.base.title == "main"
+    let p = lizard.core.patch("diff --git a/a b/a\n@@ -1 +1 @@\n-old\n+new\ndiff --git a/b b/b\n@@ -2 +2 @@\n-old\n+new\n",false)
+    a.accept(Reply { ticket: a.ticket,outcome: .Compared { facts: lizard.core.ComparisonFacts { left: 1,right: 1,ancestor: "parent" },patch: p } })
+    a.act(.Expand(0))
+    a.act(.ReviewNoteText("ignored"))
+    assert a.note_count() == 0
+    a.act(.Expand(2))
+    a.act(.ReviewNoteText("removed"))
+    a.act(.CloseDetail)
+    a.act(.ReviewNoteText("stale"))
+    a.act(.Expand(7))
+    a.act(.ReviewNoteText("added"))
+    a.act(.CopyNotes)
+    assert a.note_count() == 2 && a.copy.contains("a  −1\nremoved") && a.copy.contains("b  +2\nadded")
+    assert !a.copy.contains("stale") && !a.copy.contains("+new") && a.browser == ""
+    a.act(.ReviewNoteText(""))
+    assert a.note_count() == 1
+    a.repo.root = "/different"
+    assert a.note_count() == 0
+    a.repo.root = "/test"
+    a.act(.Swap)
+    assert a.note_count() == 0 && a.export_notes() == ""
+}

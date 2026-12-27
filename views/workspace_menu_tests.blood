@@ -1,0 +1,46 @@
+namespace lizard
+
+test "portable menu follows custom shortcuts and exposes only navigation during read-only sessions" {
+    let a = App { read_only: true,rows: [0],page: .History }
+    a.repo = lizard.core.Snapshot { root: "/demo",branch: "main",head: "base",commits: [
+        lizard.core.Commit { id: "base",parents: [],author: "",date: "",subject: "Base" }
+    ] }
+    a.workspace.preferences.keys = "norf213bk"
+    a.act(.Compose(.Palette))
+    let rows = a.palette_rows()
+    assert rows.len()>8 && rows[0].label == "History" && rows[0].checked && rows[0].key.ends_with("2")
+    for row in rows {
+        assert row.group != "Git" && row.label != "GitHub sign-in" && row.label != "Agent requests"
+    }
+    a.act(.Edit("new window"))
+    a.act(.Prepare)
+    assert a.new_window && a.form == .None && a.plan.is_none()
+    a.act(.Compose(.Palette))
+    a.act(.Edit("orbit"))
+    a.act(.MenuChoice(0))
+    assert a.sky.open
+    a.act(.Orbit(.Exit))
+    a.act(.Compose(.Palette))
+    a.act(.Edit("find branch"))
+    a.act(.Prepare)
+    assert a.find_ref && a.form == .None
+}
+
+test "portable menu preserves Git forms and refuses disabled or stale picks" {
+    let a = App {}
+    a.repo.root = "/demo"
+    a.act(.Compose(.Palette))
+    a.act(.Edit("switch branch"))
+    assert a.palette_rows().len() == 1
+    a.act(.MenuChoice(1))
+    assert a.form == .Palette && a.plan.is_none()
+    a.act(.Prepare)
+    assert a.form == .Operation && a.op == .Switch && a.plan.is_none()
+    a.act(.MenuChoice(0))
+    assert a.form == .Operation && a.op == .Switch
+    a.act(.Compose(.Palette))
+    a.act(.Edit("new window"))
+    a.locked = true
+    a.act(.MenuChoice(0))
+    assert !a.new_window
+}

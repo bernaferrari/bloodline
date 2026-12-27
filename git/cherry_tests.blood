@@ -1,0 +1,268 @@
+namespace lizard.git
+
+test "cherry-pick previews only the selected delta and stages or commits on request" {
+    provide { std.sys.Host, Always } {
+        std.r#test.with_temp_dir("cherry") { root =>
+            let base = seed(root)?
+            act_on(root,.CreateSwitch,"topic",base)?
+            let _ = add_step(root,"earlier")?
+            let tip = add_step(root,"selected")?
+            act_on(root,.Switch,"main")?
+            let head = add_step(root,"destination")?
+            let before = run(root,["show-ref"])?
+            let objects = run(root,["count-objects","-v"])?
+            let stage = plan(root,head,"main",.Run(lizard.core.Request { op: .Pick,id: tip.clone(),options: .NoCommit }))?
+            assert stage.pick is .Some(item) && item.destination[0].id == head && item.sources[0].id == tip && item.conflicts.is_empty()
+            assert stage.review_patch().files.len()==1 && stage.review_patch().lines[0].tone == .File
+            assert stage.review_details().contains("Stage changes") && !stage.review_details().contains("+selected")
+            assert stage.arguments == ["cherry-pick","--no-commit",tip.clone()]
+            assert stage.preview.contains("No conflicts predicted.") && stage.preview.contains("+selected") && !stage.preview.contains("earlier")
+            let pick = plan(root,head,"main",.Run(lizard.core.Request { op: .Pick,id: tip.clone() }))?
+            assert pick.arguments == ["cherry-pick",tip.clone()]
+            assert run(root,["show-ref"])? == before && run(root,["count-objects","-v"])? == objects
+            assert line(root,["status","--porcelain"])? == ""
+            assert (try execute(pick,true)).is_err()
+            let _ = execute(stage,false)?
+            assert line(root,["rev-parse","HEAD"])? == head && line(root,["diff","--cached","--name-only"])? == "selected"
+            assert (try execute(pick,false)).is_err()
+            let _ = run(root,["restore","--source=HEAD","--staged","--worktree","--","selected"])?
+            let _ = execute(pick,false)?
+            assert line(root,["show","-s","--format=%P","HEAD"])? == head
+            assert line(root,["log","-1","--format=%s"])? == "selected"
+            assert line(root,["rev-parse","topic"])? == tip && !std.sys.Fs.exists("$root/earlier")?
+            assert (try act_on(root,.Pick,"",tip)).is_err()
+            assert load(root,"",12)?.session == ""
+        }?
+    }
+}
+
+test "cherry-pick conflicts reopen safely and guard unrelated work before continue or abort" {
+    provide { std.sys.Host, Always } {
+        std.r#test.with_temp_dir("pickconflict") { root =>
+            let base = seed(root)?
+            act_on(root,.CreateSwitch,"topic",base)?
+            std.sys.write_text("$root/a","other\n")?
+            let _ = run(root,["commit","-am","incoming"])?
+            let tip = line(root,["rev-parse","HEAD"])?
+            act_on(root,.Switch,"main")?
+            std.sys.write_text("$root/a","local\n")?
+            let _ = run(root,["commit","-am","local"])?
+            let head = line(root,["rev-parse","HEAD"])?
+            let p = plan(root,head,"main",.Run(lizard.core.Request { op: .Pick,id: tip.clone() }))?
+            assert p.pick is .Some(info) && !info.conflicts.is_empty()
+            assert p.preview.contains("Conflicts expected") && line(root,["status","--porcelain"])? == ""
+            assert (try plan(root,head,"main",.Run(lizard.core.Request { op: .Pick,id: tip.clone(),options: .NoCommit }))).is_err()
+            for abort in [true,false] {
+                assert (try execute(p,false)).is_err()
+                let s = load(root,"",6)?
+                assert s.session == "CHERRY_PICK_HEAD" && s.count(.Conflict) == 1
+                assert (try act_on(root,.ContinuePick)).is_err()
+                std.sys.write_text("$root/extra","unrelated")?
+                let _ = run(root,["add","extra"])?
+                if !abort {
+                    act_on(root,.Theirs,"a")?
+                    act_on(root,.Resolved,"a")?
+                }
+                let finish: lizard.core.Operation = if abort { .AbortPick } else { .ContinuePick }
+                assert (try act_on(root,finish)).is_err()
+                assert run(root,["show",":extra"])? == "unrelated"
+                let _ = run(root,["rm","--cached","--","extra"])?
+                if !abort {
+                    let resume = plan(root,head,"main",.Run(lizard.core.Request { op: .ContinuePick }))?
+                    let path = "$root/.git/MERGE_MSG"
+                    let body = std.sys.Fs.read_text(path)?
+                    std.sys.write_text(path,"outside edit")?
+                    assert (try execute(resume,false)).is_err()
+                    std.sys.write_text(path,body)?
+                }
+                act_on(root,finish)?
+                assert std.sys.Fs.read_text("$root/extra")? == "unrelated"
+                std.sys.Fs.remove("$root/extra")?
+                assert load(root,"",6)?.session == ""
+                if abort { assert line(root,["rev-parse","HEAD"])? == head && std.sys.Fs.read_text("$root/a")? == "local\n" }
+                else { assert line(root,["rev-parse","HEAD^"])? == head && std.sys.Fs.read_text("$root/a")? == "other\n" }
+            }
+        }?
+    }
+}
+
+test "cherry-pick mainline copies only the chosen parent delta and rejects mismatches" {
+    provide { std.sys.Host, Always } {
+        std.r#test.with_temp_dir("mainline") { root =>
+            let base = seed(root)?
+            act_on(root,.CreateSwitch,"side",base)?
+            let side = add_step(root,"rain")?
+            act_on(root,.Switch,"main")?
+            let local = add_step(root,"sun")?
+            let _ = run(root,["merge","--no-ff","--no-edit","side"])?
+            let merge = line(root,["rev-parse","HEAD"])?
+            act_on(root,.CreateSwitch,"first",base)?
+            let before = run(root,["show-ref"])?
+            let objects = run(root,["count-objects","-v"])?
+            let req = lizard.core.Request { op: .Pick,id: merge.clone() }
+            assert (try plan(root,base,"first",.Run(req.clone()))).is_err()
+            for invalid in [0u64,2u64,3u64] {
+                req.mainline = .Some(lizard.core.Mainline { number: invalid,id: local.clone() })
+                assert (try plan(root,base,"first",.Run(req.clone()))).is_err()
+            }
+            req.mainline = .Some(lizard.core.Mainline { number: 1,id: local.clone() })
+            let first = plan(root,base,"first",.Run(req.clone()))?
+            assert first.arguments == ["cherry-pick","--mainline","1",merge.clone()]
+            assert first.preview.contains("Parent 1") && first.preview.contains("+rain") && !first.preview.contains("+sun")
+            req.mainline = .Some(lizard.core.Mainline { number: 2,id: side.clone() })
+            req.options = .NoCommit
+            let second = plan(root,base,"first",.Run(req.clone()))?
+            assert second.arguments == ["cherry-pick","--no-commit","--mainline","2",merge.clone()]
+            assert second.preview.contains("Parent 2") && second.preview.contains("+sun") && !second.preview.contains("+rain")
+            assert run(root,["show-ref"])? == before && run(root,["count-objects","-v"])? == objects
+            assert line(root,["status","--porcelain"])? == ""
+            let _ = execute(first,false)?
+            assert line(root,["show","-s","--format=%P","HEAD"])? == base
+            assert std.sys.Fs.exists("$root/rain")? && !std.sys.Fs.exists("$root/sun")?
+            assert (try execute(second,false)).is_err()
+            act_on(root,.CreateSwitch,"second",base)?
+            let _ = execute(plan(root,base,"second",.Run(req))?,false)?
+            assert line(root,["rev-parse","HEAD"])? == base
+            assert line(root,["diff","--cached","--name-only"])? == "sun" && !std.sys.Fs.exists("$root/rain")?
+        }?
+    }
+}
+
+test "cherry-pick destination pins reviewed switch then independently reviews picked delta" {
+    provide { std.sys.Host, Always } {
+        std.r#test.with_temp_dir("pickdest") { root =>
+            let base = seed(root)?
+            act_on(root,.CreateSwitch,"release",base)?
+            let destination = add_step(root,"release")?
+            act_on(root,.Switch,"main")?
+            let original = add_step(root,"selected")?
+            let switch = plan(root,original,"main",.Run(lizard.core.Request { op: .Switch,value: "release",id: destination.clone() }))?
+            assert line(root,["branch","--show-current"])? == "main"
+            let _ = run(root,["update-ref","refs/heads/release",base.clone(),destination.clone()])?
+            assert (try execute(switch,false)).is_err()
+            assert line(root,["branch","--show-current"])? == "main"
+            let _ = run(root,["update-ref","refs/heads/release",destination.clone(),base.clone()])?
+            let _ = execute(switch,false)?
+            assert identity(root)? == ("release",destination.clone()) && !std.sys.Fs.exists("$root/selected")?
+            let copy = plan(root,destination,"release",.Run(lizard.core.Request { op: .Pick,id: original.clone() }))?
+            assert !std.sys.Fs.exists("$root/selected")? && copy.preview.contains("+selected")
+            let _ = execute(copy,false)?
+            assert line(root,["rev-parse","main"])? == original && line(root,["rev-parse","release^"])? == destination
+            assert std.sys.Fs.exists("$root/release")? && std.sys.Fs.exists("$root/selected")?
+        }?
+    }
+}
+
+test "cherry-pick batch verifies every parent and previews the actual ordered result tree" {
+    provide { std.sys.Host, Always } {
+        std.r#test.with_temp_dir("pickorder") { root =>
+            let base = seed(root)?
+            let _ = run(root,["switch","-c","topic"])?
+            let one = add_step(root,"one")?
+            let two = add_step(root,"two")?
+            let three = add_step(root,"three")?
+            let _ = run(root,["switch","main"])?
+            let head = add_step(root,"local")?
+            let first = lizard.core.PickSource { id: one.clone(),parent: base.clone(),subject: "one" }
+            let last = lizard.core.PickSource { id: three.clone(),parent: two.clone(),subject: "three" }
+            let req = lizard.core.Request { op: .Pick,id: three.clone(),picks: [first.clone(),last.clone()] }
+            let p = plan(root,head,"main",.Run(req.clone()))?
+            assert p.pick is .Some(info) && info.sources == req.picks && p.review_patch().files.len()==2
+            assert p.arguments == ["cherry-pick",one.clone(),three.clone()] && p.preview.contains("+one") && p.preview.contains("+three")
+            assert line(root,["rev-parse","HEAD"])? == head && line(root,["status","--porcelain"])? == ""
+            req.picks[1].parent = base.clone()
+            assert (try plan(root,head,"main",.Run(req.clone()))).is_err()
+            req.picks = [last.clone(),last.clone()]
+            assert (try plan(root,head,"main",.Run(req.clone()))).is_err()
+            req.picks = [last.clone(),first.clone()]
+            let reverse = plan(root,head,"main",.Run(req.clone()))?
+            assert reverse.arguments == ["cherry-pick",three.clone(),one.clone()]
+            req.options = .NoCommit
+            assert (try plan(root,head,"main",.Run(req.clone()))).is_err()
+            std.sys.write_text("$root/dirty","new")?
+            assert (try execute(p,false)).is_err()
+            std.sys.Fs.remove("$root/dirty")?
+            let _ = execute(p,false)?
+            let tree = line(root,["rev-parse","HEAD^{tree}"])?
+            assert p.preview.contains("Result tree   $tree") && line(root,["log","-2","--format=%s"])? == "three\none"
+            assert line(root,["rev-parse","HEAD~2"])? == head && !std.sys.Fs.exists("$root/two")? && line(root,["rev-parse","topic"])? == three
+        }?
+    }
+}
+
+test "cherry-pick batch blocks a later conflict and revalidates native continue and abort after restart" {
+    provide { std.sys.Host, Always } {
+        std.r#test.with_temp_dir("pickstop") { root =>
+            let base = seed(root)?
+            let _ = run(root,["switch","-c","topic"])?
+            let one = add_step(root,"one")?
+            std.sys.write_text("$root/a","topic\n")?
+            let _ = run(root,["commit","-am","incoming"])?
+            let two = line(root,["rev-parse","HEAD"])?
+            let three = add_step(root,"three")?
+            let _ = run(root,["switch","main"])?
+            std.sys.write_text("$root/a","local\n")?
+            let _ = run(root,["commit","-am","local"])?
+            let head = line(root,["rev-parse","HEAD"])?
+            let req = lizard.core.Request { op: .Pick,id: one.clone(),picks: [
+                lizard.core.PickSource { id: one.clone(),parent: base.clone(),subject: "one" },
+                lizard.core.PickSource { id: two.clone(),parent: one.clone(),subject: "incoming" },
+                lizard.core.PickSource { id: three.clone(),parent: two.clone(),subject: "three" }
+            ] }
+            let attempt = try plan(root,head,"main",.Run(move req))
+            assert attempt is .Err(err) && err.message.contains("Step 2 of 3")
+            assert line(root,["rev-parse","HEAD"])? == head && !std.sys.Fs.exists("$root/one")?
+            for abort in [true,false] {
+                // Force a real stop as if this sequence was started by another client.
+                assert (try run(root,["cherry-pick",one.clone(),two.clone(),three.clone()])).is_err()
+                let s = load(root,"",8)?
+                assert s.session == "CHERRY_PICK_HEAD" && s.count(.Conflict) == 1 && s.head != head
+                if !abort {
+                    act_on(root,.Theirs,"a")?
+                    act_on(root,.Resolved,"a")?
+                }
+                let op: lizard.core.Operation = if abort { .AbortPick } else { .ContinuePick }
+                let recovery = plan(root,s.head,"main",.Run(lizard.core.Request { op }))?
+                assert recovery.preview.contains(three) && recovery.preview.contains(head)
+                let path = "$root/.git/sequencer/todo"
+                let original = std.sys.Fs.read_text(path)?
+                std.sys.write_text(path,"$original\nexec echo bad\n")?
+                assert (try execute(recovery,false)).is_err()
+                std.sys.write_text(path,"pick $two incoming\n")?
+                assert (try execute(recovery,false)).is_err()
+                std.sys.write_text(path,original)?
+                let _ = execute(recovery,false)?
+                assert load(root,"",8)?.session == ""
+                if abort { assert line(root,["rev-parse","HEAD"])? == head && !std.sys.Fs.exists("$root/one")? }
+                else { assert line(root,["rev-parse","HEAD~3"])? == head && std.sys.Fs.exists("$root/three")? && std.sys.Fs.read_text("$root/a")? == "topic\n" }
+            }
+        }?
+    }
+}
+
+test "several commits revert newest first and a conflict refuses the whole group" {
+    provide { std.sys.Host,Always } {
+        std.r#test.with_temp_dir("reverts") { root =>
+            let _ = seed(root)?
+            let ids: Vec<str> = []
+            for name in ["one","two","three"] {
+                std.sys.write_text("$root/list","$name\n")?
+                std.sys.write_text("$root/$name.txt",name)?
+                let _ = run(root,["add","-A"])?
+                let _ = run(root,["commit","-m",name.clone()])?
+                ids.insert(0,line(root,["rev-parse","HEAD"])?)?
+            }
+            let picks: Vec<lizard.core.PickSource> = []
+            for id in ids { picks.push(lizard.core.PickSource { id: id.clone(),parent: line(root,["rev-parse","$id^"])?,subject: line(root,["show","-s","--format=%s",id.clone()])? }) }
+            let head = ids[0].clone()
+            let gap: Vec<lizard.core.PickSource> = [picks[1].clone(),picks[2].clone()]
+            assert (try plan(root,head,"main",.Run(lizard.core.Request { op: .Revert,id: gap[0].id.clone(),picks: gap }))).is_err()
+            let two: Vec<lizard.core.PickSource> = [picks[0].clone(),picks[1].clone()]
+            let ready = plan(root,head,"main",.Run(lizard.core.Request { op: .Revert,id: head.clone(),picks: two }))?
+            assert ready.review_patch().files.len() == 3 && line(root,["rev-parse","HEAD"])? == head
+            let _ = execute(ready,false)?
+            assert std.sys.Fs.read_text("$root/list")? == "one\n" && !(std.sys.Fs.exists("$root/two.txt")?)
+            assert line(root,["rev-list","--count","$head..HEAD"])? == "2"
+        }?
+    }
+}

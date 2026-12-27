@@ -1,0 +1,88 @@
+namespace lizard.git
+
+// Only one divergent root per checkout. Ambiguous stacks need an explicit
+// selection in the branch inspector. Linked checkouts share one lock.
+pub fn group_preview(roots: Vec<str>) -> Vec<lizard.core.Plan> needs { std.sys.Env, std.sys.Fs, std.sys.Process, Interest } fails { Problem } {
+    if roots.len() < 2 || roots.len() > 8 { fail Problem { message: "Select two to eight independent repositories." } }
+    let order: Vec<str> = []
+    let plans: Vec<lizard.core.Plan> = []
+    for root in roots {
+        let (common,dir) = locations(root)?
+        if order.contains(common) { fail Problem { message: "Select only one worktree from each repository." } }
+        if timeline(dir)?.pending { fail Problem { message: "Review the interrupted operation in $root first." } }
+        let (branch,head) = identity(root)?
+        let s = lizard.core.Snapshot { root: root.clone() }
+        references(mut s)?
+        let stack = read_stack(common,s.refs)?
+        let choices: Vec<lizard.core.Request> = []
+        for l in stack.layers {
+            if l.status == "Parent moved" {
+                choices.push(lizard.core.Request { op: .ReplayStack, id: l.tip.clone(), value: l.id.clone() })
+            }
+        }
+        if choices.len() != 1 { fail Problem { message: "$root needs exactly one stack with a moved parent." } }
+        order.push(common.clone())
+        plans.push(plan(root,head,branch,.Run(choices[0].clone()))?)
+    }
+    order.sort()
+    let out: Vec<lizard.core.Plan> = []
+    for path in order { for p in plans { if p.common == path { out.push(p.clone()) } } }
+    out
+}
+
+priv fn undo_group(p: lizard.core.Plan, expected: Series) needs { std.sys.Env, std.sys.Fs, std.sys.Process, Interest } fails { Problem } {
+    let first = expected.moves[0]
+    let r = lizard.core.Request { op: .RollbackStack, value: first.id.clone(), id: first.after.clone() }
+    let (back,_) = plan_series(p.root,r,false)?
+    let err = Problem { message: "Restack changed during recovery." }
+    if back.moves.len() != expected.moves.len() { fail err }
+    for i in 0..back.moves.len() {
+        let m = back.moves[i]
+        let old = expected.moves[i]
+        if m.name != old.name || m.after != old.before || m.before != old.after { fail err }
+    }
+    let inverse = plan(p.root,p.head,p.branch,.Run(r))?
+    if inverse.preview != series_preview(back).evidence || inverse.common != p.common || inverse.dir != p.dir { fail err }
+    let _ = execute_locked(inverse)?
+}
+
+priv fn group_locked(plans: Vec<lizard.core.Plan>, i: u64) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, Interest } fails { Problem } {
+    if i < plans.len() {
+        let p = plans[i]
+        let (common,dir) = locations(p.root)?
+        if common != p.common || dir != p.dir || (i > 0 && plans[i-1].common >= common) { fail Problem { message: "Invalid repository lock order or identity." } }
+        let guard = acquire(common)?
+        defer (move guard).release()
+        return group_locked(plans,i+1)?
+    }
+    let expected: Vec<Series> = []
+    for p in plans {
+        let .Run(r) = p.action else { fail Problem { message: "Invalid operation." } }
+        if r.op != .ReplayStack || p.ticket.is_some() || timeline(p.dir)?.pending { fail Problem { message: "Cannot include this operation in a group." } }
+        let (s,_) = plan_series(p.root,r,false)?
+        if series_preview(s).evidence != p.preview { fail Problem { message: "Stack changed. Review all repositories again." } }
+        expected.push(move s)
+    }
+    for j in 0..plans.len() {
+        if (try execute_locked(plans[j])) is .Err(problem) {
+            let failed = ""
+            let k = j+1
+            while k > 0 {
+                k -= 1
+                let p = plans[k]
+                let first = expected[k].moves[0]
+                let tip = resolve_ref(p.root,"refs/heads/${first.name}") ?? ""
+                if tip == first.before { continue }
+                if tip != first.after || (try undo_group(p,expected[k])).is_err() { failed.push(" ${p.root}") }
+            }
+            if failed != "" { fail Problem { message: "Restack stopped. Check Activity and Undo restack in$failed" } }
+            fail Problem { message: "Restack stopped. Original tips restored. ${problem.message}" }
+        }
+    }
+    "Restacked ${plans.len()} repositories"
+}
+
+pub fn apply_group(plans: Vec<lizard.core.Plan>, read_only: bool) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, Interest } fails { Problem } {
+    if read_only || plans.len() < 2 || plans.len() > 8 { fail Problem { message: "Cannot apply this group." } }
+    group_locked(plans,0)?
+}

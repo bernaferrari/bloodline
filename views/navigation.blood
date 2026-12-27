@@ -1,0 +1,212 @@
+namespace lizard
+
+priv fn nav_item(a: App, mut v: ui.View<Msg>, title: str, page: Page) {
+    let active = a.page == page
+    let st = ui.Style { radius: 7.0, bg: .Some(if active { color(HOVER) } else { ui.Color.clear() }),
+        color: .Some(color(if active { INK } else { SOFT })), font: ui.Font.sized(12.5,ui.FACE_MEDIUM),
+        hover_bg: .Some(color(HOVER)), pressed_bg: .Some(color(SELECTED)) }
+    let count = if page == .Changes { a.repo.changes.len() } else { 0u64 }
+    let label = if count > 0 { "${a.translate(title)}  $count" } else { a.translate(title) }
+    label_button(mut v,title,label,st,10.0,30.0,.Go(page))
+}
+
+priv fn sidebar(a: App, mut v: ui.View<Msg>, w: f32) {
+    v.col("nav", ui.Box { w: .Fixed(w), h: .Fill, gap: 3.0, pad: ui.Insets { left: 10.0,right: 10.0,top: if a.framed() { 2.0 } else { 10.0 },bottom: 8.0 }, style: surface(mut v, NAV) }) { mut v =>
+        search_box(mut v,"refquery",if a.containing.is_some() { a.translate("Filter matches…") } else { a.translate("Filter branches, tags…") },a.ref_query,a.find_ref) { move text => .FilterRef(move text) }
+        v.spacer("gap", .Fill, .Fixed(5.0))
+        let h = a.nav_height(v.height(), w)
+        let travel = nav_travel(a,v.height(),w)
+        let at = visible(a.nav.len(), a.nav_offset, h, 31.0)
+        v.list("refs", ui.Box { h: .Fill }, at) { mut v =>
+            if a.nav.is_empty() { txt(mut v, "empty", a.translate("   No matching refs"), 12.0, DIM) }
+            for i in at.first..at.end {
+                let selected = if a.find_ref { a.nav_cursor == i } else if a.nav[i] is .Item(index, _) {
+                    let r = a.repo.refs[index]
+                    if a.navigation.request is .Some(next) { r.id==next.id && r.kind==next.kind && r.name==next.name }
+                    else { a.focused(r) || (a.navigation.focus.is_none() && a.scope_id == "" && r.kind == .Local && r.name == a.repo.branch) }
+                } else { false }
+                v.row_ix(i, ui.Box { h: .Fixed(31.0), gap: 7.0, align: .Center, pad: ui.Insets.xy(9.0, 0.0), style: clickable(mut v, selected, 6.0) }) { mut v =>
+                    nav_row(a, mut v, w, a.nav[i])
+                }
+                if a.nav[i] is .Item(n,_) { ref_input(a,mut v,n,travel) }
+            }
+        }
+        wheel(mut v, .Nav, a.nav_offset, a.nav.len().to_f32()*31.0-h)
+        if a.workspace.preferences.shows_calendar() { activity_grid(a, mut v, w) }
+    }
+}
+
+priv fn leaf(path: str) -> str {
+    if path.starts_with("//bytes:") { return lizard.core.display(path) }
+    let parts = path.replace("\\", "/").split("/")
+    parts[parts.len()-1].clone()
+}
+
+priv fn tool(mut v: ui.View<Msg>, key: str, symbol: str, fallback: str, move msg: Msg) {
+    if std.os.target_os() != 1 {
+        quiet(mut v, key, fallback, move msg)
+        return
+    }
+    v.row(key, ui.Box { w: .Fixed(32.0), h: .Fixed(30.0), align: .Center, justify: .Center, style: clickable(mut v, false, 6.0) }) { mut v =>
+        v.icon_styled("icon", symbol, ui.Size { w: 16.0, h: 16.0 }, ui.IconSpec {}, font(mut v, 15.0, SOFT, ui.FACE_MEDIUM))
+    }
+    v.on_click(move msg)
+    v.describe(0, fallback)
+}
+
+priv fn faint_tool(mut v: ui.View<Msg>, key: str, symbol: str, label: str) {
+    if std.os.target_os() != 1 { return }
+    v.row(key,ui.Box { w: .Fixed(32.0),h: .Fixed(30.0),align: .Center,justify: .Center,style: v.style(ui.Style { opacity: 0.4 }) }) { mut v => icon(mut v,"icon",symbol,13.0,DIM) }
+    v.describe(0,label)
+}
+
+// Where you are, then what you can look at, then what you can do. Only the
+// next step in the work is filled, and it leaves once Changes is open.
+priv fn bar(a: App, mut v: ui.View<Msg>) {
+    let width = v.width()
+    // A dialog leaves the toolbar behind it exactly as it was.
+    let ready = a.plan.is_none() || a.modal()
+    v.row("bar", ui.Box { h: .Fixed(46.0), align: .Center, gap: 3.0, pad: ui.Insets { left: if std.os.target_os() == 1 { 82.0 } else { 12.0 }, right: 10.0 }, style: surface(mut v, NAV) }) { mut v =>
+        if a.repo.root == "" || a.home { v.space(); return }
+        let tight = width < 1180.0
+        v.row("repository",ui.Box { w: .Hug,h: .Fixed(30.0),align: .Center,pad: ui.Insets.xy(8.0,0.0),style: clickable(mut v,false,7.0) }) { mut v =>
+            txt(mut v,"name",fit(mut v,leaf(a.repo.root),if tight { 96.0 } else { 170.0 },13.0,ui.FACE_MEDIUM),13.0,SOFT)
+        }
+        v.on_click(.Start(.Open))
+        v.describe(0,a.translate("Open…"))
+        chevron(mut v,"into",false)
+        let branch = if a.repo.branch == "" { a.translate("Detached") } else { a.repo.branch.clone() }
+        v.row("branch", ui.Box { w: .Hug, h: .Fixed(30.0), align: .Center, gap: 6.0, pad: ui.Insets.xy(8.0, 0.0), style: clickable(mut v, false, 7.0) }) { mut v =>
+            v.on_click(.FindRef)
+            icon(mut v,"icon","arrow.triangle.branch",12.5,ACCENT)
+            v.text("name",fit(mut v,branch,if tight { 112.0 } else { 200.0 },13.0,ui.FACE_SEMIBOLD),font(mut v,13.0,INK,ui.FACE_SEMIBOLD))
+        }
+        v.spacer("sep",.Fixed(12.0),.Hug)
+        nav_item(a,mut v,"History",.History)
+        nav_item(a,mut v,"Changes",.Changes)
+        nav_item(a,mut v,"Activity",.Activity)
+        if a.repo.project != "" && width >= 1160.0 { quiet(mut v,"reviews",a.translate("Reviews"),.Reviews) }
+        v.space()
+        if !a.read_only && ready {
+            let back = a.repo.timeline.boundary(false).is_some()
+            let forward = a.repo.timeline.boundary(true).is_some()
+            if back { tool(mut v, "undo", "arrow.uturn.backward", a.translate("Undo"), .Recover(false)) } else if !tight { faint_tool(mut v,"undo","arrow.uturn.backward",a.translate("Undo")) }
+            if forward { tool(mut v, "redo", "arrow.uturn.forward", a.translate("Redo"), .Recover(true)) } else if !tight { faint_tool(mut v,"redo","arrow.uturn.forward",a.translate("Redo")) }
+        }
+        if ready {
+            if width >= 1300.0 && a.repo.session == "" && a.repo.branch != "" { action(mut v,"merge","arrow.triangle.merge",a.translate("Merge…"),.Quiet,"",.Join(.Open)) }
+            action(mut v,"sync","arrow.up.arrow.down",a.translate("Sync"),.Quiet,"",.OpenSync)
+            action(mut v,"commands","command",a.translate("Commands"),.Quiet,if tight || a.binding.is_some() { "" } else { key_hint(.Some(chord(a.workspace.preferences,8))) },.Compose(.Palette))
+        }
+        let n = a.repo.changes.len()
+        if !a.read_only && !a.stale && n > 0 && a.page != .Changes && (a.form == .None || a.form == .Palette || a.modal()) && ready && !tight {
+            v.spacer("before",.Fixed(4.0),.Hug)
+            action(mut v,"commit","checkmark.circle",if a.workspace.preferences.portuguese { "Commit de $n" } else if n == 1 { "Commit 1 change" } else { "Commit $n changes" },.Tinted,"",.Go(.Changes))
+            v.spacer("after",.Fixed(4.0),.Hug)
+        }
+        if a.stale { button(mut v, "refresh", a.translate("Refresh"), .Refresh, true) }
+        else { tool(mut v, "refresh", "arrow.clockwise", a.translate("Refresh"), .Refresh) }
+        tool(mut v, "settings", "gearshape", a.translate("Settings"), .Settings)
+    }
+}
+
+priv fn ref_menu(i: u64,kind: lizard.core.Kind,name: str,id: str) -> Option<MenuTarget> {
+    match kind {
+        .Local => .Some(.LocalBranch(i,name.clone()))
+        .Remote => .Some(.RemoteBranch(i,name.clone()))
+        .Tag => .Some(.Tag(i,name.clone()))
+        .Stash => .Some(.Stash(i,id.clone()))
+        _ => .None
+    }
+}
+
+// Attach after the row closes: Blood ignores an input handler declared
+// before a row's children.
+priv fn ref_input(a: App,mut v: ui.View<Msg>,i: u64,travel: Travel) {
+    let r = if a.containing is .Some(refs) { refs[i].clone() } else { a.repo.refs[i].clone() }
+    let name = r.name.clone()
+    let id = r.id.clone()
+    let kind = r.kind
+    v.on_input() { move e =>
+        if asks_menu(e) { return if ref_menu(i,kind,name,id) is .Some(t) { .Send(menu_at(e,t)) } else { .Pass } }
+        if e.kind is .Down { button: .Left,clicks } && clicks >= 2 {
+            if kind == .Local { return .Send(.ContextAction(.SwitchLocal(name.clone()))) }
+            if kind == .Remote { return .Send(.ContextAction(.CheckoutRemote(name.clone()))) }
+        }
+        scrolled(travel,e)
+    }
+}
+
+priv fn kind_symbol(k: lizard.core.Kind) -> str {
+    match k { .Local => "arrow.triangle.branch", .Remote => "cloud", .Tag => "tag", .Worktree => "square.on.square", .Stash => "archivebox", .Reflog => "clock.arrow.circlepath" }
+}
+
+// Columns: disclosure, icon, name. Nested names align with their folder.
+priv fn nav_row(a: App, mut v: ui.View<Msg>, w: f32, item: lizard.core.NavRow) {
+    match item {
+        .Bookmark(i) => bookmark_row(a,mut v,w,i)
+        .Stack => txt(mut v, "label", a.translate("Stacked branches"), 12.5, SOFT)
+        .Layer(i) => {
+            v.on_click(.Layer(i))
+            let layer = a.repo.stack[i]
+            txt(mut v, "name", fit(mut v, layer.name, w-94.0, 12.5, ui.FACE_MEDIUM), 12.5, ACCENT)
+            v.space()
+            txt(mut v, "status", fit(mut v, if layer.review != "" { layer.review.clone() } else { layer.status.clone() }, 50.0, 11.0, ui.FACE_MEDIUM), 11.0, DIM)
+        }
+        .Section(k, n) => {
+            v.on_click(.Sidebar(k))
+            chevron(mut v,"chevron",a.expanded_sections.contains(k))
+            icon(mut v,"kind",kind_symbol(k),12.0,DIM)
+            txt(mut v, "title", fit(mut v,a.translate(k.title()),w-104.0,12.5,ui.FACE_MEDIUM), 12.5, SOFT)
+            v.space()
+            if n > 0 { txt(mut v, "count", "$n", 11.5, DIM) }
+        }
+        .All => {
+            v.on_click(.All)
+            v.spacer("indent",.Fixed(12.0),.Hug)
+            icon(mut v,"icon","point.3.connected.trianglepath.dotted",12.0,DIM)
+            txt(mut v, "all", if a.workspace.preferences.portuguese { "Todos os ramos" } else { "All branches" }, 12.5, SOFT)
+        }
+        .Empty => {
+            v.spacer("indent",.Fixed(33.0),.Hug)
+            txt(mut v, "empty", "None yet", 12.0, DIM)
+        }
+        .Folder(key, name, n) => {
+            v.on_click(.Folder(key.clone()))
+            v.spacer("indent",.Fixed(12.0),.Hug)
+            chevron(mut v,"arrow",!a.folded.contains(key))
+            txt(mut v, "folder", fit(mut v, name, w-106.0, 12.5, ui.FACE_MEDIUM), 12.5, SOFT)
+            v.space()
+            txt(mut v, "count", "$n", 11.5, DIM)
+        }
+        .Item(i, skip) => {
+            v.on_click(.Ref(i))
+            let r = if a.containing is .Some(refs) { refs[i].clone() } else { a.repo.refs[i].clone() }
+            let current = r.kind == .Local && r.name == a.repo.branch
+            let name = if r.kind == .Worktree { leaf(r.name) } else { r.name[skip..r.name.len()].clone() }
+            let indent = if a.find_ref { 0.0f32 } else if skip > 0 { 31.0f32 } else { 12.0f32 }
+            if indent > 0.0 { v.spacer("indent", .Fixed(indent), .Hug) }
+            if std.os.target_os() == 1 { icon(mut v,"icon",kind_symbol(r.kind),12.0,if current { ACCENT } else { DIM }) }
+            else { txt(mut v, "icon", if current { "●" } else { "·" }, 10.0, if current { ACCENT } else { DIM }) }
+            let only = !a.find_ref && a.navigation.request.is_none() && a.scope_id=="" && a.focused(r)
+            let drift = if r.kind != .Local || only { "" } else if r.gone { a.translate("gone") } else if r.ahead > 0 && r.behind > 0 { "↑${r.ahead} ↓${r.behind}" } else if r.ahead > 0 { "↑${r.ahead}" } else if r.behind > 0 { "↓${r.behind}" } else { "" }
+            let drift_w = if drift == "" { 0.0f32 } else { v.measure_text(drift,ui.Font.sized(11.0,ui.FACE_MEDIUM))+7.0 }
+            let width = w - 68.0 - indent - (if only { 46.0f32 } else { 0.0f32 }) - 36.0 - drift_w
+            let face = if current { ui.FACE_SEMIBOLD } else { ui.FACE_MEDIUM }
+            v.text("name",fit(mut v,name,width,12.5,face),font(mut v,12.5,if current || a.focused(r) { INK } else { SOFT },face))
+            if only {
+                v.space()
+                let st = ui.Style { radius:5.0,bg:.Some(color(BUTTON)),hover_bg:.Some(color(BUTTON_HOVER)),color:.Some(color(INK)),font:ui.Font.sized(11.0,ui.FACE_MEDIUM) }
+                label_button(mut v,"only",if a.workspace.preferences.portuguese { "Só" } else { "Only" },st,6.0,21.0,.OnlyRef(i))
+                v.describe(0,"Show only the history of ${r.name}")
+            } else if a.containing.is_none() && ref_menu(i,r.kind,r.name,r.id) is .Some(target) {
+                v.space()
+                if drift != "" {
+                    txt(mut v,"drift",drift,11.0,if r.gone { GOLD } else { DIM })
+                    v.describe(0,if r.gone { "The remote branch was deleted" } else { "${r.ahead} to push, ${r.behind} to pull" })
+                }
+                row_menu(mut v,target,"Actions for ${r.name}",nav_travel(a,v.height(),w))
+            }
+        }
+    }
+}

@@ -1,0 +1,53 @@
+namespace lizard.git
+
+test "review composer checks local and published tips before handing off without contacting the remote" {
+    provide { std.sys.Host, Always } {
+        std.r#test.with_temp_dir("review-branches") { root =>
+            let base = seed(root)?
+            let _ = run(root,["remote","add","origin","https://github.com/owner/repo.git"])?
+            let _ = run(root,["update-ref","refs/remotes/origin/main",base.clone()])?
+            let _ = run(root,["switch","-c","topic/form"])?
+            let _ = run(root,["commit","--allow-empty","-m","one"])?
+            let pending = load(root,"",50)?
+            assert lizard.core.composer(pending).proposal(pending).is_none()
+            let _ = run(root,["update-ref","refs/remotes/origin/topic/form","HEAD"])?
+            let repo = load(root,"",50)?
+            let c = lizard.core.composer(repo)
+            assert c.targets.len() == 1
+            let .Some(p) = c.proposal(repo) else { assert false; return }
+            let range = review_range(root,p.base,p.tip)?
+            assert range.count == 1 && range.commits[0].subject == "one" && range.files.is_empty()
+            assert composer_link(root,p)? == "https://github.com/owner/repo/compare/main...topic%2Fform?expand=1"
+            let _ = run(root,["update-ref","refs/remotes/origin/main","HEAD"])?
+            assert (try composer_link(root,p)).is_err()
+            let _ = run(root,["update-ref","refs/remotes/origin/main",base.clone()])?
+            let _ = run(root,["update-ref","refs/remotes/origin/topic/form",base.clone()])?
+            assert (try composer_link(root,p)).is_err()
+            let _ = run(root,["update-ref","refs/remotes/origin/topic/form","HEAD"])?
+            let _ = run(root,["remote","set-url","origin","https://github.com/another/repo.git"])?
+            assert (try composer_link(root,p)).is_err()
+            let _ = run(root,["remote","set-url","origin","https://github.com/owner/repo.git"])?
+            let _ = run(root,["switch","-c","elsewhere"])?
+            assert (try composer_link(root,p)).is_err()
+        }?
+    }
+}
+
+test "review composer excludes target-only files from a diverged branch" {
+    provide { std.sys.Host, Always } {
+        std.r#test.with_temp_dir("review-range") { root =>
+            let base = seed(root)?
+            std.sys.write_text("$root/a","only on base\n")?
+            let _ = run(root,["commit","-am","main"])?
+            let (_,target) = identity(root)?
+            let _ = run(root,["switch","-c","proposal",base.clone()])?
+            std.sys.write_text("$root/b","first\nsecond\n")?
+            let _ = run(root,["add","b"])?
+            let _ = run(root,["commit","-m","topic"])?
+            let (_,tip) = identity(root)?
+            let range = review_range(root,target,tip)?
+            assert range.count == 1 && range.commits[0].subject == "topic"
+            assert range.total == 1 && range.added == 2 && range.removed == 0 && range.files[0].name == "b"
+        }?
+    }
+}

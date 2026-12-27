@@ -1,0 +1,62 @@
+namespace lizard.git
+
+test "raw paths and split index state survive status" {
+    let s = lizard.core.Snapshot {}
+    let r = try status("## main...up [ahead 2]\x00MM  x\ny\t\x00?? :(glob)*\x00UU z\x00", mut s)
+    assert r.is_ok() && s.tracking == "ahead 2"
+    assert s.changes.len() == 4 && s.changes[0].path == " x\ny\t"
+    assert s.changes[1].side == .Work && s.changes[2].side == .New && s.changes[3].side == .Conflict
+}
+
+test "NUL history protocol accepts multiline messages and rejects incomplete records" {
+    let log = history("abc\x00def ghi\x00Ada\x002026-12-01\x00Subject\x00body\nsecond line\n\x00")?
+    assert log.len() == 1 && log[0].parents.len() == 2 && log[0].body == "body\nsecond line"
+    assert (try history("abc\x00def")).is_err()
+}
+
+test "argv and environment cannot redirect literal path operations" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("GIT_DIR", "/some-other-folder")
+        std.sys.Env.Test.set("GIT_INDEX_FILE", "/tmp/another-index")
+        std.sys.Env.Test.set("GIT_CONFIG_COUNT", "1")
+        std.sys.Env.Test.set("HOME", "/tmp/home")
+        let cmd = command("/project", ["add", "--", ":(glob)*"], .None)
+        let env = cmd.env ?? []
+        assert cmd.cwd == "/project" && cmd.args.contains("--literal-pathspecs")
+        assert cmd.args[cmd.args.len()-1] == ":(glob)*" && env.contains("HOME=/tmp/home")
+        for key in env {
+            assert !key.starts_with("GIT_DIR=") && !key.starts_with("GIT_INDEX_FILE=") && !key.starts_with("GIT_CONFIG_COUNT=")
+        }
+    }
+}
+
+test "askpass absence keeps SSH in batch mode and uses configured credential helpers" {
+    provide { std.sys.Host, Always } {
+        std.r#test.with_temp_dir("noaskpass") { root =>
+            provide { std.sys.Env.Test } {
+                std.sys.Env.Test.set("GIT_ASKPASS","untrusted")
+                std.sys.Env.Test.set("SSH_ASKPASS","untrusted")
+                std.sys.Env.Test.set("GITHUB_TOKEN","private-token")
+                std.sys.Env.Test.set("SSH_AUTH_SOCK","/tmp/example-agent")
+                std.sys.Env.Test.set("DBUS_SESSION_BUS_ADDRESS","unix:path=/example")
+                for operation in ["fetch","push","ls-remote","clone"] {
+                    let cmd = command(root,[operation.clone(),"origin"],.None)
+                    let env = cmd.env ?? []
+                    assert cmd.args.contains("core.askPass=") && env.contains("GIT_TERMINAL_PROMPT=0") && env.contains("GCM_INTERACTIVE=never")
+                    assert env.contains("SSH_AUTH_SOCK=/tmp/example-agent") && env.contains("DBUS_SESSION_BUS_ADDRESS=unix:path=/example")
+                    assert env.contains("GIT_SSH_COMMAND=ssh -o BatchMode=yes -o StrictHostKeyChecking=yes")
+                    for item in env { assert !item.contains("ASKPASS") && !item.contains("private-token") && !item.starts_with("GIT_CONFIG_GLOBAL=") }
+                }
+            }
+        }?
+    }
+}
+
+test "askpass fallback transport failure gives redacted guidance" {
+    provide { std.sys.Host, Always } {
+        std.r#test.with_temp_dir("noremote") { root =>
+            let .Err(error) = (try run(root,["ls-remote","--","$root/private-marker"])) else { assert false; return }
+            assert !error.message.contains("private-marker") && error.message.contains("credential helper") && error.message.contains("agent")
+        }?
+    }
+}

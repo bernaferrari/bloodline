@@ -1,0 +1,55 @@
+namespace lizard.git
+
+test "comparing diverged branches and peeled tags isolates the target since the split without touching a dirty checkout" {
+    provide { std.sys.Host, Always } {
+        std.r#test.with_temp_dir("compare-tips") { root =>
+            let (left,right) = diverge(root)?
+            let _ = run(root,["tag","-a","v1","-m","Release",right.clone()])?
+            std.sys.write_text("$root/a","uncommitted\n")?
+            let before = porcelain(root)?
+            let snapshot = load(root,"",20)?
+            let tag = ""
+            for r in snapshot.refs { if r.kind == .Tag && r.name == "v1" { tag = r.id.clone() } }
+            assert tag == right
+            let (direct,all) = compare_tips(root,left,tag,false)?
+            assert direct.left == 4 && direct.right == 1 && all.files.len() == 5
+            let (split,changed) = compare_tips(root,left,tag,true)?
+            assert split.ancestor == line(root,["merge-base",left.clone(),right.clone()])?
+            assert changed.files.len() == 1 && changed.files[0].name == "peer"
+            let (reverse,other) = compare_tips(root,right,left,true)?
+            assert reverse.left == 1 && reverse.right == 4 && other.files.len() == 4
+            assert (try compare_tips(root,"--help",right,true)).is_err()
+            assert porcelain(root)? == before && identity(root)? == ("main",left)
+        }?
+    }
+}
+
+test "comparing unrelated histories offers direct comparison and never substitutes it for a missing split" {
+    provide { std.sys.Host, Always } {
+        std.r#test.with_temp_dir("unrelated-tips") { root =>
+            let base = seed(root)?
+            let _ = run(root,["switch","--orphan","other"])?
+            std.sys.write_text("$root/b","other\n")?
+            let _ = run(root,["add","b"])?
+            let _ = run(root,["commit","-m","Unrelated"])?
+            let tip = line(root,["rev-parse","HEAD"])?
+            let (split,none) = compare_tips(root,base,tip,true)?
+            assert split.unavailable.contains("no common ancestor") && none.lines.is_empty()
+            let (direct,files) = compare_tips(root,base,tip,false)?
+            assert direct.unavailable == "" && files.files.len() == 2
+        }?
+    }
+}
+
+test "comparison does not silently choose one of several best merge bases" {
+    provide { std.sys.Host, Always } {
+        std.r#test.with_temp_dir("criss-cross") { root =>
+            let (left,right) = diverge(root)?
+            let tree = line(root,["rev-parse","HEAD^{tree}"])?
+            let a = line(root,["commit-tree",tree.clone(),"-p",left.clone(),"-p",right.clone(),"-m","A"])?
+            let b = line(root,["commit-tree",tree,"-p",right,"-p",left,"-m","B"])?
+            let (split,empty) = compare_tips(root,a,b,true)?
+            assert split.unavailable.contains("multiple merge bases") && split.ancestor == "" && empty.lines.is_empty()
+        }?
+    }
+}

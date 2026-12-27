@@ -1,0 +1,56 @@
+namespace lizard
+
+priv fn sheet_key() -> ui.Id { ui.key("root").child("sheet-veil").child("sheet-card") }
+
+priv fn sheet_view(a: App, mut v: ui.View<Msg>) {
+    let (most,tall) = match a.sheet { .Custom => (680.0f32,520.0f32), .Browse => (940.0f32,a.refs.room+148.0), .Stats => (820.0f32,620.0f32), .Issues => (620.0f32,540.0f32), .Assist => (680.0f32,560.0f32), .None => (0.0f32,0.0f32) }
+    let w = std.num.min(most,v.width()-80.0)
+    let h = std.num.min(tall,v.height()-110.0)
+    backdrop(mut v)
+    let veil = v.style(ui.Style { bg: .Some(ui.Color.clear()),overlay: true,blocks_input: true })
+    v.row("sheet-veil",ui.Box { w: .Fill,h: .Fill,align: .Start,justify: .Center,pad: ui.Insets { top: 70.0,specified: true },style: veil }) { mut v =>
+        v.on_click(.Cancel)
+        let card = v.style(ui.Style { bg: .Some(color(PANEL)),border: .Some(color(LINE)),border_w: 1.0,radius: 14.0,clip_children: true,blocks_input: true,shadow_blur: 48.0,shadow_dy: 18.0,shadow_alpha: 0.42,fade_enter: true,enter_dy: 8.0,fade_exit: true,transition: .Curve(ui.motion.Spring { duration: 0.18,bounce: 0.0 }) })
+        v.col("sheet-card",ui.Box { w: .Fixed(w),h: .Fixed(h),style: card }) { mut v =>
+            v.describe_dialog()
+            v.key(.Escape,ui.Mods {},.Cancel)
+            match a.sheet {
+                .Custom => custom_sheet(a,mut v,w)
+                .Browse => browse_sheet(a,mut v,w)
+                .Stats => stats_sheet(a,mut v,w)
+                .Issues => issues_sheet(a,mut v,w)
+                .Assist => assist_sheet(a,mut v,w)
+                .None => {}
+            }
+        }
+    }
+}
+
+priv fn sheet_head(a: App, mut v: ui.View<Msg>, title: str, extra: |mut ui.View<Msg>| -> ()) {
+    v.row("sheet-head",ui.Box { h: .Fixed(56.0),align: .Center,gap: 6.0,pad: ui.Insets { left: 20.0,right: 14.0,specified: true } }) { mut v =>
+        v.text("title",a.translate(title),font(mut v,16.0,INK,ui.FACE_SEMIBOLD))
+        v.describe_heading()
+        v.space()
+        extra(mut v)
+        quiet(mut v,"close",a.translate(if a.sheet_inner() { "Back" } else { "Close" }),.Cancel)
+    }
+    rule(mut v,"head-line",false)
+}
+// Terminal text keeps its line breaks. Other control characters show as marks.
+priv fn plain_lines(raw: str, limit: u64) -> str {
+    let text = ""
+    for line in raw.trim().lines() {
+        if text.len() > limit { text.push("…"); break }
+        text.push(lizard.core.display(line))
+        text.push("\n")
+    }
+    text
+}
+priv fn sheet_foot(a: App, mut v: ui.View<Msg>, w: f32, hint: str) {
+    rule(mut v,"foot-line",false)
+    v.row("sheet-foot",ui.Box { h: .Fixed(40.0),align: .Center,gap: 10.0,pad: ui.Insets.xy(20.0,0.0) }) { mut v =>
+        let warn = a.sheet_problem != ""
+        let text = if warn { a.sheet_problem.clone() } else if a.stopping { a.translate("Stopping…") } else { hint.clone() }
+        txt(mut v,"hint",fit(mut v,a.translate(text),w-40.0,12.0,ui.FACE_MEDIUM),12.0,if warn { GOLD } else { DIM })
+    }
+}

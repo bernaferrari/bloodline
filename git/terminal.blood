@@ -1,0 +1,70 @@
+namespace lizard.git
+
+// One shell at a time, on its own thread. It ends with the panel, with the
+// window, or when the person leaves the shell.
+pub fn shell_loop(asks: std.sync.Channel<lizard.core.ShellAsk>, news: std.sync.Channel<lizard.core.ShellNews>) needs { std.sys.Process,std.sys.Env,std.sys.Clock } {
+    loop {
+        let ask = try { asks.recv()? } catch { std.sync.ChannelClosed {} => return }
+        while true {
+            let .Start { run,root,cols,rows } = ask else { break }
+            let next = shell_session(asks,news,run,root,cols,rows)
+            let .Some(following) = next else { return }
+            ask = move following
+        }
+    }
+}
+
+// Returns the request that ended this session, or None when the window closed.
+priv fn shell_session(asks: std.sync.Channel<lizard.core.ShellAsk>, news: std.sync.Channel<lizard.core.ShellNews>, run: u64, root: str, cols: u64, rows: u64) -> Option<lizard.core.ShellAsk> needs { std.sys.Process,std.sys.Env,std.sys.Clock } {
+    let child = try { shell_child(root,cols,rows)? } catch {
+        Problem { message } => { let _ = news.try_send(.Failed { run,why: message.clone() }); return .Some(.Stop) }
+    }
+    let device = ""
+    let named = false
+    let early = ""
+    let data = std.bytes.Bytes.new()
+    let wide = cols
+    let tall = rows
+    loop {
+        while true {
+            match asks.try_recv() {
+                .Ok(ask) => match move ask {
+                    // The echo of early typing would hide the device line.
+                    .Bytes(text) => if !named { early.push(text) } else {
+                        let sent: Option<()> = try child.write_all(std.bytes.of_str(text).view_of())
+                        if sent.is_none() { break }
+                    }
+                    .Resize { cols: c,rows: r } => {
+                        wide = c
+                        tall = r
+                        provide { Always } { shell_size(device,c,r) }
+                    }
+                    .Stop => { child.abort(); return .Some(.Stop) }
+                    .Start { run: n,root: place,cols: c,rows: r } => { child.abort(); return .Some(.Start { run: n,root: place,cols: c,rows: r }) }
+                }
+                .Err(why) => { if why is .Closed { child.abort(); return .None }; break }
+            }
+        }
+        // A program that prints without end waits here instead of filling memory.
+        if news.len() > 200 { std.time.sleep(std.time.Duration { ns: 4_000_000 }); continue }
+        let count = try { child.read_stdout_within(mut data,12_000_000)? } catch {
+            std.sys.IoError { kind: .TimedOut,.. } | std.sys.IoError { kind: .WouldBlock,.. } | std.sys.IoError { kind: .Other { code: 4 },.. } => continue
+            std.sys.IoError { .. } => 0u64
+        }
+        if count == 0 { child.abort(); let _ = news.try_send(.Ended { run }); return .Some(.Stop) }
+        let bytes: Vec<u8> = []
+        let from: u64 = 0
+        if !named {
+            // Wait for the whole device line before showing anything.
+            for i in 0..data.len() { if data.byte(i) == 10 { from = i+1; break } }
+            if from == 0 { continue }
+            device = (data.to_str() ?? "").lines()[0].trim()
+            named = true
+            if early != "" { let _: Option<()> = try child.write_all(std.bytes.of_str(early).view_of()) }
+            if wide != cols || tall != rows { provide { Always } { shell_size(device,wide,tall) } }
+        }
+        for i in from..data.len() { bytes.push(data.byte(i)) }
+        data = std.bytes.Bytes.new()
+        if !bytes.is_empty() { let _ = news.try_send(.Text { run,data: move bytes }) }
+    }
+}

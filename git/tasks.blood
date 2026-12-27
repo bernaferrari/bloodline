@@ -1,0 +1,60 @@
+namespace lizard.git
+
+// This is an opt-in read of a running desktop's cross-repository state.
+// Do not derive readiness from branch names or from local stack metadata.
+priv struct LocalService { url: str, token: str, pid: u64 }
+
+priv fn service_state(raw: str) -> Option<LocalService> fails { std.json.Bad } {
+    let state = std.json.Cursor.new(raw)
+    if !lizard.core.fields(state,["version","serviceType","serviceVersion","apiVersion","pid","instanceId","token","startedAt","url"])? { return .None }
+    if state.str_or("serviceType","")? != "desktop" || state.str_or("serviceVersion","")? != "1.0.0" ||
+        state.u64_or("version",0)? != 1 || state.u64_or("apiVersion",0)? != 1 { return .None }
+    let pid = state.u64_or("pid",0)?
+    let token = state.str_or("token","")?
+    let url = state.str_or("url","")?
+    let prefix = "http://127.0.0.1:"
+    if pid == 0 || token.len() != 43 || !simple(token) || !url.starts_with(prefix) { return .None }
+    let port = std.num.parse_u64(url[prefix.len()..url.len()]) ?? return .None
+    if port < 1024 || port > 65535 || url != "$prefix$port" { return .None }
+    .Some(LocalService { url, token, pid })
+}
+
+priv fn local_read(url: str, token: str) -> str needs { std.sys.Env, std.sys.Process, Interest } fails { Problem } {
+    let program = if std.os.target_os() == 2 { "C:\\Windows\\System32\\curl.exe" } else { "/usr/bin/curl" }
+    let cmd = account_cmd(program)
+    cmd.args = ["-q","--silent","--fail","--proto","=http","--noproxy","*","--max-time","2","--max-filesize","4194304","--url",url.clone()]
+    let header = ""
+    if token != "" {
+        cmd.args.push("--header")
+        cmd.args.push("@-")
+        header = "Authorization: Bearer $token\n"
+    }
+    let bytes = collect(cmd,"Desktop service",header,false,false,false)?
+    let data = bytes.to_str() ?? fail Problem { message: "Invalid desktop response." }
+    data.replace("\r","").replace("\n","")
+}
+
+pub fn task_workflows(workflow: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process, Interest } fails { Problem } {
+    let bad = Problem { message: "Use a workflow UUID." }
+    if workflow != "" && (std.Uuid.parse(workflow) ?? fail bad).text() != workflow { fail bad }
+    let unavailable = Problem { message: "Open Bloodline with its desktop read service to inspect Task-to-Land workflows." }
+    let home = std.sys.Env.var("HOME") ?? (std.sys.Env.var("USERPROFILE") ?? "")
+    let folder = std.sys.Env.var("GIT_LIZARD_STATE_DIR") ?? std.path.join(home,".git-lizard")
+    if !std.path.OsPath.from_str(folder).is_absolute() { fail unavailable }
+    let file = physical_file(folder,"desktop-service.json") ?? fail unavailable
+    let st = std.sys.Fs.lstat(file) ?? fail unavailable
+    if std.os.target_os() != 2 && st.mode & 63 != 0 { fail unavailable }
+    let data = std.sys.Fs.read_regular_bounded_nofollow(file,16384) ?? fail unavailable
+    let .Some(state) = (service_state(data.to_str() ?? fail unavailable) ?? .None) else { fail unavailable }
+    let raw = local_read("${state.url}/health","") ?? fail unavailable
+    let health = std.json.Cursor.new(raw)
+    if !(health.bool_or("ok",false) ?? false) || (health.str_or("serviceType","") ?? "") != "desktop" ||
+        (health.str_or("serviceVersion","") ?? "") != "1.0.0" || (health.u64_or("pid",0) ?? 0) != state.pid ||
+        (health.u64_or("apiVersion",0) ?? 0) != 1 { fail unavailable }
+    let query = if workflow == "" { "" } else { "?workflowId=$workflow" }
+    let text = local_read("${state.url}/v1/task-workflows$query",state.token) ?? fail unavailable
+    if text.contains(state.token) || (try std.json.Doc.parse(text)).is_err() { fail unavailable }
+    let doc = std.json.Cursor.new(text)
+    if (doc.str_or("kind","") ?? "") != "task-to-land" || ((doc.field("workflows") ?? fail unavailable).kind() ?? fail unavailable) != .Array { fail unavailable }
+    text
+}

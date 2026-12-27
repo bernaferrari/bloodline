@@ -1,0 +1,93 @@
+namespace lizard
+
+priv fn moves(n: u64) -> Vec<lizard.core.RefEntry> {
+    let list: Vec<lizard.core.RefEntry> = []
+    for i in 0..n { list.push(lizard.core.RefEntry { name: "Saved a commit",id: if i%2 == 0 { "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" } else { "cccccccccccccccccccccccccccccccccccccccc" },note: "commit: Step $i",title: "Step $i",term: "commit",date: "2026-12-20 10:30",before: "cccccccccccccccccccccccccccccccccccccccc" }) }
+    list
+}
+priv fn browsing(log: bool) -> App {
+    let a = sample()
+    a.pending = .None
+    a.busy = false
+    a.locked = false
+    a.act(.Browse(.Open(log)))
+    a.pending = .None
+    a.busy = false
+    a.locked = false
+    a.accept_browse(moves(40))
+    a
+}
+
+test "the reflog browser filters, walks, scrolls and opens a commit" {
+    let a = sample()
+    a.pending = .None
+    a.busy = false
+    a.locked = false
+    let scene = ui.Scene.open<Msg>(8192,1440.0,860.0)
+    let sh = ui.FakeShell {}
+    // Command palette, by keyboard, then the browser owns the keys.
+    let _ = scene.step_with(a,mut sh,ui.OutlineText {},draw)
+    scene.input_with(mut a,.Key { key: .Char { ch: 'k' },mods: ui.Mods { cmd: true } },draw,update)
+    let _ = scene.step_with(a,mut sh,ui.OutlineText {},draw)
+    scene.input_with(mut a,.Commit { text: "browse reflog" },draw,update)
+    let _ = scene.step_with(a,mut sh,ui.OutlineText {},draw)
+    scene.input_with(mut a,.Key { key: .Enter },draw,update)
+    assert a.sheet == .Browse && a.refs.log
+    a.pending = .None
+    a.busy = false
+    a.locked = false
+    a.accept_browse(moves(40))
+    scene.invalidate()
+    let _ = scene.step_with(a,mut sh,ui.OutlineText {},draw)
+    assert scene.focused() == sheet_key().child("find").child("box").child("text")
+    let rows = sheet_key().child("panes").child("rows")
+    let .Some(r) = scene.rect_of(rows) else { assert false; return }
+    scene.input_with(mut a,.Wheel { x: r.x+40.0,y: r.y+90.0,dx: 0.0,dy: 120.0 },draw,update)
+    assert a.refs.offset > 0
+    for _ in 0..20u64 { scene.input_with(mut a,.Key { key: .Down },draw,update) }
+    assert a.refs.cursor == 20 && a.refs.offset >= 21*44-a.refs.room.to_i64()
+    scene.input_with(mut a,.Key { key: .PageUp },draw,update)
+    assert a.refs.cursor < 20
+    scene.input_with(mut a,.Commit { text: "step 39" },draw,update)
+    assert a.refs.rows.len() == 1 && a.query == ""
+    scene.input_with(mut a,.Key { key: .Enter },draw,update)
+    assert a.sheet == .None && a.page == .History && a.repo.commits[a.rows[a.selected]].id.starts_with("ccc")
+}
+
+test "a lost commit becomes a branch only through a review" {
+    let a = browsing(true)
+    a.act(.Browse(.Name("rescue")))
+    a.act(.Browse(.Branch))
+    assert a.sheet == .None && a.pending is .Some(job) && job.task is .Prepare { action: .Branch { name: "rescue",.. },.. }
+    let b = browsing(true)
+    b.read_only = true
+    b.act(.Browse(.Branch))
+    assert b.sheet == .Browse && b.pending.is_none()
+}
+
+test "dropping marked commits asks for one replay and refuses merges and gaps" {
+    let a = sample()
+    a.pending = .None
+    a.busy = false
+    a.locked = false
+    let root = "dddddddddddddddddddddddddddddddddddddddd"
+    a.repo.commits[0].parents = [a.repo.commits[1].id.clone()]
+    a.repo.commits[1].parents = [a.repo.commits[2].id.clone()]
+    a.repo.commits[2].parents = [root.clone()]
+    let ids = [a.repo.commits[0].id.clone(),a.repo.commits[1].id.clone()]
+    a.act(.Mark(1,ids[1].clone(),false))
+    a.act(.Mark(0,ids[0].clone(),false))
+    a.act(.Selection(.Drop))
+    let .Some(job) = a.pending.clone() else { assert false; return }
+    let .Prepare { action: .Run(r),.. } = job.task else { assert false; return }
+    assert r.op == .Rebase && r.id == root && r.steps.len() == 3 && lizard.core.only_drops(r.steps) == 2
+    assert r.steps[0].verb == .Pick && r.steps[2].id == ids[0] && a.marks.is_empty()
+    let b = sample()
+    b.pending = .None
+    b.busy = false
+    b.locked = false
+    b.repo.commits[0].parents = [ids[1].clone(),root]
+    b.act(.Mark(0,ids[0].clone(),false))
+    b.act(.Selection(.Drop))
+    assert b.pending.is_none() && b.error.contains("merge") && b.marks.len() == 1
+}

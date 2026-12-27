@@ -1,0 +1,143 @@
+namespace lizard
+
+// The displayed history is reverse topological. Keep marks oldest first
+// regardless of click order, and retain full identities to reject stale rows.
+pub struct MarkedCommit { row: u64, id: str }
+@derive(Copy,Eq) pub enum SelectionAction { Compare, Copy, Pin, Pick, Revert, Drop, Clear }
+
+pub fn App.marked(a: App, row: u64) -> bool {
+    for mark in a.marks { if mark.row == row { return true } }
+    false
+}
+
+priv fn App.matches_row(a: App, row: u64, id: str) -> bool {
+    row < a.rows.len() && a.rows[row] < a.repo.commits.len() && a.repo.commits[a.rows[row]].id == id
+}
+
+pub fn App.mark(mut a: App, row: u64, id: str, range: bool) {
+    if !a.overview() || a.stale || !a.matches_row(row,id) { return }
+    let first = if range { std.num.min(a.selected,row) } else { row }
+    let last = if range { std.num.max(a.selected,row) } else { row }
+    if last >= a.rows.len() { return }
+    if last-first >= lizard.core.PICK_LIMIT { a.error = "Select up to 20 commits."; return }
+    let marks = a.marks.clone()
+    for pos in first..last+1 {
+        let at: u64 = 0
+        while at < marks.len() && marks[at].row > pos { at += 1 }
+        if at < marks.len() && marks[at].row == pos {
+            if !range { let _ = marks.remove(at) ?? return }
+        } else {
+            if marks.len() >= lizard.core.PICK_LIMIT { a.error = "Select up to 20 commits."; return }
+            let item = MarkedCommit { row: pos,id: a.repo.commits[a.rows[pos]].id.clone() }
+            marks.insert(at,move item) ?? return
+        }
+    }
+    a.marks = move marks
+    a.error = ""
+    if !range && row != a.selected { a.select(row) }
+}
+
+pub fn App.selection(mut a: App, op: SelectionAction) {
+    if op == .Clear { a.marks = []; a.error = ""; return }
+    if !a.overview() || a.marks.is_empty() { return }
+    for mark in a.marks {
+        if a.stale || !a.matches_row(mark.row,mark.id) {
+            a.marks = []
+            a.error = "History changed. Select the commits again."
+            return
+        }
+    }
+    let first = a.marks[0].row
+    match op {
+        .Clear => {}
+        .Copy => {
+            let ids = ""
+            for mark in a.marks {
+                if ids != "" { ids.push("\n") }
+                ids.push(mark.id)
+            }
+            a.copy = move ids
+        }
+        .Compare => if a.marks.len() == 2 {
+            let tip = a.marks[1].row
+            a.base = a.marks[0].id.clone()
+            a.marks = []
+            a.inspecting = true
+            a.select(tip)
+        }
+        .Pin => if !a.read_only {
+            for mark in a.marks {
+                let c = a.repo.commits[a.rows[mark.row]]
+                a.workspace.pin(a.repo.root,c.id,c.subject)
+            }
+            a.marks = []
+            a.nav_offset = 0
+            a.rebuild_nav()
+            a.dirty = true
+        }
+        .Revert => if !a.read_only && a.repo.session == "" && a.repo.branch != "" {
+            if a.marks.len() == 1 { a.marks = []; a.select(first); a.choose(.Revert); return }
+            let picks: Vec<lizard.core.PickSource> = []
+            for mark in a.marks {
+                let c = a.repo.commits[a.rows[mark.row]]
+                if c.parents.len() > 1 { a.error = "Revert a merge separately."; return }
+                picks.push(pick_source(c))
+            }
+            // Marks keep the list's order, so the newest is undone first.
+            a.marks = []
+            a.prepare(.Run(lizard.core.Request { op: .Revert,id: picks[0].id.clone(),picks: move picks }))
+        }
+        .Drop => {
+            let ids: Vec<str> = []
+            for mark in a.marks { ids.push(mark.id.clone()) }
+            a.drop_commits(ids)
+            if a.error == "" { a.marks = [] }
+        }
+        .Pick => if !a.read_only && a.repo.session == "" {
+            for mark in a.marks {
+                if a.repo.commits[a.rows[mark.row]].parents.len() > 1 {
+                    a.error = "Cherry-pick a merge separately to choose its mainline."
+                    return
+                }
+            }
+            let marks = std.mem.replace(mut a.marks,[])
+            a.select(first)
+            a.choose(.Pick)
+            if marks.len() > 1 {
+                a.toggle_batch()
+                for i in 1..marks.len() { a.toggle_pick(marks[i].row) }
+            }
+        }
+    }
+}
+
+// Dropping is one reviewed replay of everything above the oldest choice.
+// The steps come from the list on screen and Git checks them again.
+pub fn App.drop_commits(mut a: App, ids: Vec<str>) {
+    if a.read_only || a.stale || a.repo.session != "" || a.repo.branch == "" || ids.is_empty() { return }
+    let steps: Vec<lizard.core.ReplayStep> = []
+    let left = ids.len()
+    let next = a.repo.head.clone()
+    let kept = false
+    let base = ""
+    // One kept commit is needed below the choice, or Git has nothing to replay.
+    while left > 0 || !kept {
+        let found = std.u64.MAX
+        for i in 0..a.repo.commits.len() { if a.repo.commits[i].id == next { found = i; break } }
+        if found == std.u64.MAX { a.error = if left > 0 { "Choose commits on ${a.repo.branch}." } else { "Load more history first." }; return }
+        let c = a.repo.commits[found]
+        if c.parents.len() != 1 {
+            a.error = if c.parents.is_empty() { "The first commit has to stay. Use Reset to keep only that one." } else { "Dropping stops at merges. Choose commits on ${a.repo.branch} made after its last merge." }
+            return
+        }
+        let chosen = ids.contains(c.id)
+        if chosen { left -= 1 } else { kept = true }
+        steps.push(lizard.core.ReplayStep { id: c.id.clone(),parent: c.parents[0].clone(),subject: c.subject.clone(),verb: if chosen { .Drop } else { .Pick } })
+        if steps.len() > 60 { a.error = "Drop works on the last 60 commits."; return }
+        next = c.parents[0].clone()
+        base = next.clone()
+    }
+    let order: Vec<lizard.core.ReplayStep> = []
+    for i in 0..steps.len() { order.push(steps[steps.len()-1-i].clone()) }
+    a.prepare(.Run(lizard.core.Request { op: .Rebase,id: base,steps: move order }))
+}

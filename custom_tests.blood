@@ -1,0 +1,87 @@
+namespace lizard
+
+test "saved commands are reviewed as exact arguments and wait for trust" {
+    let a = sample()
+    a.pending = .None
+    a.busy = false
+    a.locked = false
+    let scene = ui.Scene.open<Msg>(4096,1440.0,860.0)
+    let sh = ui.FakeShell {}
+    a.act(.Custom(.Open))
+    assert a.sheet == .Custom && a.custom_list().len() == 5
+    a.act(.Custom(.Add))
+    a.act(.Custom(.Name("Compare")))
+    a.act(.Custom(.Line("log \"{branch}")))
+    a.act(.Custom(.Save))
+    assert a.sheet_problem != "" && a.custom.stage == .Edit
+    a.act(.Custom(.Line("log --oneline {branch}..{commit}")))
+    a.act(.Custom(.Save))
+    assert a.workspace.custom_saved && a.workspace.custom.len() == 6 && a.dirty && a.custom.stage == .List && a.custom.cursor == 5
+    let _ = scene.step_with(a,mut sh,ui.OutlineText {},draw)
+    scene.input_with(mut a,.Key { key: .Enter },draw,update)
+    assert a.custom.stage == .Review && a.custom.args == ["log","--oneline","main..${a.repo.head}"]
+    // Without trust neither the key nor the message starts anything.
+    a.act(.Custom(.Run))
+    assert a.pending.is_none()
+    let _ = scene.step_with(a,mut sh,ui.OutlineText {},draw)
+    scene.input_with(mut a,.Key { key: .Enter },draw,update)
+    assert a.trusted_commands == a.repo.root && a.pending.is_none()
+    let _ = scene.step_with(a,mut sh,ui.OutlineText {},draw)
+    let .Some(r) = scene.rect_of(sheet_key().child("body").child("actions").child("run")) else { assert false; return }
+    scene.input_with(mut a,.Down { x: r.x+r.w*0.5,y: r.y+r.h*0.5 },draw,update)
+    scene.input_with(mut a,.Up { x: r.x+r.w*0.5,y: r.y+r.h*0.5 },draw,update)
+    assert a.pending is .Some(job) && job.task is .Custom { root,args } && root == a.repo.root && args == a.custom.args && a.locked && a.writing
+    // Escape asks Git to stop. It does not close the sheet over a running command.
+    a.act(.Cancel)
+    assert a.stopping && a.sheet == .Custom
+    a.accept(Reply { ticket: a.ticket,outcome: .Ran(lizard.core.CommandRun { output: "one",code: 1 }) })
+    assert a.custom.run is .Some(run) && run.code == 1 && a.pending is .Some(next) && next.task is .Load { .. } && !a.stopping
+    a.accept(Reply { ticket: a.ticket,outcome: .Failed("gone") })
+    assert a.sheet_problem == "gone"
+    a.act(.Cancel)
+    assert a.custom.stage == .List
+    a.act(.Cancel)
+    assert a.sheet == .None && a.overview()
+}
+
+test "row menus offer only the saved commands that use that row" {
+    let a = sample()
+    a.pending = .None
+    a.busy = false
+    a.locked = false
+    a.workspace.custom_saved = true
+    a.workspace.custom = [lizard.core.CustomCommand { name: "Describe",line: "describe {commit}" },lizard.core.CustomCommand { name: "Since",line: "log {branch}" }]
+    let id = a.repo.commits[1].id.clone()
+    let found: Vec<Msg> = []
+    for item in context_menu_items(a,.Commit(1,id.clone())) {
+        assert item.label != "Since"
+        if item.label == "Describe" { found.push(item.msg.clone()) }
+    }
+    assert found.len() == 1
+    a.act(found[0].clone())
+    assert a.custom.stage == .Review && a.custom.args == ["describe",id.clone()]
+    a.act(.Cancel)
+    a.act(.Cancel)
+    a.read_only = true
+    for item in context_menu_items(a,.Commit(1,id)) { assert item.label != "Describe" }
+    a.act(.Custom(.Open))
+    assert a.sheet == .None
+}
+
+test "wheel over saved commands scrolls and typing goes to the fields" {
+    let a = sample()
+    a.pending = .None
+    a.busy = false
+    a.locked = false
+    let scene = ui.Scene.open<Msg>(4096,1440.0,860.0)
+    let sh = ui.FakeShell {}
+    a.act(.Custom(.Open))
+    let _ = scene.step_with(a,mut sh,ui.OutlineText {},draw)
+    let .Some(r) = scene.rect_of(sheet_key().child("sheet-head").child("add")) else { assert false; return }
+    scene.input_with(mut a,.Down { x: r.x+r.w*0.5,y: r.y+r.h*0.5 },draw,update)
+    scene.input_with(mut a,.Up { x: r.x+r.w*0.5,y: r.y+r.h*0.5 },draw,update)
+    let _ = scene.step_with(a,mut sh,ui.OutlineText {},draw)
+    assert scene.focused() == sheet_key().child("form").child("name")
+    scene.input_with(mut a,.Commit { text: "Show" },draw,update)
+    assert a.custom.draft.name == "Show" && a.query == ""
+}

@@ -1,0 +1,81 @@
+namespace lizard
+
+priv fn reviews_view(a: App, mut v: ui.View<Msg>, w: f32) {
+    if a.publishing is .Some(s) { publish_view(a,mut v,w,s); return }
+    if a.discussion is .Some(data) && a.pull is .Some(i) { discussion_view(a,mut v,w,data,i); return }
+    if a.composing { review_composer(a,mut v,w); return }
+    let project = a.repo.project
+    let d = lizard.core.destination(project)
+    v.col("reviews", ui.Box { h: .Fill, gap: 12.0, pad: ui.Insets.all(18.0) }) { mut v =>
+        v.row("header", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            headline(mut v, "Pull requests")
+            if a.pulls is .Some(items) { badge(mut v, "count", "${items.len()}", ACCENT) }
+            v.space()
+            if a.busy { button(mut v, "stop", "Cancel", .Cancel, false) }
+            else { button(mut v, "done", "Close", .Cancel, false) }
+        }
+        rule(mut v, "line", false)
+        if project == "" {
+            txt(mut v, "offline", "Choose a supported origin to load reviews.", 13.0, SOFT)
+            txt(mut v, "stored", "Saved review links remain available under Stacked branches.", 12.0, DIM)
+            return
+        }
+        txt(mut v, "project", "${d.host}/${d.path}", 13.0, ACCENT)
+        if a.busy { txt(mut v, "loading", "Reading open pull requests…", 13.0, SOFT); return }
+        if !a.read_only { button(mut v,"new","New pull request…",.NewReview,false) }
+        let .Some(items) = a.pulls else {
+            txt(mut v, "authorize", "View public requests or use your saved Git credential for ${d.host}.", 13.0, SOFT)
+            v.col("buttons", ui.Box { gap: 8.0, align: .Start }) { mut v =>
+                button(mut v, "load", "Load public reviews", .LoadReviews, true)
+                if !a.read_only { quiet(mut v, "token", "Use saved Git credential…", .SavedReviews) }
+            }
+            return
+        }
+        v.row("actions", ui.Box { align: .Center, gap: 10.0 }) { mut v =>
+            button(mut v, "reload", "Change connection", .Reviews, false)
+            txt(mut v, "limit", "Latest 30 open requests at last load", 12.0, DIM)
+        }
+        if items.is_empty() { txt(mut v, "empty", "No open pull requests.", 13.0, SOFT) }
+        v.scroll("pulls", ui.Box { gap: 6.0, h: .Fill }) { mut v =>
+            for i in 0..items.len() {
+                let pr = items[i]
+                let selected = a.pull == .Some(i)
+                v.col_ix(i, ui.Box { gap: 8.0, pad: ui.Insets.all(12.0), style: clickable(mut v, selected, 8.0) }) { mut v =>
+                    v.on_click(.SelectReview(i))
+                    v.row("subject", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+                        mono(mut v, "number", "#${pr.number}", 12.0, ACCENT)
+                        txt(mut v, "title", fit(mut v, pr.title, w-170.0, 13.0, ui.FACE_MEDIUM), 13.0, INK)
+                    }
+                    txt(mut v, "author", fit(mut v, "${pr.author}    ${pr.source}  →  ${pr.destination}", w-68.0, 12.0, ui.FACE_MEDIUM), 12.0, SOFT)
+                    v.row("status", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+                        let label = if pr.draft { "Draft" } else if pr.decision == "" { "Decision unknown" } else { pr.decision.replace("_", " ") }
+                        badge(mut v, "review", label, if pr.decision == "APPROVED" && !pr.draft { GREEN } else { SOFT })
+                        let checks = if pr.checks.is_empty() { "Checks unavailable" } else if pr.failures > 0 { "${pr.failures} failed" } else if pr.waiting > 0 { "${pr.waiting} pending" } else { "Checks clear" }
+                        badge(mut v, "checks", checks, if pr.failures > 0 { RED } else if pr.waiting > 0 { GOLD } else if pr.checks.is_empty() { DIM } else { GREEN })
+                    }
+                    if selected {
+                        txt(mut v, "merge", "Mergeability    ${pr.mergeable}", 12.0, SOFT)
+                        for j in 0..std.num.min(20u64, pr.checks.len()) {
+                            let check = pr.checks[j]
+                            v.row_ix(j, ui.Box { gap: 6.0, align: .Center }) { mut v =>
+                                txt(mut v, "check", fit(mut v, check.name, w-222.0, 12.0, ui.FACE_MEDIUM), 12.0, INK)
+                                v.space()
+                                mono(mut v, "result", check.state, 11.0, DIM)
+                            }
+                        }
+                        v.row("review", ui.Box { gap: 7.0 }) { mut v =>
+                            button(mut v, "open", "Open on ${d.label}", .OpenReview(i), false)
+                            button(mut v,"discussion","Discussion",.Discussion(i),false)
+                        }
+                        if pr.base != "" && pr.head != "" && (d.host!="gitlab.com" || pr.start!="") {
+                            v.row("tools",ui.Box {gap:7.0}) { mut v =>
+                                button(mut v, "compare", "Compare locally", .ReviewPair(i), false)
+                                if !a.read_only { quiet(mut v,"submit","Review…",.Publish(.Review(i))) }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,486 @@
+namespace lizard.git
+
+pub const ENV_KEYS: [str; 8] = ["HOME", "PATH", "USERPROFILE", "SystemRoot", "TMPDIR", "XDG_CONFIG_HOME", "USER", "LANG"]
+
+// Do not inherit GIT_DIR, GIT_INDEX_FILE, GIT_CONFIG_COUNT or a pager.
+priv fn command(root: str, args: Vec<str>, scratch: Option<Scratch>) -> std.sys.Command needs { std.sys.Env } {
+    let cmd = std.sys.command(executable())
+    // Worktree rule edits use the same hook and global filter isolation as inspection.
+    let editing_rules = args[0]=="apply" && (args.contains("--include=.gitignore") || args.contains("--include=.gitattributes"))
+    let writing = mutable(args) && scratch.is_none() && !editing_rules
+    let env: Vec<str> = ["LC_ALL=C", "GIT_TERMINAL_PROMPT=0", "GIT_NO_LAZY_FETCH=1", "GIT_OPTIONAL_LOCKS=0"]
+    for name in ENV_KEYS {
+        if std.sys.Env.var(name) is .Some(value) { env.push("$name=$value") }
+    }
+    // Submodule maintenance runs with inspection isolation, even for the
+    // two reviewed writes. Deny every Git transport including local clones.
+    if args[0]=="submodule" || (args[0]=="-C" && args.contains("switch")) {
+        env.push("GIT_ALLOW_PROTOCOL=")
+        env.push("GIT_NO_REPLACE_OBJECTS=1")
+    }
+    if !writing {
+        env.push("GIT_CONFIG_NOSYSTEM=1")
+        env.push(if std.os.target_os() == 2 { "GIT_CONFIG_GLOBAL=NUL" } else { "GIT_CONFIG_GLOBAL=/dev/null" })
+    }
+    env.push("GIT_EDITOR=true")
+    if scratch is .Some(space) {
+        env.push("GIT_OBJECT_DIRECTORY=${space.objects}")
+        env.push("GIT_ALTERNATE_OBJECT_DIRECTORIES=${space.source}")
+        env.push("GIT_AUTHOR_NAME=Bloodline Preview")
+        env.push("GIT_COMMITTER_NAME=Bloodline Preview")
+        env.push("GIT_AUTHOR_EMAIL=preview@example.invalid")
+        env.push("GIT_COMMITTER_EMAIL=preview@example.invalid")
+        env.push("GIT_AUTHOR_DATE=2000-01-01T00:00:00Z")
+        env.push("GIT_COMMITTER_DATE=2000-01-01T00:00:00Z")
+    }
+    if writing {
+        // Native managers on Linux and Windows use the user session bus
+        // or profile paths. Keep ambient tokens and prompt programs out.
+        for name in ["SSH_AUTH_SOCK","XDG_RUNTIME_DIR","DBUS_SESSION_BUS_ADDRESS","AppData","LOCALAPPDATA"] {
+            if std.sys.Env.var(name) is .Some(value) { env.push("$name=$value") }
+        }
+        env.push("GCM_INTERACTIVE=never")
+        env.push("GIT_SSH_COMMAND=ssh -o BatchMode=yes -o StrictHostKeyChecking=yes")
+    }
+    cmd.env = .Some(move env)
+    cmd.timeout_ns = if args[0] == "ls-remote" || args[0] == "clone" || args[0] == "fetch" || args[0] == "push" { 120_000_000_000 } else { 15_000_000_000 }
+    // The first directory lookup may wait for a macOS privacy decision.
+    // Only this read gets additional time. Cancellation still polls at 75 ms.
+    if std.os.target_os()==1 && args==["rev-parse","--show-toplevel"] { cmd.timeout_ns = 45_000_000_000 }
+    cmd.cwd = root.clone()
+    cmd.args = ["--no-pager", "-c", "color.ui=false", "-c", "core.quotePath=false", "-c", "core.fsmonitor=false",
+        "-c", "diff.submodule=short", "-c", "log.showSignature=false", "-c", "maintenance.auto=false"]
+    if writing && (args[0]=="fetch" || args[0]=="push" || args[0]=="clone" || args[0]=="ls-remote") {
+        cmd.args.push("-c")
+        cmd.args.push("core.askPass=")
+    }
+    if !writing {
+        cmd.args.push("-c")
+        cmd.args.push(if std.os.target_os() == 2 { "core.hooksPath=NUL" } else { "core.hooksPath=/dev/null" })
+        cmd.args.push("-c")
+        cmd.args.push("submodule.recurse=false")
+    }
+    // Git stash push -u uses internal pathspec magic to clean captured
+    // paths. The global literal flag breaks it, even on a successful exit.
+    if args[0] != "stash" { cmd.args.push("--literal-pathspecs") }
+    for arg in args { std.sys.arg(mut cmd, arg) }
+    cmd
+}
+
+pub fn run(root: str, args: Vec<str>) -> str needs { std.sys.Env, Interest, std.sys.Process } fails { Problem } { run_diff(root, args, false)? }
+
+priv fn run_diff(root: str, args: Vec<str>, no_index: bool) -> str needs { std.sys.Env, Interest, std.sys.Process } fails { Problem } {
+    invoke(root, args, no_index, "")?
+}
+
+pub fn invoke(root: str, args: Vec<str>, no_index: bool, input: str) -> str needs { std.sys.Env, Interest, std.sys.Process } fails { Problem } {
+    execute_git(root, args, no_index, input, .None)?
+}
+
+priv fn execute_git(root: str, args: Vec<str>, no_index: bool, input: str, scratch: Option<Scratch>) -> str needs { std.sys.Env, Interest, std.sys.Process } fails { Problem } {
+    let data = capture(root, args, no_index, input, scratch)?
+    if (try data.to_str()) is .Ok(s) { return s }
+    if args.contains("-z") && (args[0] == "status" || args[0] == "ls-tree" || args[0] == "ls-files") { return path_records(data,args)? }
+    if !needs_bytes(args) && (args[0] == "diff" || args[0] == "show") && input == "" {
+        let quoted = command(root,args,scratch)
+        quoted.args[4] = "core.quotePath=true"
+        let output = collect(quoted,"Git ${args[0]}","",false,false,no_index)?
+        if (try output.to_str()) is .Ok(text) { return text }
+    }
+    fail Problem { message: "Git returned non-UTF-8 data. Cannot display it safely." }
+}
+
+priv fn capture(root: str, args: Vec<str>, no_index: bool, input: str, scratch: Option<Scratch>) -> std.bytes.Bytes needs { std.sys.Env, Interest, std.sys.Process } fails { Problem } {
+    if !Interest.current() { fail Problem { message: "Cancelled" } }
+    if args.is_empty() { fail Problem { message: "Missing Git operation." } }
+    let transport = args[0] == "ls-remote" || args[0] == "fetch" || args[0] == "push" || args[0] == "clone"
+    if transport && !Interest.transport() { fail Problem { message: "Transport cancelled." } }
+    let cmd = command(root, args, scratch)
+    if (args[0] == "status" || args[0] == "diff" || args[0] == "blame") && !mutable(args) {
+        let filters = passive_filter_args(root)?
+        if !filters.is_empty() {
+            let next: Vec<str> = []
+            for a in cmd.args {
+                if a == "--literal-pathspecs" {
+                    for f in filters { next.push(f.clone()) }
+                }
+                next.push(a.clone())
+            }
+            cmd.args = move next
+        }
+    }
+    if needs_bytes(args) {
+        if input != "" || scratch.is_some() { fail Problem { message: "Cannot apply partial changes to byte paths." } }
+        return raw_paths(cmd,no_index,args[0])?
+    }
+    // Parsed output must never contain stderr. For commands with no data
+    // result, both streams share one bounded pipe to retain Git diagnostics.
+    let quiet: Vec<str> = ["remote", "fetch", "push", "clone", "pull", "ls-remote"]
+    let diagnostic = !quiet.contains(args[0]) && mutable(args) && !args.contains("write-tree") && !args.contains("commit-tree") && args[0] != "-c" && args[0] != "hash-object"
+    let label = if args==["rev-parse","--show-toplevel"] { "Git rev-parse --show-toplevel" } else { "Git ${args[0]}" }
+    collect(cmd,label,input,transport,diagnostic,no_index)?
+}
+
+priv fn deadline_problem(cmd: std.sys.Command, label: str) -> Problem {
+    if label == "Git rev-parse --show-toplevel" || (label == "Git rev-parse" && cmd.args.contains("--show-toplevel")) {
+        return Problem { message: "Git rev-parse --show-toplevel timed out. Check folder access and try again." }
+    }
+    Problem { message: "$label timed out." }
+}
+
+priv fn collect(cmd: std.sys.Command, label: str, input: [u8], transport: bool, diagnostic: bool, no_index: bool) -> std.bytes.Bytes needs { std.sys.Process, Interest } fails { Problem } {
+    if !Interest.current() { fail Problem { message: "Cancelled" } }
+    let opts = std.sys.SpawnOptions { stdin: if input.len() == 0 { .Null } else { .Pipe }, stdout: .Capture, stderr: if diagnostic { .MergeStdout } else { .Null }, own_group: true, reset_sigpipe: true }
+    let child = try { std.sys.spawn_io(cmd, opts)? } catch {
+        std.sys.IoError { kind, .. } => fail Problem { message: "Could not start $label ($kind). Check folder access and your Git installation." }
+    }
+    if input.len() != 0 {
+        try { child.write_all(input)? } catch {
+            std.sys.IoError { .. } => { child.abort(); fail Problem { message: "Git could not read the selected hunk." } }
+        }
+        child.close_stdin()
+    }
+    let data = std.bytes.Bytes.new()
+    let started = std.perf.now_ns()
+    loop {
+        if transport && !Interest.transport() {
+            child.abort()
+            fail Problem { message: "Transport stopped. Check the remote state before retrying." }
+        }
+        if !Interest.current() || std.perf.now_ns() - started >= cmd.timeout_ns {
+            child.abort()
+            if !Interest.current() { fail Problem { message: "Cancelled" } }
+            fail deadline_problem(cmd,label)
+        }
+        let n = try { child.read_stdout_within(mut data, 75_000_000)? } catch {
+            std.sys.IoError { kind: .TimedOut, .. } | std.sys.IoError { kind: .WouldBlock, .. } |
+            std.sys.IoError { kind: .Other { code: 4 }, .. } => continue
+            std.sys.IoError { kind, .. } => {
+                child.abort()
+                fail Problem { message: "Could not read $label ($kind). Check folder access and try again." }
+            }
+        }
+        if n == 0 { break }
+        if data.len() > 8 * 1024 * 1024 {
+            child.abort()
+            fail Problem { message: "Git output exceeds 8 MiB. Narrow the selection." }
+        }
+    }
+    let result = try { child.close()? } catch {
+        std.sys.IoError { kind, .. } => fail Problem { message: "$label did not finish ($kind)." }
+    }
+    if !(result.status is .Code { code: 0 }) && !(no_index && result.status is .Code { code: 1 }) {
+        if transport {
+            fail Problem { message: "$label failed. Check the remote, connection and access. For HTTPS check your Git credential helper. For SSH check your agent and known hosts." }
+        }
+        if label == "Git rev-parse --show-toplevel" {
+            fail Problem { message: "Cannot resolve this repository. Check folder access and choose a Git checkout." }
+        }
+        let why = if diagnostic && data.len() < 4096 { (data.to_str() ?? "").trim() } else { "" }
+        fail Problem { message: if why == "" { if label == "Git rev-parse" { "Cannot resolve this repository or revision." } else { "$label failed." } } else { why } }
+    }
+    move data
+}
+
+pub fn line(root: str, args: Vec<str>) -> str needs { std.sys.Env, Interest, std.sys.Process } fails { Problem } {
+    let raw = run(root, args)?
+    if raw.ends_with("\n") { raw[0..raw.len()-1].clone() } else { move raw }
+}
+
+pub struct MergeStages { ours: str, base: str, theirs: str }
+
+// `git merge-file --object-id --stdout --diff3` exits with the conflict count (0..127).
+pub fn merge_file_diff3(root: str, stages: MergeStages) -> Option<str> needs { std.sys.Env, Interest, std.sys.Process } {
+    let args: Vec<str> = ["merge-file", "--object-id", "--stdout", "--diff3", stages.ours.clone(), stages.base.clone(), stages.theirs.clone()]
+    let cmd = command(root, args, .None)
+    let opts = std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true }
+    let child = (try std.sys.spawn_io(cmd, opts)).ok() ?? return .None
+    let data = std.bytes.Bytes.new()
+    let started = std.perf.now_ns()
+    loop {
+        if !Interest.current() || std.perf.now_ns() - started >= cmd.timeout_ns { child.abort(); return .None }
+        let n = try { child.read_stdout_within(mut data, 75_000_000)? } catch {
+            std.sys.IoError { kind: .TimedOut, .. } | std.sys.IoError { kind: .WouldBlock, .. } |
+            std.sys.IoError { kind: .Other { code: 4 }, .. } => continue
+            std.sys.IoError { .. } => { child.abort(); return .None }
+        }
+        if n == 0 { break }
+        if data.len() > 2 * 1024 * 1024 { child.abort(); return .None }
+    }
+    let result = (try child.close()).ok() ?? return .None
+    if result.status is .Code { code } && code >= 0 && code <= 127 {
+        (try data.to_str()).ok()
+    } else { .None }
+}
+
+// Account commands run outside every checkout, with no project configuration,
+// shell, inherited bearer tokens, curlrc, redirects, or diagnostic echo.
+priv fn account_cmd(program: str) -> std.sys.Command needs { std.sys.Env } {
+    let cmd = std.sys.command(program)
+    cmd.cwd = if std.os.target_os() == 2 { "C:\\" } else { "/" }
+    let env: Vec<str> = ["GIT_TERMINAL_PROMPT=0", "GCM_INTERACTIVE=never", "LC_ALL=C"]
+    for key in ["HOME", "USERPROFILE", "SystemRoot", "AppData", "LOCALAPPDATA", "PATH", "XDG_CONFIG_HOME", "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS"] {
+        if std.sys.Env.var(key) is .Some(value) { env.push("$key=$value") }
+    }
+    cmd.env = .Some(move env)
+    cmd.timeout_ns = 20_000_000_000
+    cmd
+}
+
+priv fn https(url: str, data: str, headers: bool) -> str needs { std.sys.Process, std.sys.Env, Interest } fails { Problem } {
+    let path = if std.os.target_os() == 2 { "C:\\Windows\\System32\\curl.exe" } else { "/usr/bin/curl" }
+    let cmd = account_cmd(path)
+    cmd.args = ["-q", "--globoff", "--silent", "--fail", "--proto", "=https", "--connect-timeout", "8", "--max-time", "18",
+        "--max-filesize", if headers { "4194304" } else { "65536" }, "--header", "Accept: application/json",
+        if headers { "--header" } else { "--data-binary" }, "@-", "--url", url.clone()]
+    try {
+        let bytes = collect(cmd, "Provider", data, false, false, false)?
+        bytes.to_str()?
+    } catch {
+        std.Malformed { .. } | Problem { .. } => fail Problem { message: "Provider connection failed. Check access and try again." }
+    }
+}
+
+priv fn raw_paths(cmd: std.sys.Command, no_index: bool, op: str) -> std.bytes.Bytes needs { std.sys.Process, Interest } fails { Problem } {
+    let err = Problem { message: "Git $op could not read the selected byte path." }
+    let argv: Vec<std.bytes.Bytes> = []
+    let program = std.bytes.Bytes.new()
+    program.push_str(cmd.program)
+    argv.push(move program)
+    let paths = false
+    for arg in cmd.args {
+        if paths && arg.starts_with("//bytes:") { argv.push(raw_argument(arg)?); continue }
+        if arg == "--" { paths = true }
+        let value = std.bytes.Bytes.new()
+        value.push_str(if arg == "core.quotePath=false" && !paths { "core.quotePath=true" } else { arg.clone() })
+        argv.push(move value)
+    }
+    let raw = std.sys.RawCommand.new(move argv)
+    raw.in_dir(cmd.cwd)
+    let env = std.sys.EnvMap.empty()
+    if cmd.env is .Some(items) {
+        for item in items {
+            let at = item.find("=") ?? fail err
+            env = (move env).set(item[0..at],item[at+1..item.len()]) ?? fail err
+        }
+    }
+    raw.env = .Some(move env)
+    // spawn_stdout_raw owns the read pipe and requires Inherit here.
+    let opts = std.sys.SpawnOptions { stdin: .Null, stdout: .Inherit, stderr: .Null, own_group: true, reset_sigpipe: true }
+    let child = try { std.sys.spawn_stdout_raw(raw,opts)? } catch { std.sys.IoError { kind, .. } => fail Problem { message: "Cannot start Git $op with a byte path ($kind)." } }
+    let data = std.bytes.Bytes.new()
+    let start = std.perf.now_ns()
+    loop {
+        if !Interest.current() || std.perf.now_ns()-start > cmd.timeout_ns || data.len() > 8388608 { child.abort(); fail err }
+        let n = try { child.read_within(mut data,75000000)? } catch {
+            std.sys.IoError { kind: .TimedOut, .. } | std.sys.IoError { kind: .WouldBlock, .. } | std.sys.IoError { kind: .Other { code: 4 }, .. } => continue
+            std.sys.IoError { kind, .. } => { child.abort(); fail Problem { message: "Git $op pipe failed ($kind)." } }
+        }
+        if n == 0 { break }
+    }
+    let result = (move child).close() ?? fail Problem { message: "Cannot wait for Git $op." }
+    if !(result is .Code { code: 0 }) && !(no_index && result is .Code { code: 1 }) { fail err }
+    move data
+}
+
+priv fn edited_rebase(root: str, args: Vec<str>, todo: str) -> str needs { std.sys.Env, std.sys.Process, Interest } fails { Problem } {
+    let cmd = command(root,args,.None)
+    let env = std.mem.replace(mut cmd.env,.None) ?? []
+    env.push("LIZARD_SEQUENCE=$todo")
+    env.push("GIT_SEQUENCE_EDITOR=sh -c 'printf %s \"$$LIZARD_SEQUENCE\" > \"$$1\"' lizard")
+    cmd.env = .Some(move env)
+    let output = collect(cmd,"Git rebase","",false,true,false)?
+    output.to_str() ?? "Rebase completed"
+}
+
+// User-initiated desktop launches have fixed executables and argv. No
+// repository directory, shell command, inherited stdin or captured output.
+priv fn desktop_child(program: str, args: Vec<str>) -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command(program)
+    cmd.args = args.clone()
+    if std.os.target_os()!=2 { cmd.cwd = "/" }
+    std.sys.spawn_io(cmd,std.sys.SpawnOptions { stdin: .Null,stdout: .Null,stderr: .Null,own_group: true,reset_sigpipe: true,detached: true })?
+}
+
+priv fn release_child(move child: std.sys.IoChild) -> bool needs { std.sys.Process } {
+    match std.sys.IoChild.detach(move child) {
+        .Ok(_) => true
+        .Err(std.sys.IoDetachError { child: remaining,.. }) => { remaining.abort(); false }
+    }
+}
+
+// The macOS host in Blood 0.0.23 exposes the material API but does not
+// propagate the current Reduce Motion preference into its capability set.
+// Absent in light appearance, so a failed read means light.
+pub fn dark_appearance() -> bool needs { std.sys.Process } {
+    if std.os.target_os()!=1 { return true }
+    let cmd = std.sys.command("/usr/bin/defaults")
+    cmd.args = ["read","-g","AppleInterfaceStyle"]
+    cmd.cwd = "/"
+    cmd.timeout_ns = 400_000_000
+    let value = std.sys.Process.run(cmd) ?? return true
+    value.stdout.trim()=="Dark"
+}
+
+pub fn reduced_motion() -> bool needs { std.sys.Process } {
+    if std.os.target_os()!=1 { return false }
+    let cmd = std.sys.command("/usr/bin/defaults")
+    cmd.args = ["read","com.apple.universalaccess","reduceMotion"]
+    cmd.cwd = "/"
+    cmd.timeout_ns = 400_000_000
+    let value = std.sys.Process.run(cmd) ?? return false
+    value.stdout.trim()=="1"
+}
+
+// JSON and authorization travel through stdin, never argv or a temporary
+// file. Quote both values for the system transport's config syntax.
+priv fn github_input(auth: str, body: str) -> str fails { Problem } {
+    let bearer = "Authorization: Bearer "
+    let bad = Problem { message: "Check the GitHub sign-in and request size." }
+    if !auth.starts_with(bearer) || !auth.ends_with("\n") || auth.len()<=bearer.len()+1 ||
+        !simple(auth[bearer.len()..auth.len()-1]) || !body.starts_with("{") || !body.ends_with("}") ||
+        body.len()>60000 || body.contains("\r") || body.contains("\n") || body.contains("\x00") { fail bad }
+    let safe = body.replace("\\","\\\\").replace("\"","\\\"")
+    "header = \"${auth.trim()}\"\ndata-binary = \"$safe\"\n"
+}
+
+priv fn github_json(url: str, auth: str, body: str, write: bool) -> str needs { std.sys.Process,std.sys.Env,Interest } fails { Problem } {
+    if !url.starts_with("https://api.github.com/repos/") && url!="https://api.github.com/graphql" { fail Problem { message: "Unknown GitHub destination." } }
+    let input = github_input(auth,body)?
+    let cmd = account_cmd(if std.os.target_os()==2 { "C:\\Windows\\System32\\curl.exe" } else { "/usr/bin/curl" })
+    cmd.args = ["-q","--silent","--fail","--proto","=https","--connect-timeout","8","--max-time","18",
+        "--max-filesize","4194304","--header","Content-Type: application/json","--config","-","--write-out","%{http_code}","--url",url.clone()]
+    let bad = Problem { message: if write { "Submission not confirmed. Check GitHub before retrying." } else { "Could not load GitHub checks." } }
+    let data = collect(cmd,"GitHub",input,false,false,false) ?? fail bad
+    let text = data.to_str() ?? fail bad
+    if !text.ends_with(if write { "201" } else { "200" }) { fail bad }
+    text[0..text.len()-3].clone()
+}
+
+// The key and the text go through a pipe, never through arguments. Redirects
+// are not followed, so another host can never receive them.
+priv fn assist_input(key: str, body: str) -> str fails { Problem } {
+    if (key != "" && !lizard.core.usable_key(key)) || !body.starts_with("{") || body.contains("\n") || body.contains("\r") || body.contains("\x00") { fail Problem { message: "Check the API key and try again." } }
+    let safe = body.replace("\\","\\\\").replace("\"","\\\"")
+    let auth = if key == "" { "" } else { "header = \"Authorization: Bearer $key\"\n" }
+    "${auth}data-raw = \"$safe\"\n"
+}
+priv fn assist_post(url: str, key: str, body: str) -> str needs { std.sys.Process,std.sys.Env,Interest } fails { Problem } {
+    let near = url.starts_with("http://127.0.0.1") || url.starts_with("http://localhost")
+    if !near && !url.starts_with("https://") { fail Problem { message: "A hosted provider needs https." } }
+    let input = assist_input(key,body)?
+    let cmd = account_cmd(if std.os.target_os()==2 { "C:\\Windows\\System32\\curl.exe" } else { "/usr/bin/curl" })
+    cmd.timeout_ns = 125_000_000_000
+    cmd.args = ["-q","--globoff","--silent","--noproxy","localhost,127.0.0.1","--proto",if near { "=http" } else { "=https" },"--connect-timeout","8","--max-time","120",
+        "--header","Content-Type: application/json","--config","-","--write-out","%{http_code}","--url",url.clone()]
+    let data = collect(cmd,"The AI provider",input,true,false,false) ?? fail Problem { message: if Interest.transport() { "The AI provider did not answer. Check the address and your connection." } else { "Stopped." } }
+    let text = data.to_str() ?? fail Problem { message: "The provider sent an answer that could not be read." }
+    if text.len() < 3 { fail Problem { message: "The AI provider did not answer. Check the address and your connection." } }
+    let code = text[text.len()-3..text.len()].clone()
+    match code {
+        "200" => text[0..text.len()-3].clone()
+        "401" | "403" => fail Problem { message: "The provider refused the API key." }
+        "404" => fail Problem { message: "The provider does not know this model or address." }
+        "429" => fail Problem { message: "The provider is busy or your limit is reached. Try again later." }
+        _ => fail Problem { message: "The provider answered with error $code." }
+    }
+}
+
+// The system `script` tool owns the pseudo terminal, because Blood has no API
+// for one. The first line of output names the device, which sets its size.
+priv fn shell_child(root: str, cols: u64, rows: u64) -> std.sys.IoChild needs { std.sys.Process,std.sys.Env } fails { Problem } {
+    if std.os.target_os() == 2 { fail Problem { message: "The terminal panel needs macOS or Linux. Open the external terminal instead." } }
+    let shell = std.sys.Env.var("SHELL") ?? ""
+    if !shell.starts_with("/") || shell.contains("'") || shell.contains("\n") { shell = if std.os.target_os() == 1 { "/bin/zsh" } else { "/bin/bash" } }
+    let start = "tty; stty rows $rows cols $cols; TERM=xterm-256color COLORTERM=truecolor TERM_PROGRAM=Bloodline exec '$shell' -l"
+    let cmd = std.sys.command("/usr/bin/script")
+    cmd.args = if std.os.target_os() == 1 { ["-q","/dev/null","/bin/sh","-c",start] } else { ["-q","-c",start,"/dev/null"] }
+    cmd.cwd = root.clone()
+    let opts = std.sys.SpawnOptions { stdin: .Pipe,stdout: .Capture,stderr: .MergeStdout,own_group: true,reset_sigpipe: true }
+    try { std.sys.spawn_io(cmd,opts)? } catch { std.sys.IoError { .. } => fail Problem { message: "Could not start a shell in this folder." } }
+}
+priv fn shell_size(device: str, cols: u64, rows: u64) needs { std.sys.Process,Interest } {
+    if !device.starts_with("/dev/") || device.contains("..") { return }
+    let cmd = std.sys.command("/bin/stty")
+    if std.os.target_os() != 1 { cmd = std.sys.command("/usr/bin/stty") }
+    cmd.args = [if std.os.target_os() == 1 { "-f" } else { "-F" },device.clone(),"rows","$rows","cols","$cols"]
+    cmd.timeout_ns = 2_000_000_000
+    let _: Option<std.bytes.Bytes> = try collect(cmd,"stty","",false,false,false)
+}
+
+priv const SEARCH_BYTES: u64 = 4194304
+// Read until the output, the time or the budget ends. A search is still
+// useful when it stops early, so what arrived is kept and marked as cut.
+priv fn capture_some(root: str, args: Vec<str>, seconds: u64) -> (str,bool) needs { std.sys.Env,std.sys.Process,Interest } fails { Problem } {
+    if !Interest.current() { fail Problem { message: "Cancelled" } }
+    let cmd = command(root,args,.None)
+    let opts = std.sys.SpawnOptions { stdin: .Null,stdout: .Capture,stderr: .Null,own_group: true,reset_sigpipe: true }
+    let child = try { std.sys.spawn_io(cmd,opts)? } catch { std.sys.IoError { .. } => fail Problem { message: "Could not start the search. Check your Git installation." } }
+    let data = std.bytes.Bytes.new()
+    let started = std.perf.now_ns()
+    let cut = false
+    loop {
+        if !Interest.current() { child.abort(); fail Problem { message: "Cancelled" } }
+        if data.len() > SEARCH_BYTES || std.perf.now_ns()-started > seconds*1_000_000_000 { cut = true; break }
+        let n = try { child.read_stdout_within(mut data,75_000_000)? } catch {
+            std.sys.IoError { kind: .TimedOut, .. } | std.sys.IoError { kind: .WouldBlock, .. } |
+            std.sys.IoError { kind: .Other { code: 4 }, .. } => continue
+            std.sys.IoError { .. } => { child.abort(); fail Problem { message: "Could not read the search results." } }
+        }
+        if n == 0 { break }
+    }
+    if cut { child.abort() }
+    else {
+        let result = try { child.close()? } catch { std.sys.IoError { .. } => fail Problem { message: "The search did not finish." } }
+        // Git grep exits with 1 when nothing matched.
+        if !(result.status is .Code { code: 0 }) && !(args[0] == "grep" && result.status is .Code { code: 1 }) { fail Problem { message: "Git could not run this search." } }
+    }
+    let text = std.bytes.Bytes.into_str_lossy(move data)
+    if cut {
+        // The last record can be half a line.
+        let end = text.len()
+        while end > 0 && text.byte(end-1) != 10 { end -= 1 }
+        text = text[0..end].clone()
+    }
+    (move text,cut)
+}
+
+priv const CUSTOM_BYTES: u64 = 1048576
+
+// A saved command keeps the person's configuration, hooks and pathspec
+// rules. It gets no terminal, no editor and no password prompt, so it can
+// fail but never hang on a question.
+priv fn capture_custom(root: str, args: Vec<str>) -> lizard.core.CommandRun needs { std.sys.Env,std.sys.Process,Interest } fails { Problem } {
+    let cmd = std.sys.command(executable())
+    let env: Vec<str> = ["LC_ALL=C","GIT_TERMINAL_PROMPT=0","GCM_INTERACTIVE=never","GIT_EDITOR=false","GIT_SEQUENCE_EDITOR=false","GIT_SSH_COMMAND=ssh -o BatchMode=yes -o StrictHostKeyChecking=yes"]
+    for name in ENV_KEYS { if std.sys.Env.var(name) is .Some(value) { env.push("$name=$value") } }
+    for name in ["SSH_AUTH_SOCK","XDG_RUNTIME_DIR","DBUS_SESSION_BUS_ADDRESS","AppData","LOCALAPPDATA"] {
+        if std.sys.Env.var(name) is .Some(value) { env.push("$name=$value") }
+    }
+    cmd.env = .Some(move env)
+    cmd.cwd = root.clone()
+    cmd.args = ["--no-pager","-c","color.ui=false"]
+    for arg in args { std.sys.arg(mut cmd,arg) }
+    let opts = std.sys.SpawnOptions { stdin: .Null,stdout: .Capture,stderr: .MergeStdout,own_group: true,reset_sigpipe: true }
+    let child = try { std.sys.spawn_io(cmd,opts)? } catch { std.sys.IoError { .. } => fail Problem { message: "Could not start Git. Check your Git installation." } }
+    let data = std.bytes.Bytes.new()
+    let started = std.perf.now_ns()
+    let run = lizard.core.CommandRun {}
+    loop {
+        if !Interest.transport() || std.perf.now_ns()-started > 120_000_000_000 { run.stopped = true; break }
+        if data.len() > CUSTOM_BYTES { run.cut = true; break }
+        let n = try { child.read_stdout_within(mut data,75_000_000)? } catch {
+            std.sys.IoError { kind: .TimedOut, .. } | std.sys.IoError { kind: .WouldBlock, .. } |
+            std.sys.IoError { kind: .Other { code: 4 }, .. } => continue
+            std.sys.IoError { .. } => { child.abort(); fail Problem { message: "Could not read the command output." } }
+        }
+        if n == 0 { break }
+    }
+    if run.stopped || run.cut { child.abort(); run.code = -1 }
+    else {
+        let result = try { child.close()? } catch { std.sys.IoError { .. } => fail Problem { message: "The command did not finish." } }
+        run.code = if result.status is .Code { code } { code.to_i64() } else { -1 }
+    }
+    run.output = std.bytes.Bytes.into_str_lossy(move data)
+    run
+}

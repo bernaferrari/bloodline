@@ -1,0 +1,52 @@
+namespace lizard
+
+priv fn pick_source(c: lizard.core.Commit) -> lizard.core.PickSource {
+    let parent = if c.parents.is_empty() { "" } else { c.parents[0].clone() }
+    lizard.core.PickSource { id: c.id.clone(),parent,subject: c.subject.clone() }
+}
+
+pub fn App.toggle_batch(mut a: App) {
+    a.error = ""
+    a.custom_picks = false
+    if !a.picks.is_empty() { a.picks = []; return }
+    if a.oid() == "" || a.parent_count()>1 { return }
+    a.cherry_staged = false
+    a.picks = [pick_source(a.repo.commits[a.rows[a.selected]])]
+}
+
+pub fn App.remove_pick(mut a: App, i: u64) {
+    if i>=a.picks.len() || a.picks[i].id == a.oid() { return }
+    let _ = a.picks.remove(i) ?? return
+    if a.picks.len() == 1 { a.custom_picks = false }
+    a.error = ""
+}
+
+pub fn App.move_pick(mut a: App, i: u64, down: bool) {
+    if i>=a.picks.len() || (!down && i==0) || (down && i+1>=a.picks.len()) { return }
+    a.picks.swap(i,if down { i+1 } else { i-1 })
+    a.custom_picks = true
+    a.error = ""
+}
+
+// History is in reverse topological order. Insert older sources before
+// their descendants until the user explicitly supplies a different order.
+pub fn App.toggle_pick(mut a: App, row: u64) {
+    if row>=a.rows.len() { return }
+    let c = a.repo.commits[a.rows[row]]
+    for i in 0..a.picks.len() {
+        if a.picks[i].id == c.id { a.remove_pick(i); return }
+    }
+    if c.parents.len()>1 { a.error = "Cherry-pick a merge separately to select its mainline."; return }
+    if a.picks.len()>=lizard.core.PICK_LIMIT { a.error = "Select up to 20 commits."; return }
+    let at = a.picks.len()
+    if !a.custom_picks {
+        for i in 0..row {
+            let id = a.repo.commits[a.rows[i]].id
+            for j in 0..a.picks.len() {
+                if id == a.picks[j].id { at = std.num.min(at,j); break }
+            }
+        }
+    }
+    a.picks.insert(at,pick_source(c)) ?? return
+    a.error = ""
+}

@@ -1,0 +1,74 @@
+namespace lizard
+
+priv fn found(texts: Vec<str>) -> lizard.core.CodeResults {
+    let raw = ""
+    for i in 0..texts.len() { raw.push("src/f${i/40}.ts\x00${i+1}\x001\x00${texts[i]}\n") }
+    lizard.core.CodeQuery { text: "rain" }.in_files(raw,false)
+}
+
+test "code search opens by keyboard, replaces older searches and opens a file at its line" {
+    let a = sample()
+    let scene = ui.Scene.open<Msg>(4096,1440.0,860.0)
+    let sh = ui.FakeShell {}
+    let _ = scene.step_with(a,mut sh,ui.OutlineText {},draw)
+    scene.input_with(mut a,.Key { key: .Char { ch: 'f' },mods: ui.Mods { cmd: true,shift: true } },draw,update)
+    let _ = scene.step_with(a,mut sh,ui.OutlineText {},draw)
+    assert a.code.open && scene.focused() == code_field_key() && a.pending.is_none()
+    scene.input_with(mut a,.Commit { text: "ra" },draw,update)
+    let old = a.ticket
+    let _ = scene.step_with(a,mut sh,ui.OutlineText {},draw)
+    scene.input_with(mut a,.Commit { text: "in" },draw,update)
+    assert a.ticket > old && a.pending is .Some(job) && job.task is .Code { query,.. } && query.text == "rain"
+    a.accept(Reply { ticket: old,outcome: .Code(found(["rain"])) })
+    assert a.code.rows.is_empty() && a.code.busy
+    let lines: Vec<str> = []
+    for i in 0..90u64 { lines.push("rain $i") }
+    a.accept(Reply { ticket: a.ticket,outcome: .Code(found(lines)) })
+    assert a.code.rows.len() == 93 && a.code.cursor == 1 && !a.busy
+    scene.invalidate()
+    let _ = scene.step_with(a,mut sh,ui.OutlineText {},draw)
+    scene.input_with(mut a,.Wheel { x: 700.0,y: 400.0,dy: 90.0 },draw,update)
+    assert a.code.offset == 90
+    let _ = scene.step_with(a,mut sh,ui.OutlineText {},draw)
+    scene.input_with(mut a,.Key { key: .Down },draw,update)
+    assert a.code.cursor == 2 && a.selected == 0
+    let _ = scene.step_with(a,mut sh,ui.OutlineText {},draw)
+    scene.input_with(mut a,.Key { key: .Enter },draw,update)
+    assert !a.code.open && a.target is .Some(.Working { path,line }) && path == "src/f0.ts" && line == 2
+    a.accept(Reply { ticket: a.ticket,outcome: .Reviewed(lizard.core.patch("one\nlet rain = 1\nrain",true)) })
+    assert a.finding && a.hits == [1u64,2] && a.hit == 0 && a.landing.is_none()
+}
+
+test "code search keeps lines selected between files and restores an interrupted diff" {
+    let a = sample()
+    a.act(.Select(1))
+    assert a.diff_read == .Queued
+    a.act(.Code(.Open))
+    a.code.rows = [.Group(0),.Hit(0,0),.Group(1),.Hit(1,0)]
+    a.code.cursor = 1
+    a.act(.Code(.Move(true)))
+    assert a.code.cursor == 3
+    a.act(.Code(.Move(false)))
+    assert a.code.cursor == 1
+    a.act(.Code(.Move(false)))
+    assert a.code.cursor == 1
+    a.act(.Cancel)
+    assert !a.code.open && a.pending is .Some(job) && job.task is .Review { .. } && a.selected == 1
+}
+
+test "a past change opens its commit at the matching line, loading it when needed" {
+    let a = sample()
+    let raw = "\x00${a.repo.commits[1].id}\x00Ana\x002026-12-01\x00First\n\ndiff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -3 +4 @@\n-rain\n+dry\n"
+    for known in [true,false] {
+        a.act(.Code(.Open))
+        a.act(.Code(.Query(if known { "rain" } else { "rain " })))
+        let r = lizard.core.CodeQuery { text: "rain" }.in_history(raw,false)
+        if !known { r.groups[0].id = "dddddddddddddddddddddddddddddddddddddddd" }
+        a.accept(Reply { ticket: a.ticket,outcome: .Code(move r) })
+        a.act(.Code(.Pick(1)))
+        if !known { assert a.pending is .Some(job) && job.task is .Load { id,.. } && id.starts_with("ddd"); break }
+        assert a.selected == 1 && a.inspecting
+        a.accept(Reply { ticket: a.ticket,outcome: .Reviewed(lizard.core.patch("diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -3 +4 @@\n-rain\n+dry\n",false)) })
+        assert a.finding && a.hits.len() == 1 && a.patch.lines[a.hits[a.hit]].tone == .Removed
+    }
+}

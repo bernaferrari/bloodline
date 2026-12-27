@@ -1,0 +1,100 @@
+namespace lizard
+
+priv fn changed_sample() -> App {
+    let a = sample()
+    a.pending = .None
+    a.busy = false
+    a.locked = false
+    a
+}
+
+test "setting up a provider needs consent and keeps the key out of the session" {
+    let a = changed_sample()
+    let scene = ui.Scene.open<Msg>(8192,1440.0,860.0)
+    let sh = ui.FakeShell {}
+    let _ = update(mut a,.Assist(.Setup),ui.Cmds.new<Msg>())
+    assert a.sheet == .Assist && !a.assist_ready()
+    let body = sheet_key().child("body")
+    for (name,text) in [("address","https://api.example.com/v1"),("model","small"),("key","dummy-key-1234")] {
+        scene.invalidate()
+        let _ = scene.step_with(a,mut sh,ui.OutlineText {},draw)
+        let .Some(r) = scene.rect_of(body.child(name)) else { assert false; return }
+        scene.input_with(mut a,.Down { x: r.x+20.0,y: r.y+r.h*0.5 },draw,update)
+        scene.input_with(mut a,.Up { x: r.x+20.0,y: r.y+r.h*0.5 },draw,update)
+        for ch in text.chars() { scene.input_with(mut a,.Key { key: .Char { ch } },draw,update) }
+    }
+    assert a.assist.address == "https://api.example.com/v1" && a.assist.key == "dummy-key-1234"
+    // Another application cannot be reached over plain http.
+    a.act(.Assist(.Address("http://api.example.com")))
+    a.act(.Assist(.Allow))
+    assert a.sheet_problem != "" && a.pending.is_none()
+    a.act(.Assist(.Address("https://api.example.com/v1")))
+    let _ = scene.step_with(a,mut sh,ui.OutlineText {},draw)
+    scene.input_with(mut a,.Key { key: .Enter },draw,update)
+    let .Some(job) = a.pending.clone() else { assert false; return }
+    let .KeepKey { provider,key } = job.task else { assert false; return }
+    assert key == "dummy-key-1234" && provider.host() == "api.example.com"
+    let kept = provider.clone()
+    kept.keyed = kept.host()
+    let _ = a.accept(Reply { ticket: a.ticket,outcome: .KeyKept(move kept),portraits: [] })
+    assert a.assist_ready() && a.assist.key == "" && a.sheet == .None && a.dirty
+    assert !std.json.encode(a.workspace).contains("dummy-key")
+    a.workspace.provider.address = "https://other.example.com"
+    assert !a.assist_ready()
+}
+
+test "a suggestion is read, shown, sent by an explicit press and only fills the message" {
+    let a = changed_sample()
+    let scene = ui.Scene.open<Msg>(8192,1440.0,860.0)
+    let sh = ui.FakeShell {}
+    a.page = .Changes
+    a.act(.Assist(.Message))
+    assert a.sheet == .Assist && a.assist.stage == .Setup && a.pending.is_none()
+    a.act(.Cancel)
+    a.workspace.provider = lizard.core.provider(true,"http://localhost:11434","small")
+    a.workspace.provider.allowed = a.workspace.provider.identity()
+    a.act(.Assist(.Message))
+    assert a.pending is .Some(job) && job.task is .Brief { .. } && !a.locked
+    // Enter before the text is on screen does nothing.
+    a.act(.Assist(.Send))
+    assert a.pending is .Some(job) && job.task is .Brief { .. }
+    let _ = a.accept(Reply { ticket: a.ticket,outcome: .Briefed(lizard.core.Brief { text: "exact text",files: 1 }),portraits: [] })
+    scene.invalidate()
+    let _ = scene.step_with(a,mut sh,ui.OutlineText {},draw)
+    let .Some(r) = scene.rect_of(sheet_key().child("body").child("actions").child("send")) else { assert false; return }
+    scene.input_with(mut a,.Down { x: r.x+r.w*0.5,y: r.y+r.h*0.5 },draw,update)
+    scene.input_with(mut a,.Up { x: r.x+r.w*0.5,y: r.y+r.h*0.5 },draw,update)
+    assert a.pending is .Some(job) && job.task is .Ask { text: "exact text",message: true,.. } && a.locked
+    // Escape stops the request and leaves the sheet where it was.
+    let _ = update(mut a,.Cancel,ui.Cmds.new<Msg>())
+    assert a.stopping && a.sheet == .Assist
+    let _ = a.accept(Reply { ticket: a.ticket,outcome: .Failed("Stopped."),portraits: [] })
+    assert a.sheet_problem == "Stopped." && !a.assist.asking && !a.locked
+    a.act(.Assist(.Send))
+    let _ = a.accept(Reply { ticket: a.ticket,outcome: .Advised(lizard.core.Advice { messages: ["First","Second line\n\nWhy it matters"] }),portraits: [] })
+    assert a.assist.stage == .Answer && a.message.subject == ""
+    scene.invalidate()
+    let _ = scene.step_with(a,mut sh,ui.OutlineText {},draw)
+    scene.input_with(mut a,.Key { key: .Down },draw,update)
+    assert a.assist.cursor == 1
+    scene.input_with(mut a,.Key { key: .Enter },draw,update)
+    assert a.sheet == .None && a.message.subject == "Second line" && a.message.body == "Why it matters" && !a.locked && !a.writing
+}
+
+test "a review reads the selected commit and copies its advice" {
+    let a = changed_sample()
+    a.workspace.provider = lizard.core.provider(true,"http://localhost:11434","small")
+    a.workspace.provider.allowed = a.workspace.provider.identity()
+    let id = a.repo.commits[0].id.clone()
+    a.act(.Assist(.ReviewCommit(id.clone())))
+    assert a.pending is .Some(job) && job.task is .Brief { purpose,.. } && purpose == .Commit(id)
+    a.accept_advice(lizard.core.Advice { summary: "Fine",risks: ["One"] })
+    a.act(.Assist(.Use))
+    assert a.sheet == .Assist
+    a.act(.Assist(.Copy))
+    assert a.copy == "Fine\n\nRisks\n- One\n"
+    a.read_only = true
+    a.act(.Cancel)
+    a.act(.Assist(.Review))
+    assert a.sheet == .None
+}

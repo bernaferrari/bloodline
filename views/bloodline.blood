@@ -1,0 +1,437 @@
+namespace lizard
+
+priv const SKY: u32 = 0x0a070c
+priv const MILK: u32 = 0xffefe6
+priv const ROSE: u32 = 0xff7584
+priv const MIST: u32 = 0xc3aeb4
+
+priv fn glass(mut v: ui.View<Msg>, rect: ui.Rect, r: f32, phase: f32, x: f32, y: f32, mode: f32, u: f32, t: f32, bits: u64, axis_x: f32 = 1.0, axis_y: f32 = 1.0) {
+    let _ = v.paint_rect(ui.PaintRect { at: rect,material: 1,radius: r,border_w: 1.0+phase,
+        fill: ui.Color { r: x,g: y,b: mode,a: 0.625+0.375*axis_x },
+        border_color: ui.Color { r: u,g: t,b: bits.to_f32(),a: 0.625+0.375*axis_y } })
+}
+
+priv fn spectrum(i: u64) -> u32 {
+    match i { 1 => 0xff9963,2 => 0xff679d,3 => 0xcb8fff,4 => 0x5edcfa,_ => 0xff5066 }
+}
+
+// The projected time axis determines both Bézier handles. Use the
+// same cubic for the glass shader, canvas fallback and replay light.
+priv fn axis(o: Observatory) -> (f32,f32) {
+    (std.f32.cos(o.camera.yaw),-std.f32.sin(o.camera.yaw)*std.f32.sin(o.camera.pitch))
+}
+
+// The playhead and commit label indicate the active row during replay.
+// Keep the selection ring for inspection without inflating the orb.
+priv fn Observatory.outlined(o: Observatory,row: u64) -> bool {
+    row==o.focus && (!o.playing || o.paused || o.reduced)
+}
+
+priv fn liquid(a: App, mut v: ui.View<Msg>, g: lizard.core.Lineage, family: Vec<u64>, w: f32, h: f32) {
+    let o = a.sky
+    glass(mut v,ui.Rect.new(0.0,0.0,w,h),0.0,o.phase,o.camera.yaw,o.camera.pitch,-2.0,0.0,0.0,0)
+    let (ax,ay) = axis(o)
+    for link in g.links {
+        let p = g.nodes[link.parent]
+        let q = g.nodes[link.child]
+        if o.playing && (p.row < o.focus || q.row < o.focus) { continue }
+        let radius = (p.r+q.r)*0.175
+        let handle = ((q.x-p.x)*ax+(q.y-p.y)*ay)*0.44
+        let extra = std.num.max((handle*ax).abs()-(q.x-p.x).abs(),(handle*ay).abs()-(q.y-p.y).abs())
+        let pad = radius*5.5+std.num.max(0.0f32,extra)
+        let x = std.num.min(p.x,q.x)-pad
+        let y = std.num.min(p.y,q.y)-pad
+        let rect = ui.Rect.new(x,y,(p.x-q.x).abs()+pad*2.0,(p.y-q.y).abs()+pad*2.0)
+        let mask = if o.spotlight != .None && !family.contains(link.child) { 8u64 } else { 0u64 }
+        let progress = if o.playing { 2.0+o.travel(q.row) } else { (link.child%5).to_f32()*0.2 }
+        glass(mut v,rect,radius,o.phase,p.x-x,p.y-y,progress,q.x-x,q.y-y,link.tint+mask,ax,ay)
+    }
+    let accent = o.glint(g)
+    for i in g.order {
+        let p = g.nodes[i]
+        if o.playing && p.row < o.focus { continue }
+        let chosen = o.outlined(p.row)
+        let r = p.r
+        let arrival = o.reveal(p.row)
+        let pad = r*3.6
+        let bits = p.tint+(if o.spotlight != .None && !family.contains(i) { 8u64 } else { 0u64 })+
+            (if chosen { 16u64 } else { 0u64 })+(if p.merge { 32u64 } else { 0u64 })
+        glass(mut v,ui.Rect.new(p.x-pad,p.y-pad,2.0*pad,2.0*pad),r,o.phase,arrival,if p.row==o.focus { accent } else { 0.0 },-1.0,0.0,0.0,bits)
+    }
+}
+
+priv fn orbit_dot(mut c: ui.canvas.Ctx,x:f32,y:f32,r:f32,ink:u32,alpha:f32) {
+    c.arc(pt(x,y),r*0.5,0.0,6.2831853,ui.canvas.StrokeStyle { ink:ui.Color.from_rgb(ink,alpha),width:r })
+}
+
+priv fn enamel(a: App, mut v: ui.View<Msg>, g: lizard.core.Lineage, family: Vec<u64>, w: f32, h: f32) {
+    v.canvas_static("paths",ui.Size { w,h }) { mut c =>
+        for edge in g.links {
+            let p = g.nodes[edge.parent]
+            let q = g.nodes[edge.child]
+            if a.sky.playing && (p.row < a.sky.focus || q.row < a.sky.focus) { continue }
+            let (ax,ay) = axis(a.sky)
+            let arm = ((q.x-p.x)*ax+(q.y-p.y)*ay)*0.44
+            let dx = arm*ax
+            let dy = arm*ay
+            let t = a.sky.travel(q.row)
+            let k = t*t*(3.0-2.0*t)
+            let tip = pt(p.x+k*(q.x-p.x)+3.0*t*(1.0-t)*(1.0-2.0*t)*dx,p.y+k*(q.y-p.y)+3.0*t*(1.0-t)*(1.0-2.0*t)*dy)
+            let h1 = pt(p.x+dx*t,p.y+dy*t)
+            let h2 = pt(p.x+(q.x-p.x)*t*t+(2.0*t-3.0*t*t)*dx,p.y+(q.y-p.y)*t*t+(2.0*t-3.0*t*t)*dy)
+            let ink = if a.sky.spotlight != .None && !family.contains(edge.child) { 0x392832u32 } else { spectrum(edge.tint) }
+            let r = (p.r+q.r)*0.32
+            c.cubic_bezier(pt(p.x,p.y),h1,h2,tip,stroke(ink,r))
+            c.cubic_bezier(pt(p.x,p.y),h1,h2,tip,stroke(0x43101f,r*0.6))
+        }
+    }
+    v.decorative()
+    let accent = a.sky.glint(g)
+    v.canvas_static("nodes",ui.Size { w,h }) { mut c =>
+        for i in g.order {
+            let p = g.nodes[i]
+            if a.sky.playing && p.row < a.sky.focus { continue }
+            let alpha = a.sky.reveal(p.row)
+            if alpha<=0.0 { continue }
+            let ink = if a.sky.spotlight != .None && !family.contains(i) { 0x493141u32 } else { spectrum(p.tint) }
+            let chosen = a.sky.outlined(p.row)
+            if chosen || p.merge {
+                c.arc(pt(p.x,p.y),p.r+5.0,0.0,6.283185,ui.canvas.StrokeStyle { ink:ui.Color.from_rgb(if chosen { MILK } else { ink },alpha),width:2.0 })
+            }
+            orbit_dot(mut c,p.x,p.y,p.r,ink,alpha)
+            orbit_dot(mut c,p.x,p.y,p.r*0.83,0x5b1026,alpha)
+            orbit_dot(mut c,p.x,p.y+p.r*0.19,p.r*0.62,ink,alpha)
+            orbit_dot(mut c,p.x-p.r*0.38,p.y-p.r*0.44,p.r*0.17,MILK,alpha)
+            if p.row==a.sky.focus && accent>0.0 {
+                c.arc(pt(p.x,p.y),p.r*0.84,0.0,6.283185,ui.canvas.StrokeStyle { ink:ui.Color.from_rgb(MILK,accent*0.24),width:2.0 })
+            }
+        }
+    }
+    v.decorative()
+}
+
+priv fn rotate_surface(mut v: ui.View<Msg>, row: u64 = std.u64.MAX) {
+    let span = std.num.min(v.width()*0.76,(v.height()-184.0)*1.65)
+    v.on_drag() { e =>
+        match e.kind {
+            .Start => .Some(.Orbit(.Grip))
+            .Move => .Some(.Orbit(.Drag(e.x-e.start_x,e.y-e.start_y,span)))
+            .End => .Some(.Orbit(.Release(row)))
+            .Cancel => .Some(.Orbit(.CancelDrag))
+        }
+    }
+    sky_wheel(mut v)
+}
+
+priv fn sky_wheel(mut v: ui.View<Msg>) {
+    v.on_input() { move e =>
+        match e.kind { .Wheel { dy,.. } => .Send(.Orbit(.Zoom(dy))), _ => .Pass }
+    }
+}
+
+priv struct Beacon { rect: ui.Rect, row: u64, ink: u32, label: str }
+
+priv fn beacons(a: App, mut v: ui.View<Msg>, g: lizard.core.Lineage, family: Vec<u64>, w: f32, h: f32) {
+    let used: Vec<Beacon> = []
+    for pass in 0..2u64 {
+        for p in g.nodes {
+            let active = p.row == a.sky.focus
+            if a.sky.playing && p.row < a.sky.focus { continue }
+            if !active && a.sky.dragging { continue }
+            if a.sky.reveal(p.row)<1.0 { continue }
+            if active != (pass == 0) { continue }
+            if a.sky.spotlight!=.None && !family.contains(p.row-a.sky.first) { continue }
+            let parent = 0u64
+            if a.sky.spotlight==.Parents {
+                for i in 0..a.sky.parents.len() {
+                    if a.sky.parents[i]==.Some(p.row) { parent=i+1; break }
+                }
+            }
+            let commit = a.repo.commits[a.rows[p.row]]
+            let head = commit.id == a.repo.head && a.repo.branch != ""
+            if !active && ((parent==0 && !head && commit.label == "") || used.len() >= 7) { continue }
+            let label = if head { fit(mut v,a.repo.branch,158.0,12.0,ui.FACE_MEDIUM) }
+                else if commit.label == "" { lizard.core.short(commit.id) }
+                else { fit(mut v,commit.label,158.0,12.0,ui.FACE_MEDIUM) }
+            let text = if parent>0 { "$parent  ·  $label" } else { move label }
+            let f = ui.Font.sized(12.0,ui.FACE_MEDIUM)
+            let wide = v.measure_text(text,f)+24.0
+            let x = std.num.clamp(p.x-wide*0.5,10.0f32,w-wide-10.0)
+            if p.x < 0.0 || p.x > w { continue }
+            for trial in 0..2u64 {
+                let above = (p.y < h*0.54) != (trial == 1)
+                let gap = p.r+24.0
+                let y = if above { p.y-gap-26.0 } else { p.y+gap }
+                if y < 12.0 || y+26.0 > h-32.0 { continue }
+                let rect = ui.Rect.new(x,y,wide,26.0)
+                let clear = true
+                for pin in used {
+                    let b = pin.rect
+                    if b.x < x+wide+6.0 && b.x+b.w > x-6.0 && b.y < y+31.0 && b.y+31.0 > y { clear = false }
+                }
+                for n in g.nodes {
+                    if n.x+n.r+6.0 > x && n.x-n.r-6.0 < x+wide && n.y+n.r+6.0 > y && n.y-n.r-6.0 < y+26.0 { clear = false }
+                }
+                if !clear { continue }
+                let ink = if active { MILK } else { spectrum(p.tint) }
+                let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(p.x-0.5,if above { y+26.0 } else { y-15.0 },1.0,15.0),fill: ui.Color.from_rgb(ink,0.58) })
+                let _ = v.paint_rect(ui.PaintRect { at: rect,fill: color(if active { 0xffeddf } else { 0x1e121b }),radius: 7.0,border_w: 1.0,border_color: ui.Color.from_rgb(ink,0.52) })
+                let _ = v.paint_text(text,ui.PaintText { at: ui.Rect.new(x+12.0,y+4.5,wide-16.0,18.0),font: f,color: color(if active { SKY } else { ink }) })
+                used.push(Beacon { rect,row: p.row,ink,label: move text })
+                break
+            }
+        }
+    }
+    // Paint marks must all be attached before the first interactive child.
+    for pin in used {
+        let r = pin.rect
+        v.col("pin${pin.row}",ui.Box { w: .Fixed(r.x+r.w),h: .Fixed(r.y+r.h),pad: ui.Insets { left: r.x,top: r.y } }) { mut v =>
+            let st = v.style(ui.Style { radius: 7.0,hover_bg: .Some(ui.Color.from_rgb(pin.ink,0.17)) })
+            v.rect("tag",ui.Box { w: .Fixed(r.w),h: .Fixed(r.h),style: st })
+            v.on_click(.Orbit(.Pick(pin.row)))
+            v.describe(if pin.row == a.sky.focus { ui.SELECTED } else { 0u8 },pin.label)
+            rotate_surface(mut v,pin.row)
+        }
+    }
+}
+
+// Camera-facing inserts sit inside the rim. Keep them separate from the
+// hit surfaces so a portrait never consumes a drag or an accessible label.
+priv fn orbit_faces(a: App, mut v: ui.View<Msg>, g: lizard.core.Lineage, family: Vec<u64>, w: f32,h: f32) {
+    let o = a.sky
+    for i in g.order {
+        let p = g.nodes[i]
+        if o.spotlight != .None && !family.contains(i) { continue }
+        if o.reveal(p.row)<1.0 { continue }
+        let size = g.face_size(i,o.focus,o.playing)
+        if size==0.0 { continue }
+        let x = p.x-size*0.5
+        let y = p.y-size*0.5
+        if x<0.0 || y<0.0 || x+size>w || y+size>h { continue }
+        let c = a.repo.commits[a.rows[p.row]]
+        if c.author=="" && c.email=="" { continue }
+        v.col("face$i",ui.Box { w:.Fixed(x+size),h:.Fixed(y+size),pad:ui.Insets { left:x,top:y } }) { mut v =>
+            let glass = v.style(ui.Style { radius:size*0.5,clip_children:true,bg:.Some(ui.Color.from_rgb(SKY,0.63)) })
+            v.row("inset",ui.Box { w:.Fixed(size),h:.Fixed(size),align:.Center,style:glass }) { mut v =>
+                if a.media.avatar(c.email) is .Some(photo) {
+                    v.image("photo",ui.Size { w:size,h:size },photo)
+                } else {
+                    let font = ui.Font.aligned(std.num.clamp(size*0.41,9.0f32,19.0f32),ui.FACE_SEMIBOLD,.Center)
+                    let st = v.style(ui.Style { font,color:.Some(color(MILK)) })
+                    v.text_box("initials",lizard.core.initials(c.author,c.email),.Fill,.Hug,st)
+                }
+            }
+        }
+        v.decorative()
+    }
+}
+
+priv fn stage(a: App, mut v: ui.View<Msg>, w: f32, h: f32) {
+    let o = a.sky
+    let g = lizard.core.lineage(a.repo,a.rows,o.first,o.camera,w,h)
+    for p in mut g.nodes {
+        for stats in a.sizes {
+            if stats.id == a.repo.commits[a.rows[p.row]].id {
+                p.r *= stats.scale()
+                break
+            }
+        }
+    }
+    // When zoomed, pin the focus to its original screen position. Selecting
+    // a different commit then brings it back into the frame.
+    if o.camera.zoom > 1.0 {
+        let (x,y) = o.anchor(g)
+        let fraction = 1.0-1.0/o.camera.zoom
+        for p in mut g.nodes {
+            p.x -= (x-w*0.5)*fraction
+            p.y -= (y-h*0.5)*fraction
+        }
+    }
+    let family = match o.spotlight { .Parents => g.ancestors(o.focus-o.first), .Author => a.by_author(), .None => [] }
+    v.stack("stage",ui.Box { w: .Fixed(w),h: .Fixed(h),style: surface(mut v,SKY) }) { mut v =>
+        if o.glass { liquid(a,mut v,g,family,w,h) }
+        else { enamel(a,mut v,g,family,w,h) }
+        if a.show_faces() { orbit_faces(a,mut v,g,family,w,h) }
+        v.rect("turn",ui.Box { w: .Fill,h: .Fill })
+        rotate_surface(mut v)
+        v.stack("labels",ui.Box { w: .Fill,h: .Fill }) { mut v => beacons(a,mut v,g,family,w,h) }
+        for i in g.order {
+            let p = g.nodes[i]
+            if o.playing && p.row < o.focus { continue }
+            if o.reveal(p.row)<1.0 { continue }
+            let radius = std.num.max(17.0f32,p.r+3.0)
+            let left = std.num.max(0.0f32,p.x-radius)
+            let top = std.num.max(0.0f32,p.y-radius)
+            let width = std.num.min(w,p.x+radius)-left
+            let height = std.num.min(h,p.y+radius)-top
+            if width < 1.0 || height < 1.0 { continue }
+            v.col("bead$i",ui.Box { w: .Fixed(left+width),h: .Fixed(top+height),pad: ui.Insets { left,top } }) { mut v =>
+                let st = v.style(ui.Style { radius,hover_bg: .Some(ui.Color.from_rgb(0xffd5b7,0.22)) })
+                v.rect("orb",ui.Box { w: .Fixed(width),h: .Fixed(height),style: st })
+                v.on_click(.Orbit(.Pick(p.row)))
+                let c = a.repo.commits[a.rows[p.row]]
+                v.describe(if p.row == o.focus { ui.SELECTED } else { 0u8 },"${lizard.core.short(c.id)}  ${c.author}  ${c.subject}")
+                rotate_surface(mut v,p.row)
+            }
+        }
+    }
+}
+
+priv fn sky_button(mut v: ui.View<Msg>, key: str, label: str, op: Orbit, active: bool) {
+    let st = ui.Style { radius: 7.0,bg: .Some(color(if active { 0x48202b } else { 0x23191f })),
+        hover_bg: .Some(color(0x50323d)),color: .Some(color(if active { ROSE } else { MILK })),font: ui.Font.sized(12.5,ui.FACE_MEDIUM) }
+    label_button(mut v,key,label,st,12.0,31.0,.Orbit(op))
+}
+
+priv fn parent_picker(a: App, mut v: ui.View<Msg>, width:f32) {
+    let o = a.sky
+    let source = a.repo.commits[a.rows[o.focus]]
+    let control = ui.Style { radius:6.0, bg:.Some(color(0x241820)),hover_bg:.Some(color(0x50323d)),
+        color:.Some(color(MILK)),font:ui.Font.sized(12.5,ui.FACE_MEDIUM) }
+    v.row("ancestry",ui.Box { h:.Fixed(35.0),gap:10.0,align:.Center,justify:.Center }) { mut v =>
+        if !o.trail.is_empty() {
+            label_button(mut v,"back","‹  Back",control,10.0,27.0,.Orbit(.ReturnToChild))
+            v.describe(0,"Return to previous commit (B)")
+        }
+        if source.parents.is_empty() { txt(mut v,"root","Root commit",12.0,MIST); return }
+        txt(mut v,"choose",if source.parents.len()==1 { "Parent" } else { "Follow parent" },12.0,MIST)
+        let available = std.num.min(295.0f32,(width-408.0)*0.5)
+        for i in o.parent_page..std.num.min(o.parent_page+2,o.parents.len()) {
+            let num = i+1
+            let id = lizard.core.short(source.parents[i])
+            if o.parents[i] is .Some(row) {
+                let c = a.repo.commits[a.rows[row]]
+                let text = fit(mut v,"$num   $id   ${c.subject}",available,12.5,ui.FACE_MEDIUM)
+                label_button(mut v,"parent$i",text,control,10.0,27.0,.Orbit(.Parent(i)))
+                v.describe(0,"Follow parent $num, $id, ${c.author}, ${c.subject}")
+            } else {
+                txt(mut v,"absent$i","$num   $id   ·   Outside results",12.0,MIST)
+            }
+        }
+        if source.parents.len()>2 {
+            label_button(mut v,"more","More parents",control,10.0,27.0,.Orbit(.MoreParents))
+        }
+    }
+}
+
+// Keep commit slots equal so dragging and keyboard steps address the same
+// commit. Show additions above the rail and deletions below it, using the
+// same bounded size scale as the orbs. The ring still identifies merges.
+priv fn replay_track(a: App, mut v: ui.View<Msg>, width: f32) {
+    let o = a.sky
+    let w = width-48.0
+    let step = w/o.count.to_f32()
+    let index = o.count-1-(o.focus-o.first)
+    let x = if o.seeking || o.reduced { (index.to_f32()+0.5)*step } else { (index.to_f32()+o.progress())*step }
+    v.row("track",ui.Box { h: .Fixed(35.0),align: .Center,pad: ui.Insets.xy(24.0,0.0) }) { mut v =>
+        v.canvas_static("rail",ui.Size { w,h: 32.0 }) { mut c =>
+            c.line(pt(0.0,16.0),pt(w,16.0),stroke(0x472531,2.0))
+            c.line(pt(0.0,16.0),pt(x,16.0),stroke(ROSE,2.0))
+            for i in 0..o.count {
+                let tick = (i.to_f32()+0.5)*step
+                let id = a.repo.commits[a.rows[o.first+o.count-1-i]].id
+                for change in a.sizes {
+                    if change.id!=id { continue }
+                    let up = lizard.core.Impact { id:"",added:change.added }.energy()
+                    let down = lizard.core.Impact { id:"",removed:change.removed }.energy()
+                    if up>0.0 { c.line(pt(tick,11.0),pt(tick,9.0-7.0*up),stroke(if i<=index { GREEN } else { 0x4b7969u32 },3.0)) }
+                    if down>0.0 { c.line(pt(tick,21.0),pt(tick,23.0+7.0*down),stroke(if i<=index { ROSE } else { 0xa45160u32 },3.0)) }
+                    break
+                }
+                let color = if i<=index { ROSE } else { 0x995866u32 }
+                if o.merge_at(o.count-1-i) { c.arc(pt(tick,16.0),5.5,0.0,6.283185,stroke(color,1.5)) }
+                dot(mut c,tick,16.0,2.5,color)
+            }
+            dot(mut c,x,16.0,6.0,MILK)
+            dot(mut c,x,16.0,3.5,ROSE)
+        }
+        v.on_drag() { e =>
+            if e.kind == .Cancel { return .None }
+            .Some(.Orbit(.Scrub((e.x-e.rect.x)/e.rect.w)))
+        }
+        v.describe(0,"Replay commit ${index+1} of ${o.count}. Drag or use left and right to inspect changes.")
+    }
+}
+
+priv fn bloodline(a: App, mut v: ui.View<Msg>) {
+    let w = v.width()
+    let h = v.height()
+    let o = a.sky
+    let c = a.repo.commits[a.rows[o.focus]]
+    v.col("bloodline",ui.Box { h: .Fill,style: surface(mut v,SKY) }) { mut v =>
+        v.row("header",ui.Box { h: .Fixed(60.0),align: .Center,gap: 7.0,pad: ui.Insets { left: if std.os.target_os() == 1 { 86.0 } else { 24.0 },right: 26.0 } }) { mut v =>
+            sky_button(mut v,"back","‹  History",.Exit,false)
+            v.spacer("in",.Fixed(10.0),.Hug)
+            headline(mut v,"Orbit")
+            v.spacer("gap",.Fixed(8.0),.Hug)
+            if w > 1130.0 { txt(mut v,"repo",fit(mut v,leaf(a.repo.root),w-1040.0,13.0,ui.FACE_MEDIUM),13.0,MIST) }
+            v.space()
+            if w >= 990.0 {
+                sky_button(mut v,"faces","Authors",.Faces,a.show_faces())
+                v.describe(if a.show_faces() { ui.SELECTED } else { 0u8 },"Show author portraits in Orbit (A)")
+            }
+            if o.playing {
+                sky_button(mut v,"pause",if o.paused { "▶  Resume" } else { "Ⅱ  Pause" },.Pause,true)
+                sky_button(mut v,"speed",if o.speed == 1.0 { "1×" } else if o.speed == 2.0 { "2×" } else { "½×" },.Speed,false)
+                sky_button(mut v,"stop","End replay",.Replay,false)
+            } else {
+                if a.rows.len() > 1 { sky_button(mut v,"replay","▶  Replay",.Replay,false) }
+                sky_button(mut v,"trace",if o.spotlight==.Parents { "Tracing parents" } else { "Trace parents" },.Trace,o.spotlight==.Parents)
+                if o.glass && !o.reduced { sky_button(mut v,"flow",if o.flowing { "Pause flow" } else { "Play flow" },.Flow,false) }
+            }
+            v.spacer("divider",.Fixed(9.0),.Hug)
+            sky_button(mut v,"minus","−",.Zoom(80.0),false)
+            sky_button(mut v,"reset","Reset view",.Reset,false)
+            sky_button(mut v,"plus","+",.Zoom(-80.0),false)
+        }
+        stage(a,mut v,w,h-184.0)
+        if o.playing { replay_track(a,mut v,w) }
+        else if o.spotlight==.Parents { parent_picker(a,mut v,w) }
+        else { v.row("tips",ui.Box { h: .Fixed(35.0),align: .Center,justify: .Center,gap: 20.0 }) { mut v =>
+            if a.rows.len() > lizard.core.SPAN {
+                let last = std.num.min(o.first+lizard.core.SPAN,a.rows.len())
+                txt(mut v,"slice","${o.first+1}–$last of ${a.rows.len()}   ·   PgUp / PgDn",12.0,MIST)
+            }
+            if w >= 1150.0 { txt(mut v,"scale","Size by lines changed",12.0,MIST) }
+            txt(mut v,"orbit","Drag to orbit",12.0,MIST)
+            txt(mut v,"zoom","Scroll to zoom",12.0,MIST)
+            txt(mut v,"pick","←  →   Select commit",12.0,MIST)
+        }
+        }
+        v.rect("border",ui.Box { h: .Fixed(1.0),style: surface(mut v,0x39202a) })
+        v.row("dock",ui.Box { h: .Fixed(88.0),gap: 12.0,align: .Center,pad: ui.Insets.xy(26.0,0.0),style: surface(mut v,0x140e13) }) { mut v =>
+            sky_button(mut v,"older","←",.Step(true),false)
+            v.describe(0,"Older commit")
+            mono(mut v,"count",if o.playing { "${o.count-(o.focus-o.first)} / ${o.count}" } else { "${o.focus+1} / ${a.rows.len()}" },12.0,MIST)
+            sky_button(mut v,"newer","→",.Step(false),false)
+            v.describe(0,"Newer commit")
+            v.spacer("gap",.Fixed(14.0),.Hug)
+            v.col("commit",ui.Box { w: .Fill,gap: 6.0 }) { mut v =>
+                v.row("meta",ui.Box { gap: 14.0,align: .Center }) { mut v =>
+                    mono(mut v,"sha",lizard.core.short(c.id),12.5,ROSE)
+                    let lit = o.spotlight==.Author
+                    let author = fit(mut v,c.author,if w<1140.0 { 108.0f32 } else { 174.0f32 },12.5,ui.FACE_MEDIUM)
+                    if o.playing || author=="" { txt(mut v,"name",author,12.5,MIST) }
+                    else {
+                        let label = if lit { "$author  ·  ${a.by_author().len()}" } else { author.clone() }
+                        let st = ui.Style { radius:5.0,bg:.Some(color(if lit { 0x48202b } else { 0x241820 })),
+                            hover_bg:.Some(color(0x50323d)),color:.Some(color(if lit { ROSE } else { MILK })),font:ui.Font.sized(12.5,ui.FACE_MEDIUM) }
+                        label_button(mut v,"name",label,st,8.0,22.0,.Orbit(.Highlight))
+                        v.describe(if lit { ui.SELECTED } else { 0u8 },"Highlight commits by ${c.author} (H)")
+                    }
+                    txt(mut v,"date",c.date,12.5,MIST)
+                    for stats in a.sizes {
+                        if stats.id != c.id { continue }
+                        mono(mut v,"added","+${stats.added}",12.0,GREEN)
+                        mono(mut v,"removed","−${stats.removed}",12.0,ROSE)
+                        if stats.binary > 0 { txt(mut v,"binary","${stats.binary} binary",12.0,MIST) }
+                    }
+                    if c.parents.len()>1 { txt(mut v,"merge","Merge",12.5,ROSE) }
+                }
+                v.text("subject",fit(mut v,c.subject,w-475.0,17.0,ui.FACE_SEMIBOLD),font(mut v,17.0,MILK,ui.FACE_SEMIBOLD))
+            }
+            sky_button(mut v,"open","Open commit  ↵",.Inspect,true)
+        }
+    }
+}
+

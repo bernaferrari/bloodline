@@ -1,0 +1,63 @@
+namespace lizard
+
+priv fn origin_demo() -> App {
+    let a = orbit_demo()
+    a.inspecting = true
+    a.target = .Some(.Commit("m"))
+    a.patch.files = [lizard.core.File { name: "folder/a",readable: true,start: 0 }]
+    a.act(.Inspect(false))
+    assert a.form == .Origins && a.pending is .Some(job) && job.task is .Origins { query,.. } && query.path=="folder/a" && query.id=="m"
+    let q = lizard.core.OriginQuery { id: "m",path: "folder/a",blame: false }
+    let page = lizard.core.OriginPage { query: q,more: true,rows: [
+        lizard.core.Origin { id: "a",author: "Ali",subject: "Same title" },
+        lizard.core.Origin { id: "b",author: "Joe",subject: "Same title" }
+    ] }
+    a.pending = .None
+    a.accept(Reply { ticket: a.ticket,outcome: .Origins(move page) })
+    move a
+}
+
+test "file origins filter and keyboard open the exact revision and reject stale rows" {
+    let a = origin_demo()
+    a.act(.Origins(.Filter("joE")))
+    assert a.origins.visible == [1u64]
+    a.act(.Origins(.Open(0,"a")))
+    assert a.form==.Origins && a.pending.is_none()
+    a.act(.Origins(.Filter("")))
+    let scene = ui.Scene.open<Msg>(4096,1020.0,620.0)
+    let sh = ui.FakeShell {}
+    let _ = scene.step_with(a,mut sh,ui.OutlineText {},draw)
+    scene.input_with(mut a,.Key { key: .Down,mods: ui.Mods {} },draw,update)
+    let _ = scene.step_with(a,mut sh,ui.OutlineText {},draw)
+    scene.input_with(mut a,.Key { key: .Enter,mods: ui.Mods {} },draw,update)
+    assert a.oid()=="b" && a.inspecting && a.target is .Some(.Commit("b")) && !a.writing
+}
+
+test "file origins append filtered revisions and open an unloaded commit without using row offsets" {
+    let a = origin_demo()
+    a.act(.Origins(.Filter("elsewhere")))
+    a.act(.Origins(.More))
+    assert a.pending is .Some(job) && job.task is .Origins { query,.. } && query.skip==2
+    a.pending = .None
+    let page = lizard.core.OriginPage { query: lizard.core.OriginQuery { id: "m",path: "folder/a",blame: false,skip: 2 },
+        rows: [lizard.core.Origin { id: "distant",author: "Eva",subject: "Elsewhere" }] }
+    a.accept(Reply { ticket: a.ticket,outcome: .Origins(move page) })
+    assert a.origins.visible == [2u64] && !a.origins.more
+    a.act(.Origins(.Open(0,"distant")))
+    assert a.pending is .Some(job) && job.task is .Load { id: "distant",.. }
+    let next = a.repo.clone()
+    next.commits[0].id = "distant"
+    a.pending = .None
+    a.accept(Reply { ticket: a.ticket,outcome: .Loaded { snapshot: move next,id: "distant",label: "distant",limit: 200 } })
+    assert a.inspecting && a.target is .Some(.Commit("distant"))
+}
+
+test "file origins switch from byte path blob to blame and back without changing the diff" {
+    let a = orbit_demo()
+    a.target = .Some(.Blob(lizard.core.Entry { path: "//bytes:ff",oid: "blob",mode: "100644" }))
+    a.act(.Inspect(true))
+    assert a.pending is .Some(job) && job.task is .Origins { query,.. } && query.blame && query.path == "//bytes:ff"
+    a.act(.Cancel)
+    a.act(.Cancel)
+    assert a.target is .Some(.Blob(item)) && item.path=="//bytes:ff" && a.form==.None
+}

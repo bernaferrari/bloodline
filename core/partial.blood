@@ -1,0 +1,62 @@
+namespace lizard.core
+
+// Ordinals count changed lines only, in Git's original order. The caller
+// checks all original hunks against a fresh diff before interpreting them.
+// Build one patch from the current index to the intended index in either
+// direction, so review, git apply --check and git apply see identical bytes.
+pub fn partial_patch(parts: Vec<str>, reverse: bool, picks: Vec<u64>) -> str {
+    if parts.is_empty() || picks.is_empty() || picks.len()>5000 { return "" }
+    let first = parts[0].find("\n@@ ") ?? return ""
+    let result = ""
+    for line in parts[0][0..first].clone().split("\n") {
+        if !line.starts_with("index ") { result.push("$line\n") }
+    }
+    let ordinal = 0u64
+    let next = 0u64
+    let added = 0u64
+    let removed = 0u64
+    for part in parts {
+        let at = part.find("\n@@ ") ?? return ""
+        let end = part.find_from("\n",at+1) ?? return ""
+        let coords = part[at+1..end].clone().split(" ")
+        if coords.len()<3 { return "" }
+        let start = coordinate(if reverse { coords[2].clone() } else { coords[1].clone() })
+        let before = 0u64
+        let after = 0u64
+        let body = ""
+        let previous = next
+        let retained = false
+        for row in part[end+1..part.len()].clone().split("\n") {
+            if row=="" { continue }
+            if row.starts_with("\\") {
+                if retained { body.push("$row\n") }
+                continue
+            }
+            let plus = row.starts_with("+")
+            let edit = plus || row.starts_with("-")
+            let chosen = edit && next<picks.len() && picks[next]==ordinal
+            if edit { ordinal += 1 }
+            let insertion = plus != reverse
+            // Unselected deletions stay as context, insertions disappear.
+            retained = !edit || chosen || !insertion
+            if !retained { continue }
+            let mark = if chosen {
+                next += 1
+                if insertion { "+" } else { "-" }
+            } else { " " }
+            if mark!="+" { before += 1 }
+            if mark!="-" { after += 1 }
+            body.push("$mark${row[1..row.len()]}\n")
+        }
+        if next==previous { continue }
+        // Git encodes empty ranges at the preceding line. Account for that
+        // convention and every previous selected edit when placing the hunk.
+        let anchor = if before==0 { start } else { start.saturating_sub(1) }
+        let dest = (anchor+added).saturating_sub(removed)
+        let target = if after==0 { dest } else { dest+1 }
+        result.push("@@ -$start,$before +$target,$after @@\n$body")
+        added += after
+        removed += before
+    }
+    if next==picks.len() { result } else { "" }
+}

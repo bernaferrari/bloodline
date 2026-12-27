@@ -1,0 +1,30 @@
+namespace lizard.core
+
+// Compute the minimal changed UTF-8 byte ranges between a paired removed and
+// added line so editors highlight the exact modified characters/tokens.
+@derive(Copy, Eq) pub struct DiffSpan { start: u64, end: u64 }
+
+pub fn intraline(before: str, after: str) -> (DiffSpan, DiffSpan) {
+    let blen = before.len()
+    let alen = after.len()
+    let max_pre = std.num.min(blen, alen)
+    let pre: u64 = 0
+    while pre < max_pre && before.byte(pre) == after.byte(pre) { pre += 1 }
+    while pre > 0 && (!before.is_char_boundary(pre) || !after.is_char_boundary(pre)) { pre -= 1 }
+    let bsuf = blen
+    let asuf = alen
+    while bsuf > pre && asuf > pre && before.byte(bsuf - 1) == after.byte(asuf - 1) {
+        bsuf -= 1
+        asuf -= 1
+    }
+    while bsuf < blen && !before.is_char_boundary(bsuf) { bsuf += 1 }
+    while asuf < alen && !after.is_char_boundary(asuf) { asuf += 1 }
+    (DiffSpan { start: pre, end: bsuf }, DiffSpan { start: pre, end: asuf })
+}
+
+test "intraline isolates changed token boundaries preserving UTF-8" {
+    let (a, b) = intraline("const timeout = 1500;", "const timeout = 3000;")
+    assert a.start == 16 && a.end == 18 && b.start == 16 && b.end == 18
+    let (u1, u2) = intraline("café=1", "café=2")
+    assert u1.start == 6 && u1.end == 7 && u2.start == 6 && u2.end == 7
+}

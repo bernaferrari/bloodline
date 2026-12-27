@@ -1,0 +1,73 @@
+namespace lizard.git
+
+// Git status and ls-tree paths are repository-relative. The leading double
+// slash can never occur in one, even if a user creates a lookalike filename.
+// Decode only after the path separator in a path-taking Git command.
+priv fn path_records(data: std.bytes.Bytes, args: Vec<str>) -> str fails { Problem } {
+    let bad = Problem { message: "Git returned malformed path records." }
+    let out = ""
+    let start = 0u64
+    let prior = false
+    let v2 = args.contains("--porcelain=v2")
+    for i in 0..data.len() {
+        if data.byte(i) != 0 { continue }
+        let rename = v2 && !prior && i > start && data.byte(start) == '2'
+        if (try data.to_str_range(start,i)) is .Ok(s) { out.push(s) }
+        else {
+            let path = start
+            if args[0] == "status" && !prior {
+                if data.byte(start) == '#' { fail bad }
+                if v2 {
+                    let fields = match data.byte(start) { '1' => 8u64, '2' => 9u64, 'u' => 10u64, '?' => 1u64, _ => fail bad }
+                    for _ in 0..fields {
+                        while path < i && data.byte(path) != ' ' { path += 1 }
+                        path += 1
+                    }
+                } else { path += 3 }
+            } else if args[0] == "ls-tree" || args.contains(LFS_FORMAT) || args.contains("--stage") || args.contains("-u") {
+                while path < i && data.byte(path) != '\t' { path += 1 }
+                path += 1
+            }
+            if path >= i { fail bad }
+            out.push(data.to_str_range(start,path) ?? fail bad)
+            out.push("//bytes:${std.enc.hex_str(data.view_range(path,i))}")
+        }
+        out.push("\x00")
+        prior = rename
+        start = i+1
+    }
+    if start != data.len() || prior { fail bad }
+    out
+}
+
+priv fn raw_argument(arg: str) -> std.bytes.Bytes fails { Problem } {
+    let bad = Problem { message: "Invalid byte path." }
+    let bytes = std.bytes.Bytes.new()
+    let _ = bytes.push_hex_decoded(arg[8..arg.len()]) ?? fail bad
+    if bytes.len() == 0 || (try bytes.to_str()).is_ok() { fail bad }
+    let start = 0u64
+    for i in 0..bytes.len()+1 {
+        if i < bytes.len() && bytes.byte(i) == 0 { fail bad }
+        if i == bytes.len() || bytes.byte(i) == '/' {
+            let part = bytes.to_str_range(start,i) ?? "?"
+            if i == start || part == "." || part == ".." || std.text.lower(part) == ".git" { fail bad }
+            start = i+1
+        }
+    }
+    move bytes
+}
+
+priv fn needs_bytes(args: Vec<str>) -> bool {
+    if !args.contains("--") { return false }
+    match args[0] {
+        "status" | "diff" | "add" | "rm" | "restore" | "blame" | "log" | "ls-tree" | "ls-files" => {}
+        _ => return false
+    }
+    let paths = false
+    for arg in args {
+        if paths && arg.starts_with("//bytes:") { return true }
+        if arg == "--" { paths = true }
+    }
+    false
+}
+

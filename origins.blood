@@ -1,0 +1,79 @@
+namespace lizard
+
+@derive(Eq) pub enum OriginAction { Filter(str), Move(bool), Open(u64,str), More }
+pub struct Origins {
+    root: str = "",id: str = "",path: str = "",blame: bool = false,more: bool = false
+    query: str = "",opening: str = "",rows: Vec<lizard.core.Origin> = [],visible: Vec<u64> = []
+    cursor: u64 = 0,offset: i64 = 0
+}
+
+pub fn App.inspect_file(mut a: App, blame: bool) {
+    if a.oid() == "" { return }
+    let path = if a.target is .Some(.Blob(item)) { item.path.clone() }
+        else if a.target is .Some(.Commit(_)) && a.file<a.patch.files.len() && a.patch.files[a.file].readable { a.patch.files[a.file].name.clone() }
+        else { return }
+    a.form = .Origins
+    a.origins = Origins { root: a.repo.root.clone(),id: a.oid(),path,blame,more: true }
+    a.origin_action(.More)
+}
+
+pub fn App.accept_origins(mut a: App, move page: lizard.core.OriginPage) {
+    let q = page.query
+    if a.origins.root != a.repo.root || a.oid() != q.id || a.origins.id != q.id || a.origins.path != q.path ||
+        a.origins.blame != q.blame || a.origins.rows.len() != q.skip { return }
+    let filter = std.text.lower(a.origins.query.trim())
+    for row in move page.rows {
+        if row.matches(filter) { a.origins.visible.push(a.origins.rows.len()) }
+        a.origins.rows.push(move row)
+    }
+    a.origins.more = page.more
+}
+
+pub fn Origins.height(o: Origins) -> f32 { if o.blame { 41.0 } else { 56.0 } }
+
+pub fn App.origin_action(mut a: App, move action: OriginAction) {
+    if a.origins.root != a.repo.root || a.origins.id != a.oid() { return }
+    let count = a.origins.visible.len()
+    match move action {
+        .Filter(text) => {
+            let filter = std.text.lower(text.trim())
+            a.origins.query = move text
+            a.origins.cursor = 0
+            a.origins.offset = 0
+            a.origins.visible = []
+            for i in 0..a.origins.rows.len() {
+                if a.origins.rows[i].matches(filter) { a.origins.visible.push(i) }
+            }
+        }
+        .Move(down) => if count>0 {
+            let i = if down { std.num.min(count-1,a.origins.cursor+1) } else { a.origins.cursor.saturating_sub(1) }
+            a.origins.cursor = i
+            let top = (a.origins.height()*i.to_f32()).to_i64()
+            let bottom = top+a.origins.height().to_i64()
+            a.origins.offset = std.num.clamp(a.origins.offset,std.num.max(0i64,bottom-a.body_height(a.height).to_i64()+164),top)
+        }
+        .More => if a.origins.more {
+            let query = lizard.core.OriginQuery { id: a.origins.id.clone(),path: a.origins.path.clone(),blame: a.origins.blame,skip: a.origins.rows.len() }
+            a.queue(.Origins { root: a.repo.root.clone(),query })
+        }
+        .Open(pos,id) => {
+            if pos>=count || id == "" || a.origins.rows[a.origins.visible[pos]].id != id { return }
+            a.base = ""
+            a.filter_open = false
+            a.wide = false
+            if a.repo.search == "" {
+                for i in 0..a.repo.commits.len() {
+                    if a.repo.commits[i].id != id { continue }
+                    a.query = ""
+                    a.rows = lizard.core.filter(a.repo.commits,"")
+                    a.inspecting = true
+                    a.select(i)
+                    a.center_selection()
+                    return
+                }
+            }
+            a.origins.opening = id.clone()
+            a.queue(.Load { root: a.repo.root.clone(),id: id.clone(),label: lizard.core.short(id),limit: 200 })
+        }
+    }
+}

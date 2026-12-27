@@ -1,0 +1,36 @@
+namespace lizard.core
+
+pub const LFS_EXPORT_LIMIT: u64 = 67108864
+
+@derive(Eq,Copy) pub enum CacheState { Missing, Invalid, Cached }
+
+pub struct LfsItem {
+    path: str, blob: str, oid: str, size: u64, state: CacheState
+}
+
+pub struct LfsInventory {
+    root: str, common: str, dir: str
+    client: bool = false,remotes: Vec<str> = []
+    items: Vec<LfsItem> = [], cached: u64 = 0, incomplete: bool = false
+}
+
+@derive(Copy,Eq) pub enum LfsCommand { Fetch, Pull, Push, PushAll, Locks, Lock, Unlock, InspectPrune, Prune }
+
+pub fn LfsCommand.title(k: LfsCommand) -> str {
+    match k {
+        .Fetch => "Fetch objects"
+        .Pull => "Pull objects"
+        .Push => "Push objects"
+        .PushAll => "Push all branches"
+        .Locks => "Check locks"
+        .Lock => "Lock file"
+        .Unlock => "Release lock"
+        .InspectPrune => "Find unused objects"
+        .Prune => "Prune verified copies"
+    }
+}
+pub fn LfsCommand.report(k: LfsCommand) -> bool { k==.Locks || k==.InspectPrune }
+
+@derive(Eq) pub struct LfsLock { id: str = "", path: str = "", owner: str = "", since: str = "" }
+@derive(Eq) pub struct LfsEvidence { lock: LfsLock = LfsLock {}, objects: Vec<str> = [] }
+pub struct LfsReport { remote: str, kind: LfsCommand, locks: Vec<LfsLock> = [], objects: Vec<str> = [] }

@@ -1,0 +1,65 @@
+namespace lizard.git
+
+pub fn read_stack(common: str, refs: Vec<lizard.core.Ref>) -> lizard.core.Stack needs { std.sys.Fs } fails { Problem } {
+    let folder = std.path.join(common, "git-lizard")
+    let path = std.path.join(folder, "stacks.json")
+    let dir = try { std.sys.Fs.lstat(folder)? } catch {
+        std.sys.IoError { kind: .NotFound, .. } => return lizard.core.Stack {}
+        std.sys.IoError { .. } => fail Problem { message: "Cannot inspect the stack directory." }
+    }
+    if dir.kind != .Dir { fail Problem { message: "Cannot verify the stack directory." } }
+    let meta = try { std.sys.Fs.lstat(path)? } catch {
+        std.sys.IoError { kind: .NotFound, .. } => return lizard.core.Stack {}
+        std.sys.IoError { .. } => fail Problem { message: "Cannot inspect the saved stack." }
+    }
+    if meta.kind != .File || meta.len > 1048576 || meta.nlink > 1 { fail Problem { message: "Cannot verify stack metadata." } }
+    try {
+        let text = std.sys.Fs.read_text(path)?
+        let doc = std.json.Cursor.new(text)
+        let .Some(value) = doc.next_doc()? else { fail Problem { message: "Empty stack metadata." } }
+        if value.u64_or("version", 0)? != 1 || !doc.at_end() { fail Problem { message: "Unsupported stack metadata." } }
+        let parsed = lizard.core.stacks(text, refs)?
+        let source = std.enc.hex_32(std.crypto.sha256(text))
+        overlay(common,source,mut parsed)?
+        parsed.source = source
+        parsed
+    } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } | std.json.Bad { .. } => fail Problem { message: "Cannot read the saved branch stack." }
+        _ => ?
+    }
+}
+
+priv fn stack_operation(root: str, branch: str, head: str, request: lizard.core.Request) -> Invocation needs { std.sys.Fs, std.sys.Process, std.sys.Env, Interest } fails { Problem } {
+    let (common, _) = locations(root)?
+    let snapshot = lizard.core.Snapshot { root: root.clone(), head: head.clone() }
+    references(mut snapshot)?
+    let stack = read_stack(common, snapshot.refs)?
+    if stack.truncated { fail Problem { message: "Stack is too large for a safe operation." } }
+    let layers = stack.layers
+    clean(root, false)?
+    for layer in layers {
+        if layer.id != request.value { continue }
+        if layer.interrupted || layer.recorded != layer.tip || layer.tip != request.id || !valid_oid(layer.tip) || !valid_oid(layer.parent) {
+            fail Problem { message: "Stack metadata changed or a restack is already active." }
+        }
+        if request.op == .Land {
+            if layer.base != branch || layer.parent != head || layer.expected_base != head {
+                fail Problem { message: "Check out the recorded parent branch and verify its tip first." }
+            }
+            let _ = run(root, ["merge-base", "--is-ancestor", head.clone(), layer.tip.clone()])?
+            return Invocation { args: ["merge", "--ff-only", "--no-overwrite-ignore", "--no-autostash", layer.tip.clone()],
+                evidence: "Advance $branch to ${layer.name} locally. Stack metadata and remote reviews stay unchanged.\n${delta(root, head, layer.tip)?}" }
+        }
+        if layer.name != branch || layer.tip != head || !valid_oid(layer.expected_base) || layer.parent == layer.expected_base {
+            fail Problem { message: "Check out a stack branch with a moved parent." }
+        }
+        let _ = run(root, ["merge-base", "--is-ancestor", layer.expected_base.clone(), head.clone()])?
+        if line(root, ["rev-list", "--count", "--merges", "${layer.expected_base}..$head"])? != "0" {
+            fail Problem { message: "This branch contains merges. Automatic replay is disabled." }
+        }
+        let commits = run(root, ["log", "--reverse", "--format=%h  %s", "${layer.expected_base}..$head", "--"])?
+        return Invocation { args: ["rebase", "--no-autostash", "--no-update-refs", "--onto", layer.parent.clone(), layer.expected_base.clone()],
+            evidence: "Replay $branch onto ${layer.base}\n$commits\nOnly this branch will move. Review the saved stack before publishing.\n${delta(root, layer.expected_base, layer.parent)?}" }
+    }
+    fail Problem { message: "Stack entry no longer present." }
+}

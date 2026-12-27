@@ -1,0 +1,34 @@
+namespace lizard
+
+priv fn danger_button(mut v: ui.View<Msg>, key: str, label: str, move action: Msg) {
+    label_button(mut v,key,label,ui.Style { radius: 7.0,bg: .Some(color(RED)),color: .Some(color(ON_PRIMARY)),
+        font: ui.Font.sized(12.0,ui.FACE_SEMIBOLD),hover_bg: .Some(color(0xffb3aa)),pressed_bg: .Some(color(0xeb807d)) },11.0,29.0,move action)
+}
+
+priv fn discard_selection(a: App, mut v: ui.View<Msg>, path: str) {
+    v.col("discard",ui.Box { h: .Fill,pad: ui.Insets.all(18.0),gap: 12.0 }) { mut v =>
+        v.row("heading",ui.Box { align: .Center }) { mut v =>
+            headline(mut v,"Discard changes")
+            v.space()
+            quiet(mut v,"back","Back",.Cancel)
+        }
+        v.text_box("path",lizard.core.display(path),.Fill,.Hug,font(mut v,12.0,SOFT,ui.FACE_MONO))
+        v.text_box("hint","Select a line or hunk to preview its removal. Staged changes stay intact.",.Fill,.Hug,font(mut v,13.0,SOFT,ui.FACE_MEDIUM))
+        rule(mut v,"line",false)
+        v.scroll("edits",ui.Box { h: .Fill,gap: 3.0 }) { mut v =>
+            for i in 0..a.patch.lines.len() {
+                let row = a.patch.lines[i]
+                if row.part>=a.patch.hunks.len() || (row.tone != .Hunk && row.tone != .Added && row.tone != .Removed) { continue }
+                let hunk = row.tone == .Hunk
+                let ink = if hunk { INK } else if row.tone == .Added { GREEN } else { RED }
+                v.row_ix(i,ui.Box { gap: 9.0,pad: ui.Insets.xy(8.0,8.0),align: .Center,style: clickable(mut v,false,6.0) }) { mut v =>
+                    v.on_click(.DiscardRow(i))
+                    if hunk { badge(mut v,"hunk","Hunk ${row.part+1}",GOLD) }
+                    else { mono(mut v,"line",if row.new>0 { "${row.new}" } else { "${row.old}" },11.0,DIM) }
+                    v.text_box("text",row.text,.Fill,.Hug,font(mut v,12.0,ink,ui.FACE_MONO))
+                    txt(mut v,"review","Review…",11.5,SOFT)
+                }
+            }
+        }
+    }
+}

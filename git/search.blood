@@ -1,0 +1,100 @@
+namespace lizard.git
+
+// The service has no dependency on a desktop snapshot. Each walk has an
+// independent cap so a common author cannot hide a rarer message or path.
+@derive(std.Json) pub struct SearchHit {
+    hash: str, parents: Vec<str>, author: str, email: str, timestamp: u64, date: str, subject: str, matchedBy: str
+}
+pub struct SearchResults { commits: Vec<SearchHit> = [], truncated: bool = false }
+
+priv fn search_path(query: str) -> str {
+    if query.len()<3 || (!query.contains("/") && !query.contains(".")) { return "" }
+    let start: u64 = 0
+    let end = query.len()
+    while start < end && query.byte(start) == '/' { start += 1 }
+    while start < end && query.byte(end-1) == '/' { end -= 1 }
+    if start == end { return "" }
+    // Only these two generated wildcards carry pattern semantics.
+    let spec = ":(top,icase,glob)**/*"
+    for c in query[start..end].chars() {
+        if c <= 32 { return "" }
+        if c == '*' || c == '?' || c == '[' || c == ']' || c == '\\' { spec.push("\\") }
+        std.text.push_char(mut spec,c)
+    }
+    spec.push("*")
+    move spec
+}
+
+priv fn search_id(root: str, query: str) -> str needs { std.sys.Env,std.sys.Process,Interest } fails { Problem } {
+    if query.len()<7 || query.len()>64 { return "" }
+    let prefix = std.text.lower(query)
+    for c in prefix.chars() {
+        if !(c >= '0' && c <= '9') && !(c >= 'a' && c <= 'f') { return "" }
+    }
+    let id = line(root,["rev-parse","--disambiguate=$prefix"])?
+    // Multiple objects yield multiple lines. Never guess which one was meant.
+    if !valid_oid(id) || !id.starts_with(prefix) { return "" }
+    if line(root,["cat-file","-t",id.clone()])? != "commit" { return "" }
+    move id
+}
+
+priv fn collect_hits(mut result: SearchResults, mut seen: Set<str>, raw: str, field: str, limit: u64) fails { Problem } {
+    let values = raw.split("\x00")
+    let i: u64 = 0
+    while i < values.len() && values[i] != "" {
+        let error = Problem { message: "Malformed commit search result." }
+        if i+7>=values.len() || !valid_oid(values[i]) { fail error }
+        let stamp = std.num.parse_u64(values[i+4]) ?? fail error
+        let id = values[i]
+        if !seen.contains(id) {
+            seen.insert(id.clone())
+            let at: u64 = 0
+            while at < result.commits.len() && (result.commits[at].matchedBy == "id" || result.commits[at].timestamp >= stamp) { at += 1 }
+            if at < limit {
+                let parents: Vec<str> = if values[i+1] == "" { [] } else { values[i+1].split(" ") }
+                let hit = SearchHit { hash: id.clone(),parents,author: values[i+2].clone(),email: values[i+3].clone(),
+                    timestamp: stamp,date: values[i+5].clone(),subject: values[i+6].clone(),matchedBy: field.clone() }
+                result.commits.insert(at,move hit) ?? fail error
+                if result.commits.len()>limit { result.commits.truncate(limit) }
+            }
+            if seen.len()>limit { result.truncated = true }
+        }
+        i += 7
+    }
+}
+
+pub fn search_everywhere(root: str, text: str, limit: u64 = 50) -> SearchResults needs { std.sys.Env,std.sys.Process,Interest } fails { Problem } {
+    let query = text.trim()
+    if query == "" || query.len()>1024 || text.contains("\x00") || text.contains("\n") || text.contains("\r") {
+        fail Problem { message: "Enter a single line of search text up to 1,024 bytes." }
+    }
+    if limit == 0 || limit>200 { fail Problem { message: "Use a search limit from 1 through 200." } }
+    let (branch,head) = identity(root)?
+    let exact = search_id(root,query)?
+    let path = search_path(query)
+    let result = SearchResults {}
+    let seen: Set<str> = Set.new()
+    for field in ["id","message","author","path"] {
+        if (field == "id" && exact == "") || (field == "path" && path == "") { continue }
+        let args: Vec<str> = []
+        if field == "path" { args.push("--no-literal-pathspecs") }
+        for flag in ["log","-z","--date-order","--no-show-signature","--no-notes","--no-use-mailmap","--no-decorate","--no-patch","--encoding=UTF-8",
+            "--format=%H%x00%P%x00%an%x00%ae%x00%at%x00%aI%x00%s"] { args.push(flag.clone()) }
+        if field == "id" { args.push("-1"); args.push(exact.clone()) }
+        else {
+            args.push("--branches")
+            args.push("--remotes")
+            args.push("--max-count=${limit+1}")
+            if field != "path" {
+                args.push("--fixed-strings")
+                args.push("--regexp-ignore-case")
+                args.push(if field == "message" { "--grep=$query" } else { "--author=$query" })
+            }
+            if branch == "" && head != "" { args.push(head.clone()) }
+        }
+        args.push("--")
+        if field == "path" { args.push(path.clone()); args.push("$path/**") }
+        collect_hits(mut result,mut seen,run(root,args)?,field,limit)?
+    }
+    move result
+}

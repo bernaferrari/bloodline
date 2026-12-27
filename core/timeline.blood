@@ -1,0 +1,59 @@
+namespace lizard.core
+
+// A tracking fast-forward is the only reversible write that also changes
+// working files. Its receipt binds the upstream and physical checkout.
+@derive(std.Json, Eq) pub struct Landing { tracking: str, checkout: str, count: u64 }
+@derive(std.Json, Eq) pub struct Receipt {
+    command: str = ""
+    branch: str = ""
+    head: str = ""
+    reference: str = ""
+    before: str = ""
+    after: str = ""
+    before_index: str = ""
+    after_index: str = ""
+    reversible: bool = true
+    landing: Option<Landing> = .None
+}
+@derive(std.Json) pub struct Timeline {
+    version: u64 = 1
+    entries: Vec<Receipt> = []
+    cursor: u64 = 0
+    pending: bool = false
+    pending_entry: Receipt = Receipt {}
+    direction: str = ""
+}
+
+pub fn Timeline.boundary(t: Timeline, redo: bool) -> Option<Receipt> {
+    if t.pending || t.cursor > t.entries.len() || (!redo && t.cursor == 0) { return .None }
+    let i = if redo { t.cursor } else { t.cursor - 1 }
+    if i >= t.entries.len() || !t.entries[i].reversible { return .None }
+    .Some(t.entries[i].clone())
+}
+
+pub fn Timeline.record(mut t: Timeline, move entry: Receipt) {
+    t.entries.truncate(t.cursor)
+    t.entries.push(move entry)
+    t.cursor = t.entries.len()
+    t.pending = false
+    t.pending_entry = Receipt {}
+    t.direction = ""
+}
+
+test "new writes after undo invalidate future history" {
+    let t = Timeline {}
+    t.record(Receipt { command: "first" })
+    t.record(Receipt { command: "second" })
+    t.cursor -= 1
+    assert t.boundary(true).is_some()
+    t.record(Receipt { command: "third" })
+    assert t.boundary(true).is_none() && t.entries[1].command == "third"
+    t.pending = true
+    assert t.boundary(false).is_none()
+}
+
+test "tracking arrivals read receipts created before fast-forward recovery" {
+    let old = "{\"command\":\"git add\",\"branch\":\"main\",\"head\":\"\",\"reference\":\"\",\"before\":\"\",\"after\":\"\",\"before_index\":\"\",\"after_index\":\"\",\"reversible\":true}"
+    let item = std.json.decode<Receipt>(old)?
+    assert item.reversible && item.landing.is_none()
+}

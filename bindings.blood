@@ -1,0 +1,192 @@
+namespace lizard
+
+priv fn binding_name(i: u64) -> str {
+    match i {
+        0 => "Open start page", 1 => "Choose repository", 2 => "Refresh", 3 => "Find"
+        4 => "History", 5 => "Changes", 6 => "Activity", 7 => "Find a ref", 8 => "Commands"
+        9 => "New window", 10 => "Sync", 11 => "Merge or rebase", 12 => "Orbit · 3D history"
+        13 => "Find in diff", 14 => "Compare commits", 15 => "Bookmark commit", 16 => "Search code", _ => "Terminal panel"
+    }
+}
+
+priv fn chord(p: lizard.core.Preferences,i: u64) -> ui.KeyChord {
+    if i<p.keys.len() { ui.cmd(p.key_at(i)) } else { ui.cmd_shift(p.key_at(i)) }
+}
+
+priv fn bind_action(a: App,mut v: ui.View<Msg>,slot: u64,move msg: Msg) {
+    let p = a.workspace.preferences
+    let key = p.key_at(slot)
+    if key != "" { v.key(.Char { ch: key.byte(0).to_u32() },ui.Mods { cmd: true,shift: slot>=p.keys.len() },move msg) }
+}
+
+priv fn bindings(a: App, mut v: ui.View<Msg>) {
+    if a.sky.open { sky_keys(mut v); return }
+    v.key(.Escape, ui.Mods {}, .Cancel)
+    if a.repo.root != "" {
+        v.key(.Char { ch: '\\' }, ui.Mods { cmd: true }, .ToggleSidebar)
+        if !a.read_only {
+            // The backtick is a dead key on many layouts and never arrives
+            // there, so the panel also has a letter a person can change.
+            v.key(.Char { ch: '`' },terminal_toggle(std.os.target_os() == 1),.Terminal(.Toggle))
+            bind_action(a,mut v,17,.Terminal(.Toggle))
+        }
+        if !a.patch.lines.is_empty() {
+            v.key(.F { n: 7 }, ui.Mods {}, .JumpHunk(true))
+            v.key(.F { n: 7 }, ui.Mods { shift: true }, .JumpHunk(false))
+        }
+    }
+    if a.editor is .Some(r) && a.plan.is_none() {
+        if !r.manual && !r.blocks().is_empty() {
+            v.key(.Left,ui.Mods {},.NextBlock(false))
+            v.key(.Right,ui.Mods {},.NextBlock(true))
+        }
+        if !r.undo.is_empty() { v.key(.Char { ch: 'z' },ui.Mods { cmd: true },.UndoBlock) }
+        return
+    }
+    if a.form == .None && a.plan.is_none() && a.target is .Some(.Pair { .. }) && a.comparison.picking_base.is_some() {
+        v.key(.Up,ui.Mods {},.CompareTips(.Move(false)))
+        v.key(.Down,ui.Mods {},.CompareTips(.Move(true)))
+        v.key(.Enter,ui.Mods {},.CompareTips(.Select(a.comparison.cursor)))
+        return
+    }
+    if a.plan.is_none() && (a.choosing_pick() || (a.form == .Integration && !a.studio.editing && !a.studio.typing)) {
+        v.key(.Char { ch: 'b' },ui.Mods { cmd: true },.BranchPicker(.Open))
+    }
+    if a.files && a.detail=="" && !a.finding && !a.find_ref && (a.form==.None || a.reviewing_files()) {
+        v.key(.Up,ui.Mods {},.BrowsePatch(.Move(false)))
+        v.key(.Down,ui.Mods {},.BrowsePatch(.Move(true)))
+        v.key(.Enter,ui.Mods {},.BrowsePatch(.Open))
+        return
+    }
+    if a.form == .Submodule { return }
+    if a.form == .Origins { origin_keys(a,mut v); return }
+    if a.form == .Reviews && (a.composing || a.publishing.is_some()) { return }
+    if a.form==.Reviews && a.discussion.is_some() {
+        v.key(.Left,ui.Mods {},.PageDiscussion(false))
+        v.key(.Right,ui.Mods {},.PageDiscussion(true))
+        return
+    }
+    if a.form == .Operation && a.op == .Pick && a.plan.is_none() { cherry_keys(a,mut v); return }
+    if a.form == .Integration && a.plan.is_some() {
+        v.key(.Space,ui.Mods {},.TimelineView(!a.studio.after))
+    }
+    if a.form == .Integration && a.plan.is_none() && !a.find_ref { studio_keys(a,mut v); return }
+    if a.binding.is_some() {
+        for ch in lizard.core.AVAILABLE_KEYS.chars() {
+            let key = ""
+            std.text.push_char(mut key, ch)
+            v.key(.Char { ch }, ui.Mods {}, .Bind(key))
+        }
+        return
+    }
+    let cmd = ui.Mods { cmd: true }
+    if a.form == .Shortcuts {
+        v.key(.Left,ui.Mods {},.ShortcutSection((a.shortcut_group+2)%3))
+        v.key(.Right,ui.Mods {},.ShortcutSection((a.shortcut_group+1)%3))
+        return
+    }
+    if a.repo.root != "" && !a.home && a.plan.is_none() { v.key(.Char { ch: '/' },cmd,.KeyboardHelp) }
+    bind_action(a,mut v,9,.NewWindow)
+    let keys = a.workspace.preferences.keys
+    let open = a.repo.root != "" && !a.home
+    for i in 0..keys.len() {
+        if !open && i > 2 { continue }
+        let msg: Msg = match i {
+            0 => .Start(.Open), 1 => .Open, 2 => .Refresh, 3 => .Find
+            4 => .Go(.History), 5 => .Go(.Changes), 6 => .Go(.Activity), 7 => .FindRef, _ => .Compose(.Palette)
+        }
+        bind_action(a,mut v,i,move msg)
+    }
+    if a.workspace.tabs.len() > 1 {
+        v.key(.Char { ch: '[' }, cmd, .Tab(a.adjacent(false)))
+        v.key(.Char { ch: ']' }, cmd, .Tab(a.adjacent(true)))
+    }
+    if a.form == .Account { return }
+    if !open {
+        if a.destination != "" { v.key(.Enter, ui.Mods {}, .Launch) }
+        return
+    }
+    if a.can_search_code() { bind_action(a,mut v,16,.Code(.Open)) }
+    if a.overview() && !a.modal() { bind_action(a,mut v,11,.Join(.Open)) }
+    if a.overview() && !a.modal() { bind_action(a,mut v,12,.Orbit(.Enter)) }
+    v.key(.Char { ch: ',' }, cmd, .Settings)
+    if a.form == .Group || a.form == .Inbox || a.form == .Settings || a.form == .Reviews || a.form == .Actions || a.form == .Summary { return }
+    if a.find_ref { v.key(.Enter, ui.Mods {}, .OpenRef) }
+    else if (a.form == .Palette || (!a.read_only && a.form != .None && a.form != .Sync)) && a.plan.is_none() { v.key(.Enter, ui.Mods {}, .Prepare) }
+    else if a.finding { v.key(.Enter, ui.Mods {}, .Hit(true)) }
+    if a.form == .Palette {
+        v.key(.Up,ui.Mods {},.Step(false))
+        v.key(.Down,ui.Mods {},.Step(true))
+        return
+    }
+    if a.form != .None && !a.find_ref { return }
+    if a.form == .None {
+        if a.page == .Changes && a.repo.session == "" && !a.read_only { v.key(.Enter, cmd, .Compose(.Commit)) }
+        if a.quick_commit() && !a.selecting_lines() && !a.find_ref && a.selected < a.count() {
+            v.key(.Space,ui.Mods {},.StageRow(a.selected))
+            v.key(.Down,ui.Mods { shift: true },.PickFile(std.num.min(a.count()-1,a.selected+1),true))
+        }
+        if a.page == .History {
+            if a.overview() && !a.find_ref && a.selected < a.rows.len() { v.key(.Enter, ui.Mods {}, .Select(a.selected)) }
+            v.key(.Enter, cmd, .Global)
+            bind_action(a,mut v,14,.Compare)
+        }
+    }
+    if a.target.is_some() { bind_action(a,mut v,13,.FindPatch) }
+    bind_action(a,mut v,10,.OpenSync)
+    v.key(.Up, ui.Mods {}, .Step(false))
+    v.key(.Down, ui.Mods {}, .Step(true))
+    if a.form == .None && !a.find_ref {
+        if !a.overview() && !a.finding && a.detail=="" && !a.browsing && a.patch.files.len()>1 && a.plan.is_none() {
+            v.key(.Up,ui.Mods { opt:true },.StepFile(false))
+            v.key(.Down,ui.Mods { opt:true },.StepFile(true))
+        }
+        v.key(.Home, ui.Mods {}, .JumpList(.First))
+        v.key(.End, ui.Mods {}, .JumpList(.Last))
+        v.key(.PageUp, ui.Mods {}, .JumpList(.Prior))
+        v.key(.PageDown, ui.Mods {}, .JumpList(.Next))
+    }
+}
+
+pub fn App.preference(mut a: App, i: u64) {
+    match i {
+        0 => a.act(.Density)
+        1 => a.act(.Split)
+        2 => a.workspace.preferences.syntax = !a.workspace.preferences.syntax
+        3 => a.workspace.preferences.watch = !a.workspace.preferences.watch
+        4 => if a.theme() == .Crimson {
+            a.workspace.preferences.crimson_calendar = !a.workspace.preferences.crimson_calendar
+        } else { a.workspace.preferences.calendar = !a.workspace.preferences.calendar }
+        5 => a.workspace.preferences.contrast = !a.workspace.preferences.contrast
+        7 => a.workspace.preferences.graph_avatars = !a.workspace.preferences.graph_avatars
+        8 => a.workspace.preferences.reduce_motion = !a.workspace.preferences.reduce_motion
+        10 => a.workspace.preferences.gecko = !a.workspace.preferences.gecko
+        9 => a.workspace.preferences.system = !a.workspace.preferences.system
+        6 => a.workspace.preferences.portuguese = !a.workspace.preferences.portuguese
+        _ => return
+    }
+    a.dirty = true
+}
+
+@derive(Copy, Eq) pub enum Jump { First, Last, Prior, Next }
+pub fn App.move_selection(mut a: App, to: Jump) {
+    if a.count() == 0 { return }
+    let last = a.count()-1
+    let visible = std.num.max(1.0f32, (a.list_height(a.height))/a.row_height()).to_u64()
+    let i = match to {
+        .First => 0u64, .Last => last, .Prior => a.selected.saturating_sub(visible), .Next => std.num.min(a.selected+visible, last)
+    }
+    a.select(i)
+    a.offset = std.num.min(i, a.count().saturating_sub(visible)).to_i64() * a.row_height().to_i64()
+    if a.page == .Changes { a.keep_visible() }
+    a.reach_older()
+}
+
+// Older commits arrive before the end of the list does, without a button
+// and without locking the window.
+pub fn App.reach_older(mut a: App) {
+    if a.page != .History || !a.repo.more || a.busy || a.home || a.stale || a.error != "" || a.query != "" || a.plan.is_some() || a.form != .None || a.sky.open { return }
+    let left = a.list_total()-a.list_height(a.height)-a.offset.to_f32()
+    if left > a.row_height()*60.0 { return }
+    a.act(.More)
+}

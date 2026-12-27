@@ -1,0 +1,183 @@
+namespace lizard.core
+
+// Text search inside files and inside the changes of past commits. The same
+// literal rule decides what matched in both, so a highlight never disagrees
+// with Git's answer.
+@derive(Eq) pub struct CodeQuery { text: str = "", history: bool = false, exact_case: bool = false, word: bool = false }
+pub struct CodeHit { path: str, line: u64, start: u64, end: u64, text: str, removed: bool = false }
+// A file, or a commit when `id` is set. `total` counts every matching line.
+pub struct CodeGroup {
+    path: str = "", id: str = "", author: str = "", date: str = "", subject: str = ""
+    hits: Vec<CodeHit> = [], total: u64 = 0
+}
+pub struct CodeResults { groups: Vec<CodeGroup> = [], total: u64 = 0, cut: bool = false }
+@derive(Copy, Eq) pub enum CodeRow { Group(u64), Hit(u64,u64) }
+
+pub const CODE_LINES: u64 = 2000
+pub const CODE_COMMITS: u64 = 200
+priv const COMMIT_LINES: u64 = 4
+
+pub fn CodeQuery.ready(q: CodeQuery) -> bool {
+    let n = q.text.trim().len()
+    n >= 2 && q.text.len() <= 512 && !q.text.contains("\n") && !q.text.contains("\r") && !q.text.contains("\x00")
+}
+
+priv fn folded(b: u8) -> u8 { if b >= 65 && b <= 90 { b+32 } else { b } }
+priv fn wordy(b: u8) -> bool { (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95 }
+
+// Bytes, not characters: Git compares in the C locale, where only ASCII
+// letters have two cases.
+pub fn CodeQuery.locate(q: CodeQuery, line: str) -> Option<DiffSpan> {
+    let n = q.text.len()
+    if n == 0 || line.len() < n { return .None }
+    for i in 0..line.len()-n+1 {
+        let same = for j in 0..n {
+            let a = line.byte(i+j)
+            let b = q.text.byte(j)
+            if a != b && (q.exact_case || folded(a) != folded(b)) { break false }
+        } else { true }
+        if !same || !line.is_char_boundary(i) || !line.is_char_boundary(i+n) { continue }
+        if q.word && ((i > 0 && wordy(line.byte(i-1)) && wordy(line.byte(i))) || (i+n < line.len() && wordy(line.byte(i+n)) && wordy(line.byte(i+n-1)))) { continue }
+        return .Some(DiffSpan { start: i,end: i+n })
+    }
+    .None
+}
+
+// A generated file can be one very long line. Keep the part around the match.
+priv fn CodeQuery.hit(q: CodeQuery, path: str, number: u64, line: str, removed: bool) -> Option<CodeHit> {
+    let .Some(at) = q.locate(line) else { return .None }
+    let from = 0u64
+    while from < at.start && (line.byte(from) == 32 || line.byte(from) == 9) { from += 1 }
+    let lead = ""
+    if at.start-from > 90 {
+        from = line.floor_char_boundary(at.start-40)
+        lead = "…"
+    }
+    let to = line.floor_char_boundary(std.num.min(line.len(),std.num.max(at.end,from+320)))
+    // A tab becomes one space so the span keeps its place.
+    let text = "$lead${line[from..to]}".replace("\t"," ").replace("\r","")
+    let start = lead.len()+at.start-from
+    let end = std.num.min(text.len(),start+at.end-at.start)
+    .Some(CodeHit { path: path.clone(),line: number,start,end,text,removed })
+}
+
+// `git grep -z -n --column`: path NUL line NUL column NUL text.
+pub fn CodeQuery.in_files(q: CodeQuery, raw: str, cut: bool) -> CodeResults {
+    let result = CodeResults { cut }
+    for record in raw.lines() {
+        let f = record.split("\x00")
+        if f.len() < 4 { continue }
+        let line = std.num.parse_u64(f[1]) ?? continue
+        let .Some(hit) = q.hit(f[0],line,f[3],false) else { continue }
+        if result.total >= CODE_LINES { result.cut = true; break }
+        let last = result.groups.len()
+        if last == 0 || result.groups[last-1].path != f[0] {
+            result.groups.push(CodeGroup { path: f[0].clone() })
+            last += 1
+        }
+        result.groups[last-1].hits.push(move hit)
+        result.groups[last-1].total += 1
+        result.total += 1
+    }
+    move result
+}
+
+// `git log -p -U0` with commit headers that begin with a NUL. Every line of
+// a patch begins with something else, whatever the file contains.
+pub fn CodeQuery.in_history(q: CodeQuery, raw: str, cut: bool) -> CodeResults {
+    let result = CodeResults { cut }
+    let group: Option<CodeGroup> = .None
+    let path = ""
+    let gone = ""
+    let inside = false
+    let old = 0u64
+    let new = 0u64
+    for record in raw.lines() {
+        if record.starts_with("\x00") {
+            if std.mem.replace(mut group,.None) is .Some(done) && done.total > 0 { result.total += done.total; result.groups.push(move done) }
+            if result.groups.len() >= CODE_COMMITS { result.cut = true; break }
+            let f = record.split("\x00")
+            if f.len() < 5 { continue }
+            group = .Some(CodeGroup { id: f[1].clone(),author: f[2].clone(),date: f[3].clone(),subject: f[4].clone() })
+            inside = false
+            continue
+        }
+        if record.starts_with("diff ") { inside = false; path = ""; gone = ""; continue }
+        if record.starts_with("@@ ") {
+            let f = record.split(" ")
+            if f.len() < 3 { continue }
+            old = coordinate(f[1])
+            new = coordinate(f[2])
+            inside = true
+            continue
+        }
+        if !inside {
+            if record.starts_with("--- a/") { gone = record[6..record.len()].trim() }
+            else if record.starts_with("+++ b/") { path = record[6..record.len()].trim() }
+            continue
+        }
+        let removed = record.starts_with("-")
+        if !removed && !record.starts_with("+") { continue }
+        let number = if removed { old } else { new }
+        if removed { old += 1 } else { new += 1 }
+        let .Some(hit) = q.hit(if path == "" { gone } else { path },number,record[1..record.len()],removed) else { continue }
+        if std.mem.replace(mut group,.None) is .Some(open) {
+            let next = move open
+            next.total += 1
+            if next.hits.len() < COMMIT_LINES { next.hits.push(move hit) }
+            group = .Some(move next)
+        }
+    }
+    if move group is .Some(done) && done.total > 0 { result.total += done.total; result.groups.push(move done) }
+    move result
+}
+
+pub fn CodeResults.rows(r: CodeResults) -> Vec<CodeRow> {
+    let rows: Vec<CodeRow> = []
+    for i in 0..r.groups.len() {
+        rows.push(.Group(i))
+        for j in 0..r.groups[i].hits.len() { rows.push(.Hit(i,j)) }
+    }
+    rows
+}
+
+// The text as an extended regular expression that matches only itself.
+pub fn CodeQuery.escaped(q: CodeQuery) -> str {
+    let out = ""
+    for i in 0..q.text.len() {
+        let c = q.text[i..i+1]
+        if "\\.[](){}*+?|^$$".contains(c) { out.push("\\") }
+        out.push(c)
+    }
+    out
+}
+
+test "a match respects case, word edges and character boundaries" {
+    let q = CodeQuery { text: "Rain" }
+    assert q.locate("let rainfall = 1") is .Some(s) && s.start == 4 && s.end == 8
+    assert CodeQuery { text: "Rain",exact_case: true }.locate("let rainfall").is_none()
+    assert CodeQuery { text: "rain",word: true }.locate("rainfall rain_x rain") is .Some(w) && w.start == 16
+    assert CodeQuery { text: "(x)",word: true }.locate("f(x)y") is .Some(p) && p.start == 1
+    assert !CodeQuery { text: "a" }.ready() && !CodeQuery { text: "a\nb" }.ready() && q.ready()
+}
+
+test "long lines keep the match in view and tabs keep its place" {
+    let pad = ""
+    for _ in 0..400u64 { pad.push("é") }
+    let q = CodeQuery { text: "needle" }
+    let r = q.in_files("a.js\x007\x00801\x00${pad}needle${pad}\nb.js\x001\x003\x00\t\tif\tneedle\n",false)
+    assert r.total == 2 && r.groups.len() == 2
+    let a = r.groups[0].hits[0]
+    assert a.line == 7 && a.text[a.start..a.end] == "needle" && a.text.len() < 340 && a.text.starts_with("…")
+    let b = r.groups[1].hits[0]
+    assert b.text == "if needle" && b.text[b.start..b.end] == "needle"
+}
+
+test "history keeps line numbers, removed files and lines that look like headers" {
+    let raw = "\x00aaa\x00Ana\x002026-12-01\x00First\n\ndiff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -3 +4,2 @@\n--- rain\n+++ rain\n+dry\ndiff --git a/y b/y\n--- a/y\n+++ /dev/null\n@@ -1,2 +0,0 @@\n-one\n-rain\n\x00bbb\x00Jo\x002026-12-02\x00No line\n"
+    let r = CodeQuery { text: "rain" }.in_history(raw,false)
+    assert r.groups.len() == 1 && r.total == 3 && r.rows().len() == 4
+    let h = r.groups[0].hits
+    assert h[0].path == "x" && h[0].line == 3 && h[0].removed && h[1].line == 4 && !h[1].removed
+    assert h[2].path == "y" && h[2].line == 2 && h[2].removed
+}

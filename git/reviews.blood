@@ -1,0 +1,75 @@
+namespace lizard.git
+
+pub fn project(root: str) -> str needs { std.sys.Env, std.sys.Process, Interest } {
+    let url = line(root, ["remote", "get-url", "--all", "origin"]) ?? ""
+    lizard.core.provider_key(url)
+}
+
+pub fn review_list(root: str, expected: str, saved: bool) -> Vec<lizard.core.PullRequest> needs { std.sys.Env, std.sys.Process, Interest } fails { Problem } {
+    if expected == "" || project(root) != expected {
+        fail Problem { message: "The review destination changed. Refresh the checkout first." }
+    }
+    let d = lizard.core.destination(expected)
+    if d.host == "" { fail Problem { message: "Unsupported origin." } }
+    let auth = if saved { review_header(d.host)? } else { "" }
+    if saved && d.host=="github.com" {
+        // Limited credentials may allow listing requests but not reading checks.
+        let parts = d.path.split("/")
+        let query = lizard.core.github_query(parts[0],parts[1])
+        let raw = github_json("https://api.github.com/graphql",auth,query,false) ?? ""
+        if raw!="" && (try lizard.core.github_list(raw)) is .Ok(.Some(items)) {
+            return checked_reviews(items)?
+        }
+    }
+    let text = https(d.endpoint,auth,true)?
+    let items = lizard.core.rest_reviews(text,d.host) ?? fail Problem { message:"Invalid provider response." }
+    checked_reviews(items)?
+}
+
+priv fn checked_reviews(move items: Vec<lizard.core.PullRequest>) -> Vec<lizard.core.PullRequest> fails { Problem } {
+    for item in mut items {
+        if item.number == 0 { fail Problem { message: "Missing review number." } }
+        if !valid_oid(item.head) || !valid_oid(item.base) { item.head = ""; item.base = "" }
+    }
+    move items
+}
+
+pub fn composer_link(root: str, p: lizard.core.Proposal) -> str needs { std.sys.Env, std.sys.Process, Interest } fails { Problem } {
+    let url = p.url()
+    if url == "" || project(root) != p.project || !valid_oid(p.tip) || !valid_oid(p.base) {
+        fail Problem { message: "Cannot verify the review destination. Refresh and check origin." }
+    }
+    let (branch,head) = identity(root)?
+    if branch != p.source || head != p.tip { fail Problem { message: "The checkout changed. Refresh before continuing." } }
+    check_tip(root,"refs/remotes/origin/${p.source}",p.tip)?
+    check_tip(root,"refs/remotes/origin/${p.target}",p.base)?
+    if line(root,["rev-list","--count","${p.base}..${p.tip}"])? == "0" {
+        fail Problem { message: "The destination already includes every commit on this branch." }
+    }
+    url
+}
+
+// Compare with the merge base. A two-tip diff would present changes made
+// solely on the target as removals in the proposed pull request.
+pub fn review_range(root: str, base: str, tip: str) -> lizard.core.ReviewRange needs { std.sys.Env, std.sys.Process, Interest } fails { Problem } {
+    let err = Problem { message: "Cannot compare these branch tips. Fetch both branches and try again." }
+    if !valid_oid(base) || !valid_oid(tip) { fail err }
+    let count = std.num.parse_u64(line(root,["rev-list","--count","$base..$tip","--"])?) ?? fail err
+    let range = lizard.core.ReviewRange { count, commits: segment(root,"$base..$tip",60)? }
+    let stat = run(root,["diff","--no-ext-diff","--no-textconv","--no-renames","--numstat","-z","$base...$tip","--"])?
+    for entry in stat.split("\x00") {
+        if entry == "" { continue }
+        let fields = entry.split("\t")
+        if fields.len() < 3 { fail err }
+        let added = std.num.parse_u64(fields[0]) ?? 0
+        let removed = std.num.parse_u64(fields[1]) ?? 0
+        range.total += 1
+        range.added += added
+        range.removed += removed
+        if range.files.len() < 100 {
+            let start = fields[0].len()+fields[1].len()+2
+            range.files.push(lizard.core.File { name: lizard.core.display(entry[start..entry.len()].clone()),start: 0,added,removed,readable: fields[0] != "-" })
+        }
+    }
+    range
+}

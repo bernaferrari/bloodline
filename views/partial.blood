@@ -1,0 +1,62 @@
+namespace lizard
+
+priv fn line_action_title(reverse: bool,count: u64) -> str {
+    let verb = if reverse { "Unstage" } else { "Stage" }
+    if count==1 { "$verb 1 line" } else { "$verb $count lines" }
+}
+
+priv fn partial_toolbar(a: App,mut v: ui.View<Msg>,w: f32) {
+    let n = a.partial.count
+    let reverse = a.target is .Some(.File { side:.Index,.. })
+    if n==0 { txt(mut v,"hint",if w>435.0 { "Click or drag across lines" } else { "Select lines" },12.0,SOFT) }
+    else {
+        button(mut v,"review",line_action_title(reverse,n),.Stage,true)
+        if w>=375.0 { quiet(mut v,"clear","Clear",.SelectLines) }
+    }
+    v.space()
+    if w>330.0 { quiet(mut v,"split",if a.split { "Unified" } else { "Split" },.Split) }
+    quiet(mut v,"done","Cancel",.ExitLines)
+}
+
+priv fn selected_box(a: App,mut v: ui.View<Msg>,i: u64,row_index: u64,at: ui.ListAt,h: f32) {
+    let active = a.partial.rows[i]
+    let ink = diff_action(a)
+    let style = v.style(ui.Style { radius:3.0,border_w:1.0,border:.Some(color(if active { ink } else { DIM })),
+        bg:.Some(color(if active { ink } else { NAV })),hover_border:.Some(color(INK)) })
+    v.row("included",ui.Box { w:.Fixed(14.0),h:.Fixed(14.0),align:.Center,justify:.Center,style }) { mut v =>
+        if active { txt(mut v,"tick","✓",11.0,NAV) }
+    }
+    // The list renders two overscan rows. A drag beyond the panel must
+    // never select hidden lines, even if the pointer ends on another control.
+    let first = at.first.to_i64()
+    let last = std.num.min(at.end.to_i64()-1,first+((h-at.top-0.1)/21.0).to_i64())
+    v.on_drag() { e =>
+        let dy = std.f32.round((e.y-e.rect.y-e.rect.h*0.5)/21.0).to_i64()
+        let target = std.num.clamp(row_index.to_i64()+dy,first,last).to_u64()
+        match e.kind {
+            .Start => .Some(.LineDrag(.Begin(i,row_index)))
+            .Move => .Some(.LineDrag(.Extend(target)))
+            .End => .Some(.LineDrag(.Finish(target)))
+            .Cancel => .Some(.LineDrag(.Cancel))
+        }
+    }
+    let row = a.patch.lines[i]
+    let which = if row.tone==.Added { "added line ${row.new}" } else { "removed line ${row.old}" }
+    v.describe(if active { ui.SELECTED } else { 0u8 },if active { "Deselect $which or drag to clear a range" } else { "Select $which or drag to select a range" })
+}
+
+priv fn hunk_action(a: App,at: u64) -> str {
+    if !a.selecting_lines() {
+        return if a.target is .Some(.File { side:.Index,.. }) { "Unstage hunk" } else { "Stage hunk" }
+    }
+    let selected = 0u64
+    let total = 0u64
+    for i in at+1..a.patch.lines.len() {
+        let line = a.patch.lines[i]
+        if line.tone==.Hunk { break }
+        if line.tone!=.Added && line.tone!=.Removed { continue }
+        total += 1
+        if a.partial.rows[i] { selected += 1 }
+    }
+    if selected==0 { "Select hunk" } else if total==selected { "Clear hunk" } else { "Select all   $selected/$total" }
+}

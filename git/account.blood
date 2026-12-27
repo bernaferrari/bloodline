@@ -1,0 +1,150 @@
+namespace lizard.git
+
+priv const CLIENT: str = "Ov23lisdi7yuCpyZVvxi"
+pub struct Device { secret: str, code: str, delay: u64, lifetime: u64 }
+priv enum Poll { Wait, Slow, Accepted(str) }
+
+priv fn simple(value: str) -> bool {
+    if value == "" || value.len() > 512 { return false }
+    for ch in value.chars() {
+        if (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '_' || ch == '-' { continue }
+        return false
+    }
+    true
+}
+
+priv fn challenge(text: str) -> Device fails { Problem } {
+    let invalid = Problem { message: "Invalid GitHub device authorization. Start again." }
+    let doc = std.json.Cursor.new(text)
+    let secret = doc.str_or("device_code", "") ?? ""
+    let code = doc.str_or("user_code", "") ?? ""
+    let page = doc.str_or("verification_uri", "") ?? ""
+    let delay = doc.u64_or("interval", 5) ?? 0
+    let lifetime = doc.u64_or("expires_in", 0) ?? 0
+    if !simple(secret) || !simple(code) || code.len() > 24 || code == secret || page != "https://github.com/login/device" ||
+        delay < 1 || delay > 60 || lifetime < delay || lifetime > 1800 { fail invalid }
+    Device { secret, code, delay, lifetime }
+}
+
+priv fn authorized(text: str) -> Poll fails { Problem } {
+    let doc = std.json.Cursor.new(text)
+    match doc.str_or("error", "") ?? "malformed" {
+        "authorization_pending" => .Wait
+        "slow_down" => .Slow
+        "access_denied" => fail Problem { message: "GitHub sign-in was declined." }
+        "expired_token" => fail Problem { message: "The sign-in code expired." }
+        "" => {
+            let secret = doc.str_or("access_token", "") ?? ""
+            if !simple(secret) { fail Problem { message: "GitHub returned an invalid authorization." } }
+            .Accepted(move secret)
+        }
+        _ => fail Problem { message: "GitHub could not complete sign-in." }
+    }
+}
+
+priv fn helper(host: str) -> str needs { std.sys.Process, std.sys.Env, Interest } fails { Problem } {
+    let cmd = account_cmd(executable())
+    cmd.args = ["config", "--get-urlmatch", "credential.helper", "https://$host/"]
+    let name = try {
+        let bytes = collect(cmd, "Credential configuration", "", false, false, false)?
+        bytes.to_str()?.trim()
+    } catch { Problem { .. } | std.Malformed { .. } => fail Problem { message: "Configure an OS credential helper in Git before signing in." } }
+    if name == "osxkeychain" || name == "manager" || name == "manager-core" || name == "libsecret" ||
+        name == "/usr/lib/git-core/git-credential-libsecret" { return name }
+    fail Problem { message: "Configure a native Git credential helper first. Supported helpers include osxkeychain, libsecret and Git Credential Manager." }
+}
+
+// Only the selected native helper is permitted. Never pass login data in
+// argv, and never return a password to the window or request adapters.
+@derive(Copy) priv enum KeyAction { Save, Load, Erase }
+priv fn credential(host: str, keeper: str, action: KeyAction, fields: str) -> str needs { std.sys.Process, std.sys.Env, Interest } fails { Problem } {
+    let operation = match action { .Save => "approve", .Load => "fill", .Erase => "reject" }
+    let cmd = account_cmd(executable())
+    cmd.args = ["-c", "credential.helper=", "-c", "credential.helper=$keeper", "-c", "credential.interactive=false",
+        "-c", "credential.useHttpPath=false", "credential", operation.clone()]
+    try {
+        let bytes = collect(cmd, "Credential helper", "protocol=https\nhost=$host\n$fields\n", false, false, false)?
+        bytes.to_str()?
+    } catch {
+        Problem { .. } | std.Malformed { .. } => fail Problem { message: "No matching sign-in was available in the native Git credential helper." }
+    }
+}
+
+pub fn begin_login() -> Device needs { std.sys.Process, std.sys.Env, Interest } fails { Problem } {
+    let _ = helper("github.com")?
+    challenge(https("https://github.com/login/device/code", "client_id=$CLIENT&scope=repo%20workflow", false)?)?
+}
+
+pub fn finish_login(device: Device) -> str needs { std.sys.Process, std.sys.Env, std.sys.Clock, Interest } fails { Problem } {
+    let start = std.perf.now_ns()
+    let delay = device.delay
+    let expired = Problem { message: "Sign-in expired. Start again for a new code." }
+    loop {
+        let wait = std.perf.now_ns()
+        while std.perf.now_ns()-wait < delay*1_000_000_000 {
+            if !Interest.current() { fail Problem { message: "Sign-in cancelled." } }
+            if std.perf.now_ns()-start >= device.lifetime*1_000_000_000 { fail expired }
+            std.sys.Clock.sleep(std.time.Duration { ns: 100_000_000 })
+        }
+        let body = "client_id=$CLIENT&device_code=${device.secret}&grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Adevice_code"
+        match authorized(https("https://github.com/login/oauth/access_token", body, false)?)? {
+            .Wait => {}
+            .Slow => delay += 5
+            .Accepted(token) => {
+                let user = https("https://api.github.com/user", "Authorization: Bearer $token\n", true)?
+                let login = std.json.Cursor.new(user).str_or("login", "") ?? ""
+                if !simple(login) { fail Problem { message: "Cannot identify the GitHub account." } }
+                if !Interest.current() { fail Problem { message: "Sign-in cancelled." } }
+                if std.perf.now_ns()-start >= device.lifetime*1_000_000_000 { fail expired }
+                let keeper = helper("github.com")?
+                let _ = credential("github.com", keeper, .Save, "username=$login\npassword=$token\n")?
+                let check = credential("github.com", keeper, .Load, "username=$login\n")?
+                if !check.lines().contains("password=$token") { fail Problem { message: "Git could not verify the saved sign-in." } }
+                return login
+            }
+        }
+    }
+}
+
+pub fn forget_login(login: str) needs { std.sys.Process, std.sys.Env, Interest } fails { Problem } {
+    if !simple(login) { fail Problem { message: "Choose a GitHub account first." } }
+    let keeper = helper("github.com")?
+    let _ = credential("github.com", keeper, .Erase, "username=$login\n")?
+}
+
+test "device flow pins the verification origin, rejects field injection and redacts errors" {
+    let good = "{\"device_code\":\"private\",\"user_code\":\"LOOK-HERE\",\"interval\":5,\"expires_in\":900,\"verification_uri\":\"https://github.com/login/device\"}"
+    assert challenge(good)?.code == "LOOK-HERE"
+    assert (try challenge(good.replace("github.com", "evil.invalid"))).is_err()
+    assert (try challenge(good.replace("private", "extra&scope"))).is_err()
+    assert authorized("{\"error\":\"slow_down\"}")? is .Slow
+    assert authorized("{\"error\":\"authorization_pending\"}")? is .Wait
+    assert authorized("{\"access_token\":\"test_token\"}")? is .Accepted(_)
+    let .Err(p) = (try authorized("{\"error\":\"access_denied\",\"description\":\"secret\"}")) else { assert false; return }
+    assert !p.message.contains("secret")
+}
+
+pub fn current_login() -> str needs { std.sys.Process, std.sys.Env, Interest } fails { Problem } {
+    let raw = credential("github.com", helper("github.com")?, .Load, "")?
+    for field in raw.lines() {
+        if field.starts_with("username=") && simple(field[9..field.len()]) { return field[9..field.len()].clone() }
+    }
+    fail Problem { message: "No saved GitHub username." }
+}
+
+priv fn review_header(host: str) -> str needs { std.sys.Process, std.sys.Env, Interest } fails { Problem } {
+    let raw = credential(host, helper(host)?, .Load, "")?
+    let user = ""
+    let secret = ""
+    for field in raw.lines() {
+        if field.starts_with("username=") { user = field[9..field.len()].clone() }
+        if field.starts_with("password=") { secret = field[9..field.len()].clone() }
+    }
+    if secret == "" || secret.contains("\r") { fail Problem { message: "Missing HTTPS credential." } }
+    if host == "bitbucket.org" || host == "dev.azure.com" {
+        let encoded = std.enc.base64_str("$user:$secret", .Standard)
+        return "Authorization: Basic $encoded\n"
+    }
+    if host == "gitlab.com" { return "PRIVATE-TOKEN: $secret\n" }
+    "Authorization: Bearer $secret\n"
+}

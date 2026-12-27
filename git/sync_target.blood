@@ -1,0 +1,42 @@
+namespace lizard.git
+
+// Read the two names together. The name on the server may differ both
+// from the local branch and from the destination of a custom fetch refspec.
+priv fn sync_target(root: str, branch: str, requested: str) -> (str,lizard.core.SyncTarget) needs { std.sys.Process,std.sys.Env,Interest } fails { Problem } {
+    let peer = ""
+    let route = lizard.core.SyncTarget {}
+    if branch != "" {
+        let format = "--format=%(upstream:remotename)%00%(upstream:remoteref)%00%(upstream)"
+        let row = line(root,["for-each-ref",format,"refs/heads/$branch"])?
+        if row != "" {
+            let fields = row.split("\x00")
+            if fields.len() != 3 { fail Problem { message: "Cannot read the configured tracking branch." } }
+            peer = fields[0].clone()
+            // Git returns three empty atoms for an upstream excluded by
+            // remote.fetch. Treat that differently from a new local branch.
+            if peer == "" {
+                let merge = line(root,["config","--get","branch.$branch.merge"]) ?? ""
+                if merge != "" { fail Problem { message: "The upstream is missing from the fetch mapping. Check the branch configuration." } }
+            }
+            if peer != "" && peer != "." && (requested == "" || requested == peer) {
+                if !fields[1].starts_with("refs/heads/") || !fields[2].starts_with("refs/remotes/") {
+                    fail Problem { message: "This remote has no usable branch tracking ref. Check its fetch mapping." }
+                }
+                route = lizard.core.SyncTarget { tracking: fields[2].clone(),destination: fields[1].clone(),configured: true }
+            }
+        }
+    }
+    let remotes = run(root,["remote"])?.lines()
+    let name = requested.clone()
+    if name == "" {
+        if peer != "" && peer != "." { name = peer.clone() }
+        else if remotes.contains("origin") { name = "origin" }
+        else if !remotes.is_empty() { name = remotes[0].clone() }
+    }
+    if name == "" || !remotes.contains(name) || name.starts_with("-") { fail Problem { message: "Choose a configured remote." } }
+    if !route.configured && branch != "" {
+        route.tracking = "refs/remotes/$name/$branch"
+        route.destination = "refs/heads/$branch"
+    }
+    (move name,move route)
+}

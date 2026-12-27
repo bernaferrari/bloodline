@@ -1,0 +1,46 @@
+namespace lizard
+
+priv fn server_view(a: App, mut v: ui.View<Msg>, s: lizard.core.Server, w: f32) {
+    if a.busy {
+        txt(mut v,"status",if a.stopping { "Stopping…" } else { "Reading remote branches and tags…" },14.0,SOFT)
+        button(mut v,"cancel","Cancel",.Cancel,false)
+        return
+    }
+    if !s.checked {
+        txt(mut v,"title","Check the server",16.0,INK)
+        v.text_box("details",s.endpoint,.Fill,.Hug,font(mut v,12.0,SOFT,ui.FACE_MONO))
+        v.text_box("help","Read branch and tag IDs using Git’s configured credentials. This check leaves your local refs and files unchanged.",.Fill,.Hug,font(mut v,13.0,SOFT,ui.FACE_REGULAR))
+        v.row("actions",ui.Box { gap: 8.0 }) { mut v =>
+            button(mut v,"contact","Read remote refs",.Contact,true)
+            quiet(mut v,"back","Back",.LocalTips)
+        }
+        return
+    }
+    let changed = s.current != "" && a.exchange is .Some(x) && x.tip != s.current
+    let title = if s.current == "" { "No matching server branch" } else if changed { "New server tip" } else { "Fetched tip matches server" }
+    v.row("title",ui.Box { align: .Center }) { mut v =>
+        txt(mut v,"summary",title,14.0,INK)
+        v.space()
+        if changed { button(mut v,"fetch","Fetch…",.SyncAction(.Fetch),true) }
+        quiet(mut v,"back","Back",.LocalTips)
+    }
+    let limit = if s.count > s.refs.len() { "First ${s.refs.len()} of ${s.count} refs" } else { "${s.count} server refs" }
+    txt(mut v,"count",limit,12.0,DIM)
+    let height = std.num.max(60.0f32,a.body_height(v.height())-212.0)
+    let at = visible(s.refs.len(),a.server_offset,height,38.0)
+    v.list("remote-refs",ui.Box { h: .Fill },at) { mut v =>
+        for i in at.first..at.end {
+            let r = s.refs[i]
+            v.row_ix(i,ui.Box { h: .Fixed(38.0), align: .Center, gap: 8.0 }) { mut v =>
+                let ink = if r.tag { GOLD } else { ACCENT }
+                mono(mut v,"id",lizard.core.short(r.id),12.0,ink)
+                let label = if r.tag { "Tag   ${r.name}" } else { r.name.clone() }
+                txt(mut v,"name",fit(mut v,label,w-246.0,13.0,ui.FACE_MEDIUM),13.0,INK)
+                v.space()
+                let state = if r.id == r.local { "Matches local" } else if r.id == r.known { "Fetched" } else if r.known == "" { "New" } else { "Changed" }
+                txt(mut v,"state",state,12.0,if r.id == r.known { DIM } else { ink })
+            }
+        }
+    }
+    wheel(mut v,.Server,a.server_offset,s.refs.len().to_f32()*38.0-height)
+}

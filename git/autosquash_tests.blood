@@ -1,0 +1,33 @@
+namespace lizard.git
+
+test "autosquash runs only the reviewed todo and keeps both files on a real divergent rebase" {
+    provide { std.sys.Host, Always } {
+        std.r#test.with_temp_dir("autosquash") { root =>
+            let (_,onto) = diverge(root)?
+            for verb in ["fixup","squash"] {
+                std.sys.write_text("$root/$verb","$verb file\n")?
+                let _ = run(root,["add",verb.clone()])?
+                let _ = run(root,["commit","-m","$verb! Local 0","-m","$verb body"])?
+            }
+            let head = line(root,["rev-parse","HEAD"])?
+            let before = run(root,["show-ref"])?
+            let request = lizard.core.Request { op: .Rebase,id: onto.clone(),reference: "refs/heads/incoming" }
+            let steps = replay_steps(root,head,request)?
+            let review = lizard.core.autosquash(steps)
+            assert review.selected==2
+            request.steps = move review.proposed
+            let p = plan(root,head,"main",.Run(request))?
+            assert p.preview.contains("fixup") && p.preview.contains("squash") && p.arguments.contains("--no-autosquash")
+            assert (try execute(p,true)).is_err()
+            assert before==run(root,["show-ref"])? && !std.sys.Fs.exists("$root/peer")?
+            let _ = execute(p,false)?
+            assert std.sys.Fs.exists("$root/fixup")? && std.sys.Fs.exists("$root/squash")?
+            assert line(root,["log","--format=%s","--reverse","$onto..HEAD"])? == "Local 0\nLocal 1\nLocal 2\nLocal 3"
+            let body = line(root,["log","-1","--format=%B","HEAD~3"])?
+            // Git may trim the redundant squash! subject when it matches
+            // the parent exactly. The body carries the meaningful text.
+            assert body.contains("squash body") && !body.contains("fixup body")
+            assert line(root,["status","--porcelain"])? == ""
+        }?
+    }
+}

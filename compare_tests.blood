@@ -1,0 +1,53 @@
+namespace lizard
+
+test "comparison pickers resolve tags branches and commits and remember swaps and merge base mode in read-only windows" {
+    let a = App { read_only: true,page: .History,rows: [0,1] }
+    a.repo = lizard.core.Snapshot { root: "/example",head: "a",branch: "main",refs: [
+        lizard.core.Ref { name: "main",kind: .Local,id: "a" },
+        lizard.core.Ref { name: "peer",kind: .Local,id: "b" },
+        lizard.core.Ref { name: "origin/topic",kind: .Remote,id: "c" },
+        lizard.core.Ref { name: "v1",kind: .Tag,id: "b" },
+        lizard.core.Ref { name: "origin/HEAD",kind: .Remote,id: "c" },
+        lizard.core.Ref { name: "stash",kind: .Stash,id: "s" }
+    ],commits: [
+        lizard.core.Commit { id: "a",parents: ["z"],author: "",date: "",subject: "Latest" },
+        lizard.core.Commit { id: "z",parents: [],author: "",date: "",subject: "Initial" }
+    ] }
+    a.act(.OpenSync)
+    a.act(.CompareTips(.Open))
+    assert a.target == .Some(.Pair { base: "a",tip: "b" }) && !a.locked
+    assert a.comparison.picking_base == .Some(false) && a.comparison.choices.len() == 6
+    assert a.comparison.cursor == 1
+    a.act(.CompareTips(.Move(true)))
+    assert a.comparison.cursor == 2
+    a.act(.FilterTips("V1"))
+    assert a.comparison.choices.len() == 1
+    a.act(.CompareTips(.Select(0)))
+    assert a.comparison.pair.tip.kind == .Some(.Tag) && a.comparison.pair.tip.title == "v1"
+    let old = a.ticket
+    a.act(.CompareTips(.Pick(true)))
+    a.act(.FilterTips("ORIGIN"))
+    a.act(.CompareTips(.Select(0)))
+    assert a.target == .Some(.Pair { base: "c",tip: "b" })
+    a.act(.CompareTips(.Since(true)))
+    assert a.pending is .Some(job) && job.task is .CompareTips { base: "c",tip: "b",since: true,.. }
+    a.accept(Reply { ticket: old,outcome: .Compared { facts: lizard.core.ComparisonFacts { left: 1,right: 2 },patch: lizard.core.Patch {} } })
+    assert a.comparison.facts.is_none()
+    a.act(.Swap)
+    assert a.target == .Some(.Pair { base: "b",tip: "c" }) && a.comparison.pair.since
+    a.act(.CompareTips(.Previous))
+    assert a.target == .Some(.Pair { base: "c",tip: "b" }) && a.comparison.pair.since
+    a.act(.CompareTips(.Previous))
+    assert !a.comparison.pair.since && a.comparison.pair.tip.title == "v1"
+    a.act(.CompareTips(.Pick(false)))
+    a.act(.FilterTips("initial"))
+    a.act(.CompareTips(.Select(0)))
+    assert a.target == .Some(.Pair { base: "c",tip: "z" })
+    a.act(.CompareTips(.Pick(true)))
+    a.act(.Cancel)
+    assert a.comparison.picking_base.is_none() && a.target == .Some(.Pair { base: "c",tip: "z" })
+    for _ in 0..36u64 { a.act(.Swap) }
+    assert a.comparison.previous.len() == 32 && a.plan.is_none()
+    a.act(.Back)
+    assert a.target == .Some(.Commit("a")) && a.comparison.previous.is_empty()
+}

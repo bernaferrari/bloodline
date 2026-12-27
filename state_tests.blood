@@ -1,0 +1,337 @@
+namespace lizard
+test "new selections supersede slow results" {
+    let a = App {}
+    a.open(".")
+    let ticket = a.ticket
+    a.accept(Reply { ticket, outcome: .Loaded { snapshot: lizard.core.Snapshot {}, id: "", label: "All", limit: 200 } })
+    a.act(.Go(.Changes))
+    a.accept(Reply { ticket, outcome: .Failed("obsolete") })
+    assert a.error == "" && !a.busy
+}
+
+test "desktop job errors cross the worker boundary" {
+    provide { std.sys.Host, lizard.git.Always } {
+        let r = perform(Job { ticket: 7, task: .Load { root: "/no/such/lizard/checkout", id: "", label: "", limit: 5 } }, true)
+        assert r.ticket == 7 && r.outcome is .Failed(_)
+    }
+}
+
+test "history draws through the native scene" {
+    let a = App {}
+    a.repo.root = "/example"
+    a.repo.commits = [lizard.core.Commit { id: "0123456789", parents: [], subject: "First", author: "Ada", date: "2026-12-01" }]
+    let (rows, _) = lizard.core.graph(a.repo.commits)
+    a.repo.lanes = move rows
+    a.rows = [0]
+    let w = ui.Scene.open<Msg>(512, 1350.0, 850.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(a, mut sh, ui.OutlineText {}, draw)
+    w.input_with(mut a, .Activate { id: ui.key("root").child("app").child("bar").child("Changes") }, draw, update)
+    assert a.page == .Changes
+}
+
+test "virtual history and diff scroll independently under pointer input" {
+    let a = App {}
+    a.repo.root = "/example"
+    let lines = ""
+    for i in 0..85u64 {
+        a.repo.commits.push(lizard.core.Commit { id: "$i", parents: ["${i+1}"], subject: "Commit $i", author: "Ada", date: "2026-12-01" })
+        a.rows.push(i)
+        lines.push("text $i\n")
+    }
+    let (rows, _) = lizard.core.graph(a.repo.commits)
+    a.repo.lanes = move rows
+    a.inspecting = true
+    a.target = .Some(.Commit("0"))
+    a.patch = lizard.core.patch(lines, true)
+    let scene = ui.Scene.open<Msg>(2048, 1350.0, 850.0)
+    let sh = ui.FakeShell {}
+    let _ = scene.step_with(a, mut sh, ui.OutlineText {}, draw)
+    scene.input_with(mut a, .Wheel { x: 380.0, y: 240.0, dy: 220.0 }, draw, update)
+    assert a.offset == 220 && a.patch_offset == 0
+    let _ = scene.step_with(a, mut sh, ui.OutlineText {}, draw)
+    scene.input_with(mut a, .Wheel { x: 980.0, y: 460.0, dy: 100.0 }, draw, update)
+    assert a.offset == 220 && a.patch_offset == 100
+    let _ = scene.step_with(a, mut sh, ui.OutlineText {}, draw)
+    scene.input_with(mut a, .Down { x: 380.0, y: 240.0 }, draw, update)
+    scene.input_with(mut a, .Up { x: 380.0, y: 240.0 }, draw, update)
+    assert a.selected == 6
+}
+
+test "a confirmation cannot be redirected to a different selection" {
+    let a = App {}
+    a.repo.root = "/example"
+    let p = lizard.core.Plan { dir: "/example/.git", root: "/example", head: "", branch: "main", action: .Stage("file.txt"), preview: "", command: "", index: "" }
+    a.accept(Reply { ticket: 0, outcome: .Prepared { plan: p, patch: lizard.core.Patch {} } })
+    a.act(.Go(.Changes))
+    assert a.page == .History && a.plan.is_some()
+    a.act(.Apply)
+    assert a.ticket == 0 && a.plan.is_some()
+    a.act(.Trust)
+    a.act(.Apply)
+    a.act(.Apply)
+    assert a.ticket == 1 && a.locked && a.plan.is_none()
+    assert a.pending is .Some(Job { task: .Apply(_), .. })
+}
+
+test "a failed first open can retry the exact requested directory" {
+    let a = App { read_only: true }
+    a.open("/work/with spaces")
+    a.accept(Reply { ticket: a.ticket, outcome: .Failed("timeout") })
+    assert !a.locked && a.repo.root == ""
+    a.act(.Refresh)
+    assert a.locked && a.read_only && a.error == ""
+    assert a.pending is .Some(Job { task: .Load { root: "/work/with spaces", .. }, .. })
+}
+
+test "retry from the start page preserves a failed second folder" {
+    let a = App { home: true, read_only: true }
+    a.repo.root = "/work/first"
+    a.open("/work/second")
+    a.accept(Reply { ticket: a.ticket, outcome: .Failed("timeout") })
+    a.act(.Refresh)
+    assert a.pending is .Some(Job { task: .Load { root: "/work/second", .. }, .. })
+}
+
+test "compare merge sides, reverse, and return to the selected commit" {
+    let a = App { rows: [0], read_only: true }
+    a.repo.commits = [lizard.core.Commit { id: "merge", parents: ["a", "b"], author: "", date: "", subject: "" }]
+    a.act(.CompareParents)
+    assert a.target == .Some(.Pair { base: "a", tip: "b" })
+    a.act(.Swap)
+    assert a.target == .Some(.Pair { base: "b", tip: "a" })
+    a.act(.Back)
+    assert a.target == .Some(.Commit("merge"))
+}
+
+test "containment result navigation uses its own snapshot and ignores stale replies" {
+    let a = App { read_only: true }
+    a.accept(Reply { ticket: 0, outcome: .Containing([lizard.core.Ref { id: "tip", name: "origin/a", kind: .Remote }]) })
+    a.act(.OpenRef)
+    assert !a.find_ref && a.containing.is_none()
+    assert a.pending is .Some(job) && job.task is .Load { id, .. } && id == "tip"
+    a.accept(Reply { ticket: 0, outcome: .Containing([]) })
+    assert !a.find_ref
+}
+
+test "changing a shortcut updates keyboard dispatch and escape cancels binding capture" {
+    let a = App {}
+    a.repo.root = "/checkout"
+    a.act(.Settings)
+    a.act(.Rebind(4))
+    a.act(.Bind("2"))
+    a.act(.Rebind(0))
+    a.act(.Cancel)
+    assert a.binding.is_none() && a.form == .Settings
+    a.act(.Cancel)
+    let scene = ui.Scene.open<Msg>(1024, 1350.0, 850.0)
+    let sh = ui.FakeShell {}
+    let _ = scene.step_with(a, mut sh, ui.OutlineText {}, draw)
+    assert a.workspace.preferences.keys == "norf213bk" && a.dirty
+    scene.input_with(mut a, .Key { key: .Char { ch: '1' }, mods: ui.Mods { cmd: true } }, draw, update)
+    assert a.page == .Changes
+}
+
+test "sessions from the initial preview restore with default keyboard settings" {
+    let ws = std.json.decode<lizard.core.Workspace>("{\"tabs\":[],\"recent\":[\"/project\"],\"compact\":true}")?
+    assert ws.compact && ws.preferences.valid() && ws.recent[0] == "/project"
+    let old = std.json.decode<lizard.core.Preferences>("{\"graph_avatars\":false,\"contrast\":true}")?
+    assert old.theme == .Violet && old.contrast && !old.graph_avatars
+}
+
+test "opening reviews is offline and cancellation discards an in-flight provider reply" {
+    let a = App { read_only: true }
+    a.repo.project = "team/project"
+    a.act(.Reviews)
+    assert a.pending.is_none() && a.pulls.is_none()
+    a.act(.LoadReviews)
+    assert a.pending is .Some(job) && job.task is .Reviews { project, .. } && project == "team/project"
+    let ticket = a.ticket
+    a.act(.Cancel)
+    a.accept(Reply { ticket, outcome: .Reviews([]) })
+    assert a.pulls.is_none() && a.browser == ""
+}
+
+test "the overflow menu opens local actions without changing the selected commit" {
+    let a = App { read_only: true, rows: [0] }
+    a.repo.commits = [lizard.core.Commit { id: "selected", parents: [], subject: "", author: "", date: "" }]
+    a.act(.Actions)
+    a.act(.Copy)
+    assert a.form == .None && a.copy == "selected" && a.pending.is_none()
+    a.act(.Actions)
+    a.act(.Tree)
+    a.accept(Reply { ticket: a.ticket, outcome: .Tree { location: TreeLocation { commit: "selected" },items: [] } })
+    assert a.browsing && a.form == .None && a.oid() == "selected"
+}
+
+test "device challenge is transient, cancellable and not available read-only" {
+    let a = App { read_only: true }
+    a.act(.Account)
+    a.act(.Login)
+    assert a.pending.is_none()
+    a.read_only = false
+    a.act(.Account)
+    a.act(.Login)
+    let ticket = a.ticket
+    a.accept(Reply { ticket, outcome: .DeviceCode("AB-CD") })
+    assert a.locked && a.login_code == "AB-CD" && !std.json.encode(a.workspace).contains("AB-CD")
+    a.act(.DevicePage)
+    assert a.browser == "https://github.com/login/device"
+    a.act(.Cancel)
+    a.accept(Reply { ticket, outcome: .SignedIn("stale") })
+    assert a.login_code == "" && a.account == "" && !a.locked
+}
+
+test "an account removal failure stays in the clone screen without opening an empty checkout" {
+    let a = App { home: true, start: .Clone, account: "demo" }
+    a.act(.Account)
+    a.act(.Forget)
+    assert a.pending.is_none() && a.removing
+    a.act(.ConfirmForget)
+    assert a.writing && a.locked
+    a.act(.Cancel)
+    assert a.locked
+    a.pending = .None
+    a.accept(Reply { ticket: a.ticket, outcome: .Failed("Unavailable") })
+    assert a.error == "Unavailable" && a.home && a.form == .Account && a.pending.is_none()
+}
+
+test "only an explicit selection in a writable inbox can send a decision" {
+    let a = App { read_only: true }
+    a.repo.root = "/checkout"
+    a.act(.Inbox)
+    a.act(.Decide(true))
+    assert a.pending.is_none()
+    a.read_only = false
+    a.act(.Inbox)
+    let t = lizard.core.Ticket { id: "test",root: "/checkout",dir: "/checkout/.git",fingerprint: "",requester: "tool",commandId: "",input: "{}",createdAt: 1 }
+    a.pending = .None
+    a.accept(Reply { ticket: a.ticket,outcome: .Inbox([t]) })
+    a.act(.Decide(true))
+    assert a.pending.is_none()
+    a.act(.InspectRequest(0))
+    a.act(.Decide(false))
+    assert a.pending is .Some(job) && job.task is .Decide { allow: false, .. }
+    a.pending = .None
+    a.accept(Reply { ticket: a.ticket,outcome: .Failed("Expired") })
+    assert a.form == .Inbox && a.error == "Expired" && a.pending.is_none() && !a.writing
+}
+
+test "table opens details by pointer, returns on Escape and supports portraits on the graph" {
+    let a = App {}
+    a.repo.root = "/example"
+    for n in 0..12u64 {
+        a.repo.commits.push(lizard.core.Commit { id: "$n", parents: ["${n+1}"], subject: "Commit $n", author: "Ari Ramos", date: "2026-12-01" })
+        a.rows.push(n)
+    }
+    let (rows, _) = lizard.core.graph(a.repo.commits)
+    a.repo.lanes = move rows
+    let scene = ui.Scene.open<Msg>(2048,1350.0,850.0)
+    let sh = ui.FakeShell {}
+    assert a.overview() && a.workspace.preferences.graph_avatars
+    a.act(.Option(7))
+    assert !a.workspace.preferences.graph_avatars
+    a.act(.Option(7))
+    assert a.workspace.preferences.graph_avatars
+    let rails = graph_metrics(a)
+    assert rails.pitch > 26.0 && rails.gutter > 13.0 && rails.inset > 13.0
+    assert rails.pitch/a.row_height() < 0.67
+    let _ = scene.step_with(a, mut sh, ui.OutlineText {}, draw)
+    scene.input_with(mut a,.Down { x: 460.0,y: 152.0 },draw,update)
+    scene.input_with(mut a,.Up { x: 460.0,y: 152.0 },draw,update)
+    assert a.selected == 1 && a.inspecting && !a.overview()
+    let _ = scene.step_with(a, mut sh, ui.OutlineText {}, draw)
+    scene.input_with(mut a,.Key { key: .Escape,mods: ui.Mods {} },draw,update)
+    assert a.overview() && a.selected == 1
+    let _ = scene.step_with(a, mut sh, ui.OutlineText {}, draw)
+    scene.input_with(mut a,.Key { key: .Enter,mods: ui.Mods {} },draw,update)
+    assert a.inspecting
+    assert a.selected == 1
+    a.act(.Go(.History))
+    assert a.overview()
+}
+
+test "a Changes checkbox directly stages or unstages the selected file and retains the draft" {
+    let a = App {}
+    a.repo.root = "/example"
+    a.repo.changes = [lizard.core.Change { side: .Work,code: "M",path: "one" }, lizard.core.Change { side: .Index,code: "M",path: "two" }]
+    a.filter_paths()
+    a.act(.Go(.Changes))
+    a.act(.Subject("Retain draft"))
+    let scene = ui.Scene.open<Msg>(2048,1350.0,850.0)
+    let sh = ui.FakeShell {}
+    let _ = scene.step_with(a,mut sh,ui.OutlineText {},draw)
+    let box_id = ui.key("root").child("app").child("body").child("listing").child("list").index(0).child("file").child("check")
+    let .Some(rect) = scene.rect_of(box_id) else { assert false; return }
+    let cx = rect.x + rect.w * 0.5
+    let cy = rect.y + rect.h * 0.5
+    scene.input_with(mut a,.Down { x: cx,y: cy },draw,update)
+    scene.input_with(mut a,.Up { x: cx,y: cy },draw,update)
+    assert a.pending is .Some(job) && job.task is .QuickApply { action: .Unstage(path), .. } && path == "two"
+    assert a.message.subject == "Retain draft" && a.writing
+    a.pending = .None
+    a.locked = false
+    a.writing = false
+    a.read_only = true
+    a.act(.StageRow(0))
+    a.act(.Subject("Should be ignored"))
+    assert a.pending.is_none() && a.message.subject == "Retain draft"
+}
+
+test "Crimson tiles filter by author date and retain per-theme visibility" {
+    let a = App {}
+    a.repo.root = "/example"
+    a.repo.commits = [
+        lizard.core.Commit { id: "a",parents: ["b"],author: "Lee",subject: "Newest",date: "2026-12-24" },
+        lizard.core.Commit { id: "b",parents: [],author: "Lee",subject: "Due 2026-12-24",date: "2026-12-21" }
+    ]
+    let (rows,_) = lizard.core.graph(a.repo.commits)
+    a.repo.lanes = move rows
+    a.repo.calendar = lizard.core.calendar(a.repo.commits)
+    a.rows = [0,1]
+    assert !a.workspace.preferences.shows_calendar()
+    a.act(.Theme(.Crimson))
+    assert a.workspace.preferences.shows_calendar() && a.crimson_art()
+    let scene = ui.Scene.open<Msg>(4096,1440.0,860.0)
+    let sh = ui.FakeShell {}
+    let _ = scene.step_with(a,mut sh,ui.OutlineText {},draw)
+    let id = ui.key("root").child("app").child("body").child("nav").child("ruby").child("plot").child("hits").child("week3").child("day6")
+    let .Some(rect) = scene.rect_of(id) else { assert false; return }
+    let x = rect.x + rect.w*0.5
+    let y = rect.y + rect.h*0.5
+    scene.input_with(mut a,.Move { x,y },draw,update)
+    for i in 0..2u64 {
+        let _ = scene.step_with(a,mut sh,ui.OutlineText {},draw)
+        scene.input_with(mut a,.Down { x,y },draw,update)
+        scene.input_with(mut a,.Up { x,y },draw,update)
+        if i == 0 { assert a.query == "date:2026-12-24" && a.rows.len() == 1 && a.rows[0] == 0 }
+        else { assert a.query == "" && a.rows.len() == 2 }
+    }
+    a.act(.Option(5))
+    assert !a.crimson_art() && a.workspace.preferences.shows_calendar()
+    a.act(.Option(4))
+    a.act(.Theme(.Violet))
+    a.act(.Option(4))
+    assert a.workspace.preferences.shows_calendar()
+    a.act(.Theme(.Crimson))
+    assert !a.workspace.preferences.shows_calendar()
+}
+
+test "commit details keeps multiple expanded files across filter and folder toggles" {
+    let a = App { files: true }
+    let raw = "diff --git a/src/index.ts b/src/index.ts\n--- a/src/index.ts\n+++ b/src/index.ts\n@@ -1 +1 @@\n-old1\n+new1\ndiff --git a/lib/index.ts b/lib/index.ts\n--- a/lib/index.ts\n+++ b/lib/index.ts\n@@ -1 +1 @@\n-old2\n+new2\n"
+    a.patch = lizard.core.patch(raw, false)
+    assert a.patch.files.len() == 2
+    a.browse_patch(.Filter(""))
+    a.browse_patch(.ExpandFile(0))
+    a.browse_patch(.ExpandFile(1))
+    assert a.browser_files.expanded.len() == 2
+    a.browse_patch(.Group)
+    assert a.browser_files.expanded.contains(0) && a.browser_files.expanded.contains(1)
+    a.browse_patch(.Filter("lib/"))
+    assert a.browser_files.rows.len() == 1
+    assert a.browser_files.rows[0] is .Path(idx) && idx == 1
+    assert a.browser_files.expanded.contains(0) && a.browser_files.expanded.contains(1)
+    a.browse_patch(.ExpandFile(0))
+    assert a.browser_files.expanded.len() == 1 && a.browser_files.expanded[0] == 1
+}

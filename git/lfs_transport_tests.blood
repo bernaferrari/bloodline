@@ -1,0 +1,140 @@
+namespace lizard.git
+
+test "LFS remote arguments stay scoped and never force locks" {
+    let head = "0123456789012345678901234567890123456789"
+    let proof = lizard.core.LfsEvidence { lock:lizard.core.LfsLock { path:"assets/movie clip.mov",id:"101" } }
+    assert lfs_argv(.Fetch,"origin",head,proof)?==["lfs","fetch","origin",head.clone()]
+    assert lfs_argv(.Pull,"origin",head,proof)?==["lfs","pull","origin"]
+    assert lfs_argv(.Push,"team",head,proof)?==["lfs","push","team",head.clone()]
+    assert lfs_argv(.Lock,"origin",head,proof)?==["lfs","lock","--json","--remote=origin","--","assets/movie clip.mov"]
+    let unlock = lfs_argv(.Unlock,"upstream",head,proof)?
+    assert unlock.contains("--id=101") && !unlock.contains("--force")
+    let prune = lfs_argv(.Prune,"origin",head,proof)?
+    assert prune.contains("--verify-remote") && prune.contains("--verify-unreachable") && prune.contains("--when-unverified=halt") && !prune.contains("--force")
+    for path in ["../secret",".git/config","-a","a\\b","//other","a/../b","a\nb"] {
+        proof.lock.path = path.clone()
+        assert (try lfs_argv(.Lock,"origin",head,proof)).is_err()
+    }
+    assert (try lfs_argv(.Push,"--all",head,proof)).is_err()
+}
+
+test "LFS lock and prune reports validate command output and reject malformed responses" {
+    let lock = r#"{"id":"23","path":"art/mock.psd","owner":{"name":"Ada"},"locked_at":"2026-12-26"}"#
+    let standard = parse_locks("[$lock]")?
+    assert standard.len()==1 && standard[0].owner=="Ada" && standard[0].id=="23"
+    assert parse_locks("{\"locks\":[$lock]}")?==standard
+    assert parse_locks("[]")?.is_empty()
+    for raw in ["null","{}","[{\"id\":\"missing\"}]", "[${lock.replace("art/mock.psd","../bad")}]", "[${lock.replace("23","--force")}]"] {
+        assert (try parse_locks(raw)).is_err()
+    }
+    let a = std.enc.hex_32(std.crypto.sha256("one"))
+    let b = std.enc.hex_32(std.crypto.sha256("two"))
+    assert prune_candidates(" * $a (3 B)\n * $b (3 B), done.\n")?==prune_candidates(" * $b (3 B)\n * $a (3 B)\n")?
+    assert (try prune_candidates(" * $a (3 B)\n * $a (3 B)\n")).is_err()
+    assert (try prune_candidates(" * not-an-id\n")).is_err()
+}
+
+test "LFS desktop plans reject overrides, stale remotes and read-only writes without networking" {
+    provide { std.sys.Host,Always } {
+        std.r#test.with_temp_dir("lfs-transfer") { root =>
+            let head = seed(root)?
+            let _ = run(root,["remote","add","origin","https://example.invalid/org/project.git"])?
+            let inv = lfs_inventory(root)?
+            assert inv.remotes==["origin"]
+            let r = lizard.core.Request { op:.Lfs(.Fetch),value:"origin" }
+            if !inv.client {
+                assert (try plan(root,head,"main",.Run(r.clone()))).is_err()
+                return
+            }
+            let review = plan(root,head,"main",.Run(r.clone()))?
+            assert review.preview.contains("example.invalid") && !review.command.contains("example.invalid")
+            assert (try execute(review,true)).is_err()
+            let _ = run(root,["config","remote.origin.url","https://example.invalid/team/changed"])?
+            assert (try execute(review,false)).is_err()
+            let _ = run(root,["config","lfs.customtransfer.unsupported.path","unexpected-run"])?
+            assert (try plan(root,head,"main",.Run(r.clone()))).is_err()
+            let _ = run(root,["config","--unset","lfs.customtransfer.unsupported.path"])?
+            std.sys.write_text("$root/.lfsconfig","[lfs]\nurl = https://example.invalid/other\n")?
+            assert (try plan(root,head,"main",.Run(r.clone()))).is_err()
+            std.sys.Fs.remove("$root/.lfsconfig")?
+            r.op = .Lfs(.Lock)
+            r.lfs.lock.path = "a"
+            assert plan(root,head,"main",.Run(r.clone()))?.arguments.contains("a")
+            r.lfs.lock.path = "untracked"
+            assert (try plan(root,head,"main",.Run(r.clone()))).is_err()
+            r.op = .Lfs(.PushAll)
+            let upload = plan(root,head,"main",.Run(r.clone()))?
+            assert upload.arguments.contains(head) && upload.preview.contains("refs/heads/main")
+            let _ = run(root,["branch","extra"])?
+            assert (try execute(upload,false)).is_err()
+        }?
+    }
+}
+
+test "LFS installed extension runs a real local cache dry run and retains all files" {
+    provide { std.sys.Host,Always } {
+        if lfs_client()=="" { return }
+        std.r#test.with_temp_dir("lfs-dry-run") { root =>
+            let head = seed(root)?
+            let _ = run(root,["remote","add","origin","https://example.invalid/org/project.git"])?
+            let (common,_) = locations(root)?
+            let oid = std.enc.hex_32(std.crypto.sha256("abc"))
+            let dir = "$common/lfs/objects/${oid[0..2]}/${oid[2..4]}"
+            std.sys.Fs.make_dir_all(dir)?
+            std.sys.write_text("$dir/$oid","abc")?
+            let r = lizard.core.Request { op:.Lfs(.InspectPrune),value:"origin" }
+            let dry = plan(root,head,"main",.Run(r.clone()))?
+            let output = execute(dry,false)?
+            let report = lfs_report(.InspectPrune,"origin",output)?
+            assert report.objects.len()==1 && report.objects.contains(oid)
+            assert std.sys.Fs.read_text("$dir/$oid")?=="abc"
+            r.op = .Lfs(.Prune)
+            r.lfs.objects = report.objects.clone()
+            let prune = plan(root,head,"main",.Run(r.clone()))?
+            assert prune.preview.contains(oid)
+            assert (try execute(prune,true)).is_err()
+            std.sys.Fs.remove("$dir/$oid")?
+            assert (try execute(prune,false)).is_err()
+        }?
+    }
+}
+
+priv layer LfsFixture(owner: str,writes: std.sync.Atomic<u64>): LfsWire {
+    fn send(root: str,args: Vec<str>,remote: str,offline: bool) -> str fails { Problem } {
+        if remote!="origin" || args[0]!="lfs" || offline || args.contains("--force") { fail Problem { message:"Unexpected LFS call." } }
+        if args[1]=="locks" && args.contains("--id=23") { return "[{\"path\":\"a\",\"id\":\"23\",\"owner\":{\"name\":\"$owner\"}}]" }
+        let _ = writes.fetch_add(1,.Relaxed)
+        if args[1]=="unlock" && !args.contains("--id=23") { fail Problem { message:"Wrong lock identifier." } }
+        "accepted"
+    }
+}
+
+test "LFS transfer adapter checks owner before release and sends each reviewed request once" {
+    provide { std.sys.Host,Always } {
+        if lfs_client()=="" { return }
+        std.r#test.with_temp_dir("lfs-lock-owner") { root =>
+            let head = seed(root)?
+            let _ = run(root,["remote","add","origin","https://example.invalid/org/project.git"])?
+            let writes = std.sync.Atomic.new(0u64)
+            exercise_lfs_fixture(root,head,writes)?
+        }?
+    }
+}
+
+
+priv fn exercise_lfs_fixture(root: str,head: str,writes: std.sync.Atomic<u64>) needs { std.sys.Fs,std.sys.Env,std.sys.Process,Interest } fails { Problem } {
+    let lock = lizard.core.LfsLock { path:"a",id:"23",owner:"Ada" }
+    let r = lizard.core.Request { op:.Lfs(.Unlock),value:"origin",lfs:lizard.core.LfsEvidence { lock } }
+    let review = plan(root,head,"main",.Run(r.clone()))?
+    provide { LfsFixture("other",writes) } { assert (try checked_transfer(review,r,.Unlock)).is_err() }
+    assert writes.load(.Relaxed)==0
+    provide { LfsFixture("Ada",writes) } {
+        assert checked_transfer(review,r,.Unlock)?=="accepted"
+        for k in [lizard.core.LfsCommand.Fetch,.Pull,.Push,.PushAll,.Lock] {
+            r.op = .Lfs(k)
+            let step = plan(root,head,"main",.Run(r.clone()))?
+            assert checked_transfer(step,r,k)?=="accepted"
+        }
+    }
+    assert writes.load(.Relaxed)==6
+}

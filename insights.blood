@@ -1,0 +1,47 @@
+namespace lizard
+
+@derive(Copy, Eq) pub enum StatsPage { Overview, Time, People }
+@derive(Copy, Eq) pub enum StatsAction { Open, Show(StatsPage), Span(lizard.core.Period), Person(u64), Bar(u64) }
+pub struct StatsPanel { page: StatsPage = .Overview, span: lizard.core.Period = .Quarter, loaded: bool = false, data: lizard.core.Insights = lizard.core.Insights {} }
+
+pub fn App.stats_action(mut a: App, action: StatsAction) {
+    match action {
+        .Open => {
+            if !a.can_open_sheet() { return }
+            a.form = .None
+            a.show_sheet(.Stats)
+            a.read_stats()
+        }
+        .Show(page) => if a.sheet == .Stats { a.stats.page = page }
+        .Span(span) => if a.sheet == .Stats && a.stats.span != span { a.stats.span = span; a.read_stats() }
+        // A name or a day continues as an ordinary history search.
+        .Person(i) => if a.sheet == .Stats && i < a.stats.data.people.len() { a.stats_search("author:${a.stats.data.people[i].email}") }
+        .Bar(i) => if a.sheet == .Stats && i < a.stats.data.bars.len() && a.stats.data.step == 1 && a.stats.data.bars[i].commits > 0 { a.stats_search("date:${a.stats.data.bars[i].date}") }
+    }
+}
+priv fn App.read_stats(mut a: App) {
+    a.stats.loaded = false
+    a.sheet_problem = ""
+    a.queue(.Stats { root: a.repo.root.clone(),span: a.stats.span })
+}
+priv fn App.stats_search(mut a: App, move query: str) {
+    a.sheet_interrupted = false
+    a.close_sheet()
+    a.page = .History
+    a.inspecting = false
+    a.filter_open = false
+    a.wide = false
+    a.base = ""
+    a.notice = ""
+    a.act(.Search(move query))
+}
+pub fn App.accept_stats(mut a: App, move data: lizard.core.Insights) {
+    if a.sheet != .Stats { return }
+    a.stats.data = move data
+    a.stats.loaded = true
+}
+pub fn App.step_stats(mut a: App, down: bool) {
+    let i: u64 = match a.stats.page { .Overview => 0, .Time => 1, .People => 2 }
+    let next = if down { (i+1)%3 } else { (i+2)%3 }
+    a.stats.page = match next { 0 => .Overview, 1 => .Time, _ => .People }
+}

@@ -1,0 +1,161 @@
+namespace lizard
+
+priv fn stats_sheet(a: App, mut v: ui.View<Msg>, w: f32) {
+    let s = a.stats
+    v.key(.Right,ui.Mods {},.Step(true))
+    v.key(.Left,ui.Mods {},.Step(false))
+    sheet_head(a,mut v,"Statistics") { mut _v => }
+    v.row("choices",ui.Box { h: .Fixed(50.0),align: .Center,gap: 6.0,pad: ui.Insets.xy(20.0,0.0) }) { mut v =>
+        for (key,label,page) in [("over","Overview",StatsPage.Overview),("time","Over time",StatsPage.Time),("people","People",StatsPage.People)] {
+            toggle(mut v,key,a.translate(label),.Stats(.Show(page)),s.page == page)
+        }
+        v.space()
+        for span in [lizard.core.Period.Week,.Month,.Quarter,.Year,.All] {
+            let label = a.translate(span.label())
+            quiet_choice(mut v,span.since(),label,.Stats(.Span(span)),s.span == span)
+        }
+    }
+    rule(mut v,"choice-line",false)
+    if !s.loaded || s.data.commits == 0 {
+        v.col("none",ui.Box { h: .Fill,align: .Center,justify: .Center,gap: 12.0 }) { mut v =>
+            txt(mut v,"text",a.translate(if a.sheet_problem != "" { "Could not read the history." } else if !s.loaded { "Counting commits…" } else if s.span == .All { "No commits yet" } else { "No commits in this period" }),13.5,SOFT)
+            if s.loaded && s.span != .All { button(mut v,"all",a.translate("Show all time"),.Stats(.Span(.All)),false) }
+        }
+    } else {
+        v.scroll("page",ui.Box { h: .Fill,gap: 18.0,pad: ui.Insets.all(20.0) }) { mut v =>
+            match s.page { .Overview => stats_overview(a,mut v,w-40.0), .Time => stats_time(a,mut v,w-40.0), .People => stats_people(a,mut v,w-40.0) }
+        }
+    }
+    sheet_foot(a,mut v,w,if s.loaded && s.data.cut { "The history is long. These numbers cover its newest part." } else { "All branches, without stashes." })
+}
+
+priv fn quiet_choice(mut v: ui.View<Msg>, key: str, label: str, move msg: Msg, on: bool) {
+    let st = ui.Style { radius: 6.0,bg: .Some(if on { color(SELECTED) } else { ui.Color.clear() }),color: .Some(color(if on { INK } else { SOFT })),font: ui.Font.sized(12.0,ui.FACE_MEDIUM),
+        hover_bg: .Some(color(HOVER)),pressed_bg: .Some(color(SELECTED)) }
+    label_button(mut v,"span$key",label,st,8.0,28.0,move msg)
+    v.describe(if on { ui.SELECTED } else { 0u8 },label)
+}
+
+// 12345 reads as 12,345, or 12.345 in Portuguese.
+priv fn grouped_number(n: u64, portuguese: bool) -> str {
+    let raw = "$n"
+    let out = ""
+    for i in 0..raw.len() {
+        if i > 0 && (raw.len()-i)%3 == 0 { out.push(if portuguese { "." } else { "," }) }
+        out.push(raw[i..i+1])
+    }
+    out
+}
+
+priv fn stats_fact(mut v: ui.View<Msg>, key: str, label: str, value: str, note: str, w: f32) {
+    v.col(key,ui.Box { w: .Fixed(w),gap: 5.0 }) { mut v =>
+        txt(mut v,"label",label,12.0,DIM)
+        v.text("value",fit(mut v,value,w-8.0,22.0,ui.FACE_SEMIBOLD),font(mut v,22.0,INK,ui.FACE_SEMIBOLD))
+        txt(mut v,"note",fit(mut v,note,w-10.0,11.5,ui.FACE_MEDIUM),11.5,SOFT)
+    }
+}
+
+priv fn stats_overview(a: App, mut v: ui.View<Msg>, w: f32) {
+    let d = a.stats.data
+    let pt = a.workspace.preferences.portuguese
+    let each = (w-48.0)/4.0
+    let top = d.people[0]
+    v.row("facts",ui.Box { h: .Fixed(68.0),gap: 16.0 }) { mut v =>
+        stats_fact(mut v,"commits",a.translate("Commits"),grouped_number(d.commits,pt),if d.merges > 0 { "${grouped_number(d.merges,pt)} ${a.translate(if d.merges == 1 { "merge" } else { "merges" })}" } else { "" },each)
+        stats_fact(mut v,"days",a.translate("Days with commits"),grouped_number(d.days,pt),if d.days > 0 { "${a.translate("About")} ${(d.commits+d.days/2)/d.days} ${a.translate("on each")}" } else { "" },each)
+        stats_fact(mut v,"top",a.translate("Busiest person"),"${(top.commits*100+d.commits/2)/d.commits}%",top.name,each)
+        let pace = match d.pace { .Unknown => "—", .Same => a.translate("Steady"), .Up(n) => "+$n%", .Down(n) => "−$n%" }
+        stats_fact(mut v,"pace",a.translate("Pace"),pace,a.translate(if d.pace == .Unknown { "No comparison yet" } else { "Second half against the first" }),each)
+    }
+    rule(mut v,"facts-line",false)
+    v.row("files-title",ui.Box { h: .Fixed(20.0),align: .Center,gap: 8.0 }) { mut v =>
+        txt(mut v,"title",a.translate("Most changed files"),13.0,INK)
+        v.space()
+        mono(mut v,"add","+${grouped_number(d.added,pt)}",12.0,GREEN)
+        mono(mut v,"del","−${grouped_number(d.removed,pt)}",12.0,RED)
+    }
+    v.col("busy",ui.Box { w: .Fill,gap: 2.0 }) { mut v =>
+        if d.files.is_empty() { txt(mut v,"none",a.translate("No file changes in this period"),12.5,DIM) }
+        for i in 0..d.files.len() {
+            let f = d.files[i]
+            v.row_ix(i,ui.Box { h: .Fixed(28.0),align: .Center,gap: 10.0 }) { mut v =>
+                mono(mut v,"path",fit(mut v,f.path,w-310.0,12.0,ui.FACE_MONO),12.0,INK)
+                v.space()
+                mono(mut v,"add","+${grouped_number(f.added,pt)}",11.0,GREEN)
+                mono(mut v,"del","−${grouped_number(f.removed,pt)}",11.0,RED)
+                stats_share(mut v,"share",f.touches,d.files[0].touches,70.0)
+                v.text_box("count","${f.touches}",.Fixed(34.0),.Hug,v.style(ui.Style { color: .Some(color(SOFT)),font: ui.Font.aligned(12.0,ui.FACE_MEDIUM,.Right) }))
+            }
+        }
+    }
+}
+
+priv fn stats_share(mut v: ui.View<Msg>, key: str, part: u64, whole: u64, w: f32) {
+    let fill = std.num.max(3.0f32,w*part.to_f32()/std.num.max(1u64,whole).to_f32())
+    v.row(key,ui.Box { w: .Fixed(w),h: .Fixed(6.0),style: v.style(ui.Style { radius: 3.0,bg: .Some(color(LINE)),clip_children: true }) }) { mut v =>
+        v.rect("fill",ui.Box { w: .Fixed(fill),h: .Fill,style: v.style(ui.Style { radius: 3.0,bg: .Some(color(ACCENT)) }) })
+    }
+}
+
+priv fn stats_time(a: App, mut v: ui.View<Msg>, w: f32) {
+    let d = a.stats.data
+    let pt = a.workspace.preferences.portuguese
+    let n = d.bars.len()
+    let unit = if d.step == 1 { "Commits per day" } else if d.step == 7 { "Commits per week" } else { "Commits per ${d.step} days" }
+    v.row("title",ui.Box { h: .Fixed(20.0),align: .Center }) { mut v =>
+        txt(mut v,"name",if d.step > 7 && pt { "Commits a cada ${d.step} dias" } else { a.translate(unit) },13.0,INK)
+        v.space()
+        if d.top_day != "" { txt(mut v,"top","${a.translate("Busiest day")}  ${lizard.core.short_date(d.top_day,a.repo.year,pt)}  ·  ${d.top_count}",12.0,SOFT) }
+    }
+    let room: f32 = 230.0
+    let step = std.num.min(44.0f32,w/std.num.max(1u64,n).to_f32())
+    let gap = if step > 8.0 { 3.0f32 } else { 1.0f32 }
+    v.row("bars",ui.Box { h: .Fixed(room),align: .End,gap }) { mut v =>
+        for i in 0..n {
+            let bar = d.bars[i]
+            let tall = if bar.commits == 0 { 2.0f32 } else { std.num.max(5.0f32,(room-22.0)*bar.commits.to_f32()/std.num.max(1u64,d.peak).to_f32()) }
+            v.col_ix(i,ui.Box { w: .Fixed(step-gap),h: .Fill,justify: .End,align: .Center,gap: 4.0 }) { mut v =>
+                if step >= 22.0 && bar.commits > 0 { txt(mut v,"n","${bar.commits}",10.5,DIM) }
+                let quiet_day = bar.commits == 0
+                v.rect("bar",ui.Box { w: .Fill,h: .Fixed(tall),style: v.style(ui.Style { radius: if step > 8.0 { 3.0 } else { 1.0 },bg: .Some(color(if quiet_day { LINE } else { ACCENT })),hover_bg: .Some(color(if quiet_day { LINE } else { INK })) }) })
+                if d.step == 1 && !quiet_day { v.on_click(.Stats(.Bar(i))) }
+                v.describe(0,"${bar.date}${if d.step > 1 { " – ${bar.until}" } else { "" }}: ${bar.commits} commits")
+            }
+        }
+    }
+    v.row("ends",ui.Box { w: .Fixed(std.num.min(w,step*n.to_f32())),h: .Fixed(18.0) }) { mut v =>
+        txt(mut v,"from",lizard.core.short_date(d.bars[0].date,a.repo.year,pt),11.5,DIM)
+        v.space()
+        if n > 1 { txt(mut v,"to",lizard.core.short_date(d.bars[n-1].until,a.repo.year,pt),11.5,DIM) }
+    }
+}
+
+priv fn stats_people(a: App, mut v: ui.View<Msg>, w: f32) {
+    let d = a.stats.data
+    let pt = a.workspace.preferences.portuguese
+    let n = std.num.min(100u64,d.people.len())
+    v.row("title",ui.Box { h: .Fixed(20.0),align: .Center }) { mut v =>
+        txt(mut v,"name",if d.people.len() == 1 { "1 ${a.translate("person")}" } else { "${d.people.len()} ${a.translate("people")}" },13.0,INK)
+        v.space()
+        if n < d.people.len() { txt(mut v,"more",if pt { "Mostrando os 100 primeiros" } else { "Showing the first 100" },12.0,DIM) }
+    }
+    v.col("rows",ui.Box { w: .Fill,gap: 1.0 }) { mut v =>
+        for i in 0..n {
+            let p = d.people[i]
+            v.row_ix(i,ui.Box { h: .Fixed(42.0),align: .Center,gap: 11.0,pad: ui.Insets.xy(9.0,0.0),style: clickable(mut v,false,7.0) }) { mut v =>
+                v.on_click(.Stats(.Person(i)))
+                author_avatar(a,mut v,lizard.core.Commit { id: "",parents: [],author: p.name.clone(),email: p.email.clone(),date: "",subject: "" },26.0)
+                v.col("words",ui.Box { gap: 2.0 }) { mut v =>
+                    txt(mut v,"name",fit(mut v,p.name,w-360.0,13.0,ui.FACE_MEDIUM),13.0,INK)
+                    txt(mut v,"email",fit(mut v,p.email,w-360.0,11.5,ui.FACE_MEDIUM),11.5,DIM)
+                }
+                v.space()
+                mono(mut v,"add","+${grouped_number(p.added,pt)}",11.0,GREEN)
+                mono(mut v,"del","−${grouped_number(p.removed,pt)}",11.0,RED)
+                stats_share(mut v,"share",p.commits,d.people[0].commits,90.0)
+                v.text_box("count",grouped_number(p.commits,pt),.Fixed(44.0),.Hug,v.style(ui.Style { color: .Some(color(INK)),font: ui.Font.aligned(12.5,ui.FACE_MEDIUM,.Right) }))
+            }
+            v.describe(0,"${p.name}, ${p.commits} commits")
+        }
+    }
+}

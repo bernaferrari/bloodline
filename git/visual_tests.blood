@@ -1,0 +1,36 @@
+namespace lizard.git
+
+test "local LFS images require the exact size and SHA256 without filters" {
+    provide { std.sys.Host, Always } {
+        std.r#test.with_temp_dir("pictures") { root =>
+            let _ = seed(root)?
+            let (common,_) = locations(root)?
+            let oid = std.enc.hex_32(std.crypto.sha256("pixels"))
+            let dir = "$common/lfs/objects/${oid[0..2]}/${oid[2..4]}"
+            std.sys.Fs.make_dir_all(dir)?
+            let pointer = "version https://git-lfs.github.com/spec/v1\noid sha256:$oid\nsize 6\n"
+            assert local_lfs(common,pointer).is_none()
+            std.sys.write_text("$dir/$oid","pixels")?
+            assert local_lfs(common,pointer).is_some()
+            std.sys.write_text("$dir/$oid","broken")?
+            assert local_lfs(common,pointer).is_none()
+            assert physical_file(root,".git/config").is_none()
+            assert physical_file(root,"../a").is_none()
+        }?
+    }
+}
+
+test "external comparisons keep HEAD, index and working data separate" {
+    provide { std.sys.Host, Always } {
+        std.r#test.with_temp_dir("handoff") { root =>
+            let _ = seed(root)?
+            std.sys.write_text("$root/a","intermediate")?
+            let _ = run(root,["add","--","a"])?
+            std.sys.write_text("$root/a","working")?
+            assert (try handoff(root,"a",.Work,.Editor,true)).is_err()
+            assert (try handoff(root,"../other",.Work,.Editor,false)).is_err()
+            assert handoff(root,"a",.Index,.FileMerge,false)? is .Compare { before, after } && before.to_str()? == "first\n" && after.to_str()? == "intermediate"
+            assert handoff(root,"a",.Work,.FileMerge,false)? is .Compare { before, after } && before.to_str()? == "intermediate" && after.to_str()? == "working"
+        }?
+    }
+}

@@ -1,0 +1,29 @@
+namespace lizard.git
+
+priv fn porcelain(root: str) -> str needs { std.sys.Env, std.sys.Process, Interest } fails { Problem } {
+    run(root, ["status", "--porcelain=v1", "-z", "-b", "--no-renames", "--untracked-files=all", "--ignore-submodules=dirty"])?
+}
+
+// A poll is advisory. Its result can only mark a snapshot stale. It never
+// authorizes an action or replaces a selection or draft under the user.
+priv fn observed(s: lizard.core.Snapshot, raw: str) -> str needs { std.sys.Env, std.sys.Process, std.sys.Fs, Interest } fails { Problem } {
+    let data = stamp(s.root, "")?
+    data.push(raw)
+    for i in 0..std.num.min(512u64, s.changes.len()) {
+        let c = s.changes[i]
+        if c.side == .Index || c.path.starts_with("//bytes:") { continue }
+        if (try std.sys.Fs.lstat(std.path.join(s.root, c.path))) is .Ok(st) {
+            data.push("\x00${st.len} ${st.modified.ns} ${st.inode}")
+        }
+    }
+    let (_, dir) = locations(s.root)?
+    if (try std.sys.Fs.lstat(std.path.join(dir, "index"))) is .Ok(index) { data.push("\x00${index.modified.ns}") }
+    fingerprint(s.root, data)?
+}
+
+pub fn probe(root: str) -> str needs { std.sys.Env, std.sys.Process, std.sys.Fs, Interest } fails { Problem } {
+    let raw = porcelain(root)?
+    let s = lizard.core.Snapshot { root: root.clone() }
+    status(raw, mut s)?
+    observed(s, raw)?
+}

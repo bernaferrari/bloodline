@@ -1,0 +1,34 @@
+namespace lizard
+
+test "directory browser preserves folder state after blob review and flat search and rejects stale tree replies" {
+    let a = App { read_only: true,rows: [0],inspecting: true }
+    a.repo.commits = [lizard.core.Commit { id: "snap",parents: [],author: "",date: "",subject: "Snapshot" }]
+    let folder = lizard.core.Entry { oid: "child",mode: "040000",path: "src" }
+    let file = lizard.core.Entry { oid: "blob",mode: "100644",path: "src/graph.blood" }
+    let root = TreeLocation { commit: "snap" }
+    let sub = TreeLocation { commit: "snap",folders: [folder.clone()] }
+    a.act(.Tree)
+    a.accept(Reply { ticket: a.ticket,outcome: .Tree { location: root.clone(),items: [folder.clone()] } })
+    a.act(.Blob(0))
+    assert a.pending is .Some(job) && job.task is .Tree { location,.. } && location.current() == ("child","src")
+    let stale = a.ticket
+    a.accept(Reply { ticket: a.ticket,outcome: .Tree { location: sub.clone(),items: [file.clone()] } })
+    a.act(.Edit("Graph"))
+    assert a.tree_rows == [0]
+    a.act(.TreeMode(true))
+    assert a.pending is .Some(job) && job.task is .Tree { location,.. } && location.current() == ("snap","") && location.all
+    a.accept(Reply { ticket: a.ticket,outcome: .Tree { location: TreeLocation { commit: "snap",folders: [folder.clone()],all: true },items: [file.clone()] } })
+    assert a.draft == "Graph" && a.location.all && a.tree_rows == [0]
+    a.act(.Cancel)
+    a.accept(Reply { ticket: a.ticket,outcome: .Tree { location: sub,items: [file.clone()] } })
+    a.accept(Reply { ticket: stale,outcome: .Tree { location: root.clone(),items: [] } })
+    assert a.location.current() == ("child","src")
+    a.act(.Blob(0))
+    assert a.target == .Some(.Blob(file)) && !a.browsing
+    a.act(.Tree)
+    assert a.browsing && a.location.current() == ("child","src") && a.draft == "Graph"
+    a.act(.TreeParent)
+    assert a.pending is .Some(job) && job.task is .Tree { location,.. } && location.current() == ("snap","")
+    a.accept(Reply { ticket: a.ticket,outcome: .Tree { location: root,items: [folder] } })
+    assert a.browsing && a.draft == "" && a.plan.is_none()
+}

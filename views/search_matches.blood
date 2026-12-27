@@ -1,0 +1,24 @@
+namespace lizard
+
+priv fn search_matches(a: App, mut v: ui.View<Msg>) {
+    if a.query.trim() == "" && a.repo.search == "" { return }
+    let n = a.rows.len()
+    let suffix = if a.repo.more { "+" } else { "" }
+    if n == 0 {
+        txt(mut v,"total","0 matches",12.0,DIM)
+        return
+    }
+    mono(mut v,"total","${a.selected+1} / $n$suffix",12.0,SOFT)
+    if n > 1 {
+        button(mut v,"previous","↑",if a.selected == 0 { .JumpList(.Last) } else { .Step(false) },false)
+        v.describe(0,"Previous matching commit")
+        button(mut v,"next","↓",if a.selected+1 == n { .JumpList(.First) } else { .Step(true) },false)
+        v.describe(0,"Next matching commit")
+    }
+    if a.can_reveal() {
+        let id = a.oid()
+        button(mut v,"reveal","Show in graph",.RevealMatch(id.clone()),true)
+        v.describe(0,"Show matching commit in graph, Shift Return")
+        v.key(.Enter,ui.Mods { shift: true },.RevealMatch(id))
+    }
+}

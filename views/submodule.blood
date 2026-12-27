@@ -1,0 +1,107 @@
+namespace lizard
+
+priv fn module_pin(mut v: ui.View<Msg>, m: lizard.core.Submodule, title: str, id: str, width: f32) {
+    v.col(title,ui.Box { gap: 2.0 }) { mut v =>
+        v.row("pin",ui.Box { align: .Center,h: .Fixed(29.0) }) { mut v =>
+            txt(mut v,"title",title,13.0,INK)
+            v.space()
+            if id=="" { txt(mut v,"none","—",12.0,DIM) }
+            else {
+                quiet(mut v,"copy",lizard.core.short(id),.Submodule(.Copy(id.clone())))
+                v.describe(0,"Copy $title commit $id")
+            }
+        }
+        for item in m.subjects {
+            if item.key == id { txt(mut v,"subject",fit(mut v,item.value,width,12.5,ui.FACE_MEDIUM),12.5,SOFT) }
+        }
+    }
+}
+priv fn module_view(a: App,mut v: ui.View<Msg>,w: f32,m: lizard.core.Submodule) {
+    v.col("submodule",ui.Box { h: .Fill,pad: ui.Insets.all(18.0),gap:12.0 }) { mut v =>
+        v.row("head",ui.Box { align: .Center,gap: 5.0 }) { mut v =>
+            headline(mut v,"Submodule")
+            v.space()
+            quiet(mut v,"refresh","Refresh",.Submodule(.Inspect(m.path.clone())))
+            quiet(mut v,"back","Back",.Cancel)
+        }
+        v.text_box("path",lizard.core.display(m.path),.Fill,.Hug,font(mut v,13.0,INK,ui.FACE_MONO))
+        v.scroll("contents",ui.Box { h: .Fill,gap:10.0 }) { mut v =>
+            v.row("status",ui.Box { align: .Center,gap: 9.0 }) { mut v =>
+                badge(mut v,"label",m.label(),if m.status == .Ready && m.files.is_empty() { ACCENT } else { GOLD })
+                if m.status == .Ready { txt(mut v,"branch",if m.branch=="" { "Detached HEAD" } else { fit(mut v,m.branch,w-200.0,12.0,ui.FACE_MEDIUM) },12.0,SOFT) }
+            }
+            rule(mut v,"line",false)
+            if m.selected!="" { module_pin(mut v,m,"Selected revision",m.selected,w-45.0) }
+            module_pin(mut v,m,"Parent HEAD",m.recorded,w-45.0)
+            module_pin(mut v,m,"Index",m.indexed,w-45.0)
+            module_pin(mut v,m,"Checkout",m.checkout,w-45.0)
+            if m.compared { txt(mut v,"counts","${m.added} ahead   ·   ${m.removed} behind the index",12.5,ACCENT) }
+            rule(mut v,"end",false)
+            if !m.files.is_empty() {
+                txt(mut v,"files","Local changes  ·  ${m.files.len()}",13.0,INK)
+                for i in 0..std.num.min(m.files.len(),10u64) {
+                    let c=m.files[i]
+                    mono(mut v,"file$i","${c.code}  ${fit(mut v,c.path,w-75.0,12.0,ui.FACE_MONO)}",12.0,SOFT)
+                }
+                if m.files.len()>10 { txt(mut v,"more","And ${m.files.len()-10} more",12.0,DIM) }
+            }
+            v.text_box("guidance",m.guidance(),.Fill,.Hug,font(mut v,12.5,SOFT,ui.FACE_MEDIUM))
+            if !a.read_only && m.indexed!="" {
+                if m.sync_parent { button(mut v,"sync","Review registered URL…",.Submodule(.Sync(false)),false) }
+                if m.sync_origin { button(mut v,"origin","Review checkout origin…",.Submodule(.Sync(true)),false) }
+                if m.status==.Missing && m.registered && !m.sync_parent { button(mut v,"clone","Review clone…",.Submodule(.Clone),true) }
+                if m.can_init && m.status==.Missing { button(mut v,"init","Review initialization…",.Submodule(.Maintain),true) }
+                else if m.status==.Ready && m.indexed!=m.checkout && m.files.is_empty() {
+                    button(mut v,"update","Review checkout update…",.Submodule(.Maintain),true)
+                }
+            }
+            if m.topic!="" {
+                rule(mut v,"remote-separator",false)
+                v.row("remote",ui.Box {align:.Center,gap:7.0}) { mut v =>
+                    txt(mut v,"name",fit(mut v,"origin/${m.topic}",w-185.0,13.0,ui.FACE_MEDIUM),13.0,INK)
+                    v.space()
+                    if !a.read_only { quiet(mut v,"fetch","Review fetch…",.Submodule(.Fetch)) }
+                }
+                if m.remote_tip!="" {
+                    module_pin(mut v,m,"Fetched commit",m.remote_tip,w-45.0)
+                    if !a.read_only && m.remote_tip!=m.checkout && m.remote_tip!=m.indexed && m.files.is_empty() {
+                        button(mut v,"tip","Review fetched commit…",.Submodule(.UseTip),false)
+                    }
+                }
+            }
+            for c in a.repo.changes {
+                if c.path==m.path && (c.side==.Index || c.side==.Work) {
+                    let title = if c.side==.Index { "Review staged pin" } else { "Review checkout" }
+                    button(mut v,title,title,.Submodule(.Review(c.side)),false)
+                }
+            }
+            if !a.read_only && m.can_remove {
+                rule(mut v,"remove-separator",false)
+                quiet(mut v,"remove","Review removal…",.Submodule(.Remove))
+            }
+        }
+    }
+}
+
+priv fn module_add_view(mut v: ui.View<Msg>,w: f32,draft: lizard.core.ModuleInput) {
+    v.col("add-module",ui.Box {h:.Fill,gap:14.0,pad:ui.Insets.all(18.0)}) { mut v =>
+        v.row("head",ui.Box {align:.Center}) { mut v =>
+            headline(mut v,"Add submodule")
+            v.space()
+            quiet(mut v,"back","Back",.Cancel)
+        }
+        rule(mut v,"line",false)
+        v.scroll("fields",ui.Box {h:.Fill,gap:12.0}) { mut v =>
+            txt(mut v,"source","Public HTTPS repository",13.0,INK)
+            v.field("url","https://example.org/team/repo.git",draft.url,ui.FieldSpec { w:.Fill,h:.Fixed(34.0),style: input_style(mut v, draft.url == "", BG) }) { move value => .Submodule(.Url(move value)) }
+            txt(mut v,"path-label","New folder in this checkout",13.0,INK)
+            v.field("path","vendor/repo",draft.path,ui.FieldSpec { w:.Fill,h:.Fixed(34.0),style: input_style(mut v, draft.path == "", BG) }) { move value => .Submodule(.Path(move value)) }
+            txt(mut v,"branch-label","Branch (optional)",13.0,INK)
+            v.field("branch","Remote default",draft.branch,ui.FieldSpec { w:.Fill,h:.Fixed(34.0),style: input_style(mut v, draft.branch == "", BG) }) { move value => .Submodule(.Branch(move value)) }
+            v.text_box("note","Git will download one repository and stage its path and .gitmodules. Enter a public URL without tokens or passwords.",.Fixed(w-44.0),.Hug,font(mut v,12.5,SOFT,ui.FACE_MEDIUM))
+        }
+        if draft.url.starts_with("https://") && draft.path!="" && !draft.url.contains("@") && !draft.url.contains("?") {
+            button(mut v,"plan","Review addition…",.Submodule(.Preview),true)
+        } else { txt(mut v,"hint","Enter a public HTTPS URL and a new folder.",12.5,DIM) }
+    }
+}

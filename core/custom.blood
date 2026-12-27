@@ -1,0 +1,151 @@
+namespace lizard.core
+
+// A saved Git command. The line is text to split into arguments, never text
+// for a shell, and a placeholder can only fill in part of one argument.
+@derive(std.Json, Eq) pub struct CustomCommand { name: str = "", line: str = "" }
+
+pub const PLACES: [str; 6] = ["repository","branch","commit","file","stash","worktree"]
+@derive(Eq) pub struct CommandPlace { repository: str = "", branch: str = "", commit: str = "", file: str = "", stash: str = "", worktree: str = "" }
+
+priv fn CommandPlace.value(p: CommandPlace, name: str) -> str {
+    match name {
+        "repository" => p.repository.clone(), "branch" => p.branch.clone(), "commit" => p.commit.clone()
+        "file" => p.file.clone(), "stash" => p.stash.clone(), "worktree" => p.worktree.clone(), _ => ""
+    }
+}
+
+pub struct Unusable { reason: str }
+pub const LINE_LIMIT: u64 = 4096
+pub const COMMAND_LIMIT: u64 = 64
+
+pub fn starter_commands() -> Vec<CustomCommand> {
+    [CustomCommand { name: "List new files",line: "ls-files --others --exclude-standard" },
+        CustomCommand { name: "Preview cleaning new files",line: "clean -n" },
+        CustomCommand { name: "Forget deleted server branches",line: "remote prune origin" },
+        CustomCommand { name: "List servers",line: "remote -v" },
+        CustomCommand { name: "Show repository settings",line: "config --list --local" }]
+}
+
+// Quotes group words and a backslash escapes a space or a quote. Everything
+// else, including $$, ; and |, is an ordinary character.
+pub fn split_line(line: str) -> Vec<str> fails { Unusable } {
+    let words: Vec<str> = []
+    let word = ""
+    let begun = false
+    let single = false
+    let double = false
+    let escaped = false
+    for c in line.chars() {
+        if escaped {
+            escaped = false
+            let special = c == '"' || c == '\'' || (!double && (c == ' ' || c == '\t')) || (double && c == '\\')
+            if !special { word.push("\\") }
+            std.text.push_char(mut word,c)
+            continue
+        }
+        if c == '\\' && !single { escaped = true; begun = true; continue }
+        if c == '\'' && !double { single = !single; begun = true; continue }
+        if c == '"' && !single { double = !double; begun = true; continue }
+        if !single && !double && (c == ' ' || c == '\t' || c == '\n' || c == '\r') {
+            if begun { words.push(std.mem.replace(mut word,"")); begun = false }
+            continue
+        }
+        begun = true
+        std.text.push_char(mut word,c)
+    }
+    if single || double { fail Unusable { reason: "Close the quotation mark." } }
+    if escaped { word.push("\\") }
+    if begun { words.push(move word) }
+    words
+}
+
+priv fn placeholders(word: str) -> Vec<str> {
+    let found: Vec<str> = []
+    let at: u64 = 0
+    while at < word.len() {
+        let open = word[at..word.len()].find("{") ?? return found
+        let rest = at+open+1
+        let close = word[rest..word.len()].find("}") ?? return found
+        let name = word[rest..rest+close]
+        if name.contains("{") { at = rest; continue }
+        if name != "" { found.push(name.clone()) }
+        at = rest+close+1
+    }
+    found
+}
+
+// What has to be selected before the command makes sense.
+pub fn CustomCommand.needs_place(c: CustomCommand, place: str) -> bool {
+    c.line.contains("{$place}")
+}
+
+pub fn CustomCommand.arguments(c: CustomCommand, place: CommandPlace) -> Vec<str> fails { Unusable } {
+    if c.line.len() > LINE_LIMIT || c.line.contains("\x00") { fail Unusable { reason: "This command is too long." } }
+    let words = split_line(c.line)?
+    let args: Vec<str> = []
+    for i in 0..words.len() {
+        if i == 0 && std.text.lower(words[i]) == "git" { continue }
+        let out = ""
+        let at: u64 = 0
+        let word = words[i]
+        for name in placeholders(word) {
+            let known = false
+            for p in PLACES { if p == name { known = true } }
+            if !known { fail Unusable { reason: "Unknown placeholder {$name}." } }
+            let value = place.value(name)
+            if value == "" { fail Unusable { reason: "This command requires a selected $name." } }
+            if value.contains("\x00") || value.starts_with("//bytes:") { fail Unusable { reason: "This name cannot be used in a command." } }
+            let mark = "{$name}"
+            let hit = word[at..word.len()].find(mark) ?? 0
+            out.push(word[at..at+hit])
+            // A value must never turn into an option.
+            if out == "" && value.starts_with("-") { fail Unusable { reason: "The selected $name starts with a dash and would be read as an option." } }
+            out.push(value)
+            at += hit+mark.len()
+        }
+        out.push(word[at..word.len()])
+        args.push(move out)
+    }
+    if args.is_empty() { fail Unusable { reason: "Enter a Git subcommand to run." } }
+    args
+}
+
+// Deliberately short. Anything else, aliases included, gets a warning.
+pub fn reads_only(args: Vec<str>) -> bool {
+    if args.is_empty() { return false }
+    for arg in args { if arg.starts_with("--output") || arg == "-O" || arg.starts_with("--open-files") || arg.starts_with("--ext-diff") { return false } }
+    match args[0] {
+        "blame" | "describe" | "diff" | "for-each-ref" | "grep" | "log" | "ls-files" | "name-rev" | "rev-list" | "rev-parse" | "shortlog" | "show" | "status" => true
+        _ => false
+    }
+}
+
+pub fn quoted(args: Vec<str>) -> str {
+    let text = "git"
+    for arg in args { text.push(" "); text.push(std.json.encode(arg)) }
+    text
+}
+
+pub struct CommandRun { output: str = "", code: i64 = 0, cut: bool = false, stopped: bool = false }
+
+test "command lines split into literal arguments without shell rules" {
+    assert split_line("log --format='%h %s' \"a b\"c d\\ e")? == ["log","--format=%h %s","a bc","d e"]
+    assert split_line("status; rm -rf $$HOME | cat `id`")? == ["status;","rm","-rf","$$HOME","|","cat","`id`"]
+    assert split_line("commit -m \"\"")? == ["commit","-m",""]
+    assert split_line("show C:\\dir")? == ["show","C:\\dir"]
+    assert (try split_line("log \"open")).is_err()
+    assert split_line("  ")?.is_empty()
+}
+
+test "placeholders fill one argument each and never become options" {
+    let place = CommandPlace { repository: "/tmp/my repo",branch: "topic/one",commit: "abc",file: "-rf" }
+    let c = CustomCommand { line: "git -C {repository} log {branch}..{commit} -- x" }
+    assert c.arguments(place)? == ["-C","/tmp/my repo","log","topic/one..abc","--","x"]
+    assert c.needs_place("branch") && !c.needs_place("stash")
+    assert (try CustomCommand { line: "rm {file}" }.arguments(place)).is_err()
+    assert CustomCommand { line: "add ./{file}" }.arguments(place)? == ["add","./-rf"]
+    assert (try CustomCommand { line: "show {stash}" }.arguments(place)).is_err()
+    assert (try CustomCommand { line: "show {other}" }.arguments(place)).is_err()
+    assert (try CustomCommand { line: "git" }.arguments(place)).is_err()
+    assert reads_only(["log","-3"]) && !reads_only(["log","--output=x"]) && !reads_only(["co","main"]) && !reads_only(["-c","alias.log=!x","log"])
+}

@@ -1,0 +1,120 @@
+namespace lizard
+
+priv fn flow_branch(a: App,mut v: ui.View<Msg>,role: FlowRole,width: f32) {
+    let name = a.flow.selected(role)
+    let title = match role { .Production => "Production",.Development => "Development",.Topic => "Finish" }
+    v.row(title,ui.Box { align: .Center,gap: 8.0 }) { mut v =>
+        txt(mut v,"title",title,13.0,if role == .Topic { INK } else { SOFT })
+        v.space()
+        let label = if name == "" { "Choose branch" } else { fit(mut v,name,width-196.0,12.5,ui.FACE_SEMIBOLD) }
+        let ink = if role == .Topic { GREEN } else { ACCENT }
+        let style = ui.Style { radius: 7.0,bg: .Some(ui.Color.from_rgb(ink,0.12)),hover_bg: .Some(ui.Color.from_rgb(ink,0.22)),
+            color: .Some(color(ink)),font: ui.Font.sized(12.5,ui.FACE_SEMIBOLD) }
+        label_button(mut v,"choose","$label   ⌄",style,10.0,28.0,.BranchPicker(.Flow(role)))
+        v.describe(0,"$title branch   $name")
+    }
+}
+
+priv fn flow_view(a: App,mut v: ui.View<Msg>,w: f32) {
+    let f = a.flow
+    let card = v.style(ui.Style { radius: 10.0,bg: .Some(color(PANEL)) })
+    v.col("flow",ui.Box { h: .Fill,pad: ui.Insets.all(18.0),gap: 15.0 }) { mut v =>
+        v.row("header",ui.Box { align: .Center,gap: 10.0 }) { mut v =>
+            headline(mut v,"Gitflow")
+            if a.read_only { badge(mut v,"preview","Preview only",GOLD) }
+            v.space()
+            quiet(mut v,"back","Back to Sync",.Cancel)
+        }
+        if a.stale {
+            txt(mut v,"stale","Branch tips changed. Refresh to continue.",13.0,GOLD)
+            button(mut v,"refresh","Refresh",.Refresh,true)
+            return
+        }
+        v.row("types",ui.Box { gap: 7.0 }) { mut v =>
+            for k in [lizard.core.FlowKind.Feature,.Release,.Hotfix] {
+                button(mut v,k.title(),k.title(),.Flow(.Kind(k)),f.kind == k)
+            }
+        }
+        v.scroll("steps",ui.Box { h: .Fill,gap: 14.0 }) { mut v =>
+            v.col("bases",ui.Box { gap: 8.0 }) { mut v =>
+                flow_branch(a,mut v,.Production,w)
+                flow_branch(a,mut v,.Development,w)
+                if f.develop == "" && f.main != "" && !a.read_only {
+                    let branch = if f.config.develop == "" { "develop" } else { f.config.develop.clone() }
+                    if a.local_flow_ref(branch).is_none() {
+                        quiet(mut v,"develop",fit(mut v,"Create $branch from ${f.main}…",w-64.0,12.5,ui.FACE_MEDIUM),.Flow(.Develop))
+                    }
+                }
+            }
+            if !a.read_only {
+                v.col("defaults",ui.Box { gap: 6.0 }) { mut v =>
+                    quiet(mut v,"toggle",if f.defaults { "Hide Gitflow defaults" } else { "Configure Gitflow defaults…" },.Flow(.Defaults))
+                    if f.defaults {
+                        for key in [lizard.core.ConfigKey.Production,.Development,.Prefix(.Feature),.Prefix(.Release),.Prefix(.Hotfix)] {
+                            let value = match key {
+                                .Production => f.config.main.clone()
+                                .Development => f.config.develop.clone()
+                                .Prefix(k) => f.config.prefix(k)
+                                _ => ""
+                            }
+                            v.row(key.key(),ui.Box { gap: 8.0,align: .Center }) { mut v =>
+                                txt(mut v,"label",key.title(),12.5,SOFT)
+                                v.space()
+                                mono(mut v,"value",if value=="" { "Auto" } else { fit(mut v,value,w-253.0,12.0,ui.FACE_MONO) },12.0,INK)
+                                quiet(mut v,"edit","Edit…",.Flow(.Edit(key)))
+                            }
+                        }
+                    }
+                }
+                v.col("start",ui.Box { gap: 12.0,pad: ui.Insets.all(14.0),style: card }) { mut v =>
+                    let base = f.base()
+                    let problem = a.flow_problem()
+                    v.row("heading",ui.Box { align: .Center }) { mut v =>
+                        txt(mut v,"title","Start from",13.0,SOFT)
+                        v.space()
+                        if base != "" { branch_name(mut v,"base",base,ACCENT,w-184.0) }
+                    }
+                    v.row("entry",ui.Box { gap: 6.0,align: .Center }) { mut v =>
+                        mono(mut v,"prefix",fit(mut v,f.prefix(),w*0.32,13.0,ui.FACE_MONO),13.0,INK)
+                        input(mut v,"name",if f.kind == .Feature { "Branch name" } else { "Version or name" },f.name,BG) { move text => .Flow(.Name(move text)) }
+                    }
+                    if problem != "" { txt(mut v,"problem",problem,12.5,GOLD) }
+                    else if f.name != "" { button(mut v,"review","Review create and switch…",.Flow(.Start),true) }
+                    else { txt(mut v,"tip","Create a local branch and switch to it.",12.0,DIM) }
+                }
+            }
+            if f.topic == "" {
+                v.text_box("empty","No local ${f.prefix()} branches to finish.",.Fill,.Hug,font(mut v,12.5,SOFT,ui.FACE_REGULAR))
+                return
+            }
+            v.col("finish",ui.Box { gap: 12.0,pad: ui.Insets.all(14.0),style: card }) { mut v =>
+                flow_branch(a,mut v,.Topic,w)
+                for role in [FlowRole.Production,.Development] {
+                    if role == .Production && f.kind == .Feature { continue }
+                    let dest = f.selected(role)
+                    let key = if role == .Production { "production" } else { "development" }
+                    if dest == "" { txt(mut v,key,"Choose a $key branch above.",12.0,GOLD); continue }
+                    if (role==.Production && f.in_production) || (role==.Development && f.in_development) {
+                        txt(mut v,key,fit(mut v,"✓   Included in $dest",w-98.0,13.0,ui.FACE_MEDIUM),13.0,GREEN)
+                        continue
+                    }
+                    let text = "Preview merge into $dest…"
+                    button(mut v,key,fit(mut v,text,w-104.0,13.0,ui.FACE_MEDIUM),.Flow(.Finish(role)),false)
+                    v.describe(0,"Preview merge of ${f.topic} into $dest")
+                }
+                let tag = a.release_tag()
+                if tag!="" && !a.read_only {
+                    quiet(mut v,"tag",fit(mut v,"Review tag $tag at ${f.main}…",w-98.0,12.5,ui.FACE_MEDIUM),.Flow(.TagRelease))
+                }
+                if a.can_retire_topic() && !a.read_only {
+                    quiet(mut v,"cleanup","Review deleting merged branch…",.Flow(.Cleanup))
+                }
+                let hint = if f.in_development && (f.kind==.Feature || f.in_production) {
+                    "All destinations include this topic. The branch stays local until you review its removal."
+                } else if f.kind == .Feature { "A merge commit keeps the feature branch. Review the result before applying." }
+                    else { "Review production first, then development. Each merge keeps the source branch. Tag separately." }
+                v.text_box("note",hint,.Fill,.Hug,font(mut v,12.0,SOFT,ui.FACE_REGULAR))
+            }
+        }
+    }
+}

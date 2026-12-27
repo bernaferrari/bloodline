@@ -1,0 +1,43 @@
+namespace lizard
+
+priv fn projection(mut v: ui.View<Msg>, p: lizard.core.Projection, w: f32, palette: Palette) {
+    let half = (w-56.0)/2.0
+    let separate = p.local > 0 && p.incoming > 0
+    v.row("projection", ui.Box { gap: 18.0, h: .Fixed(78.0) }) { mut v =>
+        for after in [false, true] {
+            let label = if !after { "Now" } else if p.dropped > 0 { "After" } else if p.edited { "Edited replay" } else if p.incoming == 0 { "Up to date" }
+                else if p.squash { "Staged changes" } else if p.forced { "Merge commit" }
+                else if !separate { "Fast-forward" } else if p.rebase { "Rebase" } else { "Merge" }
+            let key = if after { "result" } else { "current" }
+            v.col(key, ui.Box { w: .Fixed(half), gap: 5.0 }) { mut v =>
+                v.row("labels", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                    txt(mut v, "stage", label, 13.0, INK)
+                    if !after {
+                        txt(mut v, "local", "${p.local} local", 11.0, palette.accent)
+                        txt(mut v, "other", "${p.incoming} incoming", 11.0, GREEN)
+                    } else if p.dropped > 0 && !p.conflict { txt(mut v,"left","${p.local-std.num.min(p.local,p.dropped)} left",11.0,palette.accent) } else if p.conflict { badge(mut v, "warn", "Conflict", GOLD) }
+                }
+                let linear = (!separate && !(after && p.forced && p.incoming > 0)) || (after && (p.rebase || p.squash))
+                v.canvas_static("paths", ui.Size { w: half, h: 50.0 }) { mut c =>
+                    let x = half - 16.0
+                    let y = if linear { 25.0f32 } else { 11.0f32 }
+                    let end = if after && !linear && !p.rebase { x*0.68 } else { x }
+                    let primary = if p.local > 0 { palette.accent } else { GREEN }
+                    c.line(pt(10.0, y), pt(x, y), stroke(primary, 2.0))
+                    if !linear {
+                        c.cubic_bezier(pt(10.0, y), pt(x*0.25, y), pt(x*0.22, 39.0), pt(x*0.40, 39.0), stroke(GREEN, 2.0))
+                        c.line(pt(x*0.40, 39.0), pt(end, 39.0), stroke(GREEN, 2.0))
+                        if after { c.cubic_bezier(pt(end, 39.0), pt(x*0.91, 39.0), pt(x*0.84, y), pt(x, y), stroke(GREEN, 2.0)) }
+                        dot(mut c, end, 39.0, 4.5, GREEN)
+                    } else if after && separate && p.rebase {
+                        c.line(pt(10.0, y), pt(x*0.48, y), stroke(GREEN, 2.0))
+                        dot(mut c, x*0.48, y, 4.5, GREEN)
+                    }
+                    dot(mut c, 10.0, y, 4.5, palette.dim)
+                    dot(mut c, end, y, 4.5, primary)
+                    if after { dot(mut c, x, y, 6.0, if p.conflict { GOLD } else { primary }); dot(mut c, x, y, 2.5, palette.nav) }
+                }
+            }
+        }
+    }
+}

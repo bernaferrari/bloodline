@@ -1,0 +1,127 @@
+namespace lizard
+
+pub struct ReplayDraft { steps: Vec<lizard.core.ReplayStep>, cursor: u64 }
+pub struct DraftHistory {
+    undo: Vec<ReplayDraft> = [], redo: Vec<ReplayDraft> = []
+    typing: u64 = std.u64.MAX
+}
+
+// Keep undo scoped to one loaded todo. A run of keystrokes in the same
+// subject and an entire autosquash review each count as a single edit.
+priv fn Studio.remember(mut s: Studio, typing: u64 = std.u64.MAX) {
+    if typing!=std.u64.MAX && s.history.typing==typing { return }
+    s.history.typing = typing
+    s.history.redo = []
+    if s.history.undo.len()>=24 { let _ = s.history.undo.remove(0) ?? return }
+    s.history.undo.push(ReplayDraft { steps: s.steps.clone(),cursor: s.cursor })
+}
+
+priv fn Studio.rewind(mut s: Studio, redo: bool) {
+    let prior = if redo { s.history.redo.pop() ?? return } else { s.history.undo.pop() ?? return }
+    let current = ReplayDraft { steps: std.mem.replace(mut s.steps,move prior.steps),cursor: s.cursor }
+    if redo { s.history.undo.push(move current) } else { s.history.redo.push(move current) }
+    s.cursor = prior.cursor
+    s.history.typing = std.u64.MAX
+}
+
+priv fn Studio.fold_action(mut s: Studio, op: Join) {
+    let review = std.mem.replace(mut s.folds,.None) ?? return
+    match op {
+        .Back => return
+        .Focus(i) => if i<s.steps.len() { s.cursor=i; return }
+        .ToggleFold(i) => if i<review.folds.len() && review.folds[i].problem=="" {
+            review.folds[i].selected = !review.folds[i].selected
+            review.project(s.steps)
+        }
+        .ApplyFolds => if review.selected>0 && review.proposed.len()==s.steps.len() && lizard.core.replay_error(review.proposed)=="" {
+            s.remember()
+            for fold in review.folds {
+                if !fold.selected { continue }
+                for i in 0..review.proposed.len() { if review.proposed[i].id==s.steps[fold.source].id { s.cursor=i; break } }
+                break
+            }
+            s.steps = move review.proposed
+            return
+        }
+        _ => {}
+    }
+    s.folds = .Some(move review)
+}
+
+pub fn App.set_verb(mut a: App, i: u64, verb: lizard.core.ReplayVerb) {
+    if !a.studio.editing || a.studio.folds.is_some() || i >= a.studio.steps.len() { return }
+    a.studio.cursor = i
+    if a.studio.steps[i].verb == verb { return }
+    a.studio.remember()
+    a.studio.steps[i].verb = verb
+    if verb == .Drop || verb == .Edit { a.studio.steps[i].pause_after = false }
+    a.studio.steps[i].message = if verb == .Reword { a.studio.steps[i].subject.clone() } else { "" }
+    a.error = ""
+}
+
+pub fn App.reword(mut a: App, i: u64, value: str) {
+    if a.form != .Integration || !a.studio.editing || i >= a.studio.steps.len() { return }
+    if a.studio.folds.is_some() || a.studio.steps[i].verb != .Reword || a.studio.steps[i].message==value { return }
+    a.studio.remember(i)
+    a.studio.cursor = i
+    a.studio.steps[i].message = value.clone()
+    a.error = ""
+}
+
+// A fresh replay and a paused replay share the editor. Saving a paused
+// list never dispatches a new rebase or a continuation.
+pub fn App.replay_action(mut a: App, op: Join) -> bool {
+    let n = a.studio.steps.len()
+    if a.studio.folds.is_some() { a.studio.fold_action(op); return true }
+    match op {
+        .FoldReview => {
+            let review = lizard.core.autosquash(a.studio.steps)
+            if !review.folds.is_empty() {
+                a.drag_target = std.u64.MAX
+                a.studio.folds = .Some(move review)
+                a.studio.show_now = false
+                a.error = ""
+            }
+        }
+        .ApplyFolds | .ToggleFold(_) => {}
+        .DraftUndo(redo) => { a.studio.rewind(redo); a.error = "" }
+        .Restore => {
+            if a.studio.steps!=a.studio.original { a.studio.remember() }
+            a.studio.steps = a.studio.original.clone()
+            a.studio.cursor = 0
+            a.error = ""
+        }
+        .Back => {
+            if a.studio.todo_stamp != "" { a.studio = Studio {}; a.form = .None }
+            else { a.studio.editing = false }
+            a.error = ""
+        }
+        .Pause(i) => if a.studio.editing && i < n && a.studio.steps[i].verb != .Drop && a.studio.steps[i].verb != .Edit {
+            a.studio.remember()
+            a.studio.cursor = i
+            a.studio.steps[i].pause_after = !a.studio.steps[i].pause_after
+            a.error = ""
+        }
+        .Focus(i) => if i < n { a.studio.cursor = i; a.studio.history.typing = std.u64.MAX }
+        .Move(i,by) => if i < n {
+            let dest = std.num.clamp(i.to_i64()+by,0i64,n.to_i64()-1).to_u64()
+            if dest!=i { a.studio.remember() }
+            let at = i
+            while at != dest {
+                let next = if at < dest { at+1 } else { at-1 }
+                a.studio.steps.swap(at,next)
+                at = next
+            }
+            a.studio.cursor = dest
+        }
+        .Verb(i,verb) => if i < n { a.set_verb(i,verb) }
+        .Preview => {
+            if a.studio.todo_stamp == "" { return false }
+            if a.stale || !a.repo.paused || a.repo.session != "rebase-merge" || a.studio.steps == a.studio.original || lizard.core.replay_error(a.studio.steps) != "" { return true }
+            let request = lizard.core.Request { op: .EditTodo,todo_stamp: a.studio.todo_stamp.clone(),steps: a.studio.steps.clone() }
+            a.queue(.Prepare { root: a.repo.root.clone(),head: a.repo.head.clone(),branch: a.repo.branch.clone(),action: .Run(request) })
+        }
+        _ => return false
+    }
+    true
+}

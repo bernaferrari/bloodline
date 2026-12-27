@@ -1,0 +1,187 @@
+namespace lizard
+
+// Blood 0.0.23 exposes the declarative menu and key chords but no host
+// installation API. Present its actions in the existing searchable palette.
+// The window's normal key bindings stay responsible for keyboard shortcuts.
+pub struct WorkspaceRow { id: u32, label: str, group: str, key: str, checked: bool }
+
+priv fn portable_menu(a: App) -> ui.Menu<Msg> {
+    let menu = ui.Menu.new<Msg>()
+    let prefs = a.workspace.preferences
+    menu.menu("View") { mut m =>
+        m.item("History",.Go(.History)); m.key(chord(prefs,4)); m.checked(a.page == .History)
+        m.item("Changes",.Go(.Changes)); m.key(chord(prefs,5)); m.checked(a.page == .Changes)
+        m.item("Activity",.Go(.Activity)); m.key(chord(prefs,6)); m.checked(a.page == .Activity)
+        m.item("Orbit · 3D history",.Orbit(.Enter)); m.key(chord(prefs,12)); m.enabled(!a.rows.is_empty())
+        m.item("Go to newest commit",.JumpList(.First)); m.enabled(a.page == .History && !a.rows.is_empty())
+        m.item("Go to checked-out commit",.GoHead); m.enabled(a.repo.head != "")
+        m.item("Find changes or commits",.Find); m.key(chord(prefs,3))
+        m.item("Search code",.Code(.Open)); m.key(chord(prefs,16)); m.enabled(a.can_search_code() || a.form == .Palette)
+        if !a.read_only {
+            if a.assist_ready() { m.item("Review with AI…",.Assist(.Review)); m.enabled(a.page == .Changes && !a.repo.changes.is_empty() || a.page == .History && a.repo.head != "") }
+            m.item("AI provider…",.Assist(.Setup))
+        }
+        m.item("Statistics…",.Stats(.Open)); m.enabled(a.repo.head != "")
+        m.item("Browse tags",.Browse(.Open(false)))
+        m.item("Browse reflog",.Browse(.Open(true))); m.enabled(a.repo.head != "")
+        m.item("Find branch or tag",.FindRef); m.key(chord(prefs,7))
+        if a.target.is_some() { m.item("Find in diff",.FindPatch); m.key(chord(prefs,13)) }
+        if a.oid() != "" {
+            m.item("Compare commits",.Compare); m.key(chord(prefs,14))
+            if !a.read_only {
+                let id = a.oid()
+                let pinned = a.workspace.pinned(a.repo.root,id)
+                m.item(if pinned { "Remove bookmark" } else { "Bookmark commit" },.Bookmark(a.repo.root.clone(),id,!pinned))
+                m.key(chord(prefs,15))
+                m.item("Create branch",.Compose(.Branch))
+                m.item("Create tag",.Compose(.Tag))
+            }
+        }
+    }
+    if a.target.is_some() && a.plan.is_none() {
+        menu.menu("Diff") { mut m =>
+            let context = prefs.reading().context
+            m.item("Wrap long lines",.ToggleWrap); m.checked(prefs.wrap)
+            m.item("Ignore whitespace",.ToggleWhitespace); m.checked(prefs.ignore_space)
+            m.item("3 lines around changes",.Context(3)); m.checked(context == 3)
+            m.item("10 lines around changes",.Context(10)); m.checked(context == 10)
+            m.item("Whole file",.Context(lizard.core.WHOLE_FILE)); m.checked(context == lizard.core.WHOLE_FILE)
+            m.item("Side by side",.Split); m.checked(a.split)
+        }
+    }
+    menu.menu("Repository") { mut m =>
+        m.item("Refresh",.Refresh); m.key(chord(prefs,2))
+        m.item("Sync",.OpenSync); m.key(chord(prefs,10))
+        m.item("Compare refs",.CompareTips(.Open)); m.enabled(a.repo.head != "")
+        m.item("Merge or rebase",.Join(.Open)); m.key(chord(prefs,11)); m.enabled(a.repo.session == "" && a.repo.branch != "")
+        m.item("Gitflow",.Flow(.Open)); m.enabled(a.repo.session=="" && a.repo.branch!="" && a.repo.head!="" && !a.stale)
+        m.item("Git configuration",.Configuration)
+        m.item("Reveal repository folder",.Desktop(.Repository))
+        m.item("Terminal panel",.Terminal(.Toggle)); m.key(chord(prefs,17)); m.checked(a.terminal.open); m.enabled(!a.read_only)
+        m.item("Open in terminal",.Desktop(.Terminal))
+        m.item("Toggle sidebar",.ToggleSidebar); m.key(ui.cmd("\\"))
+        if a.target is .Some(.File { path,side }) && side != .Conflict && !a.patch.gitlink && !path.starts_with("//bytes:") {
+            m.item("Reveal working file",.Desktop(.File))
+        }
+        m.item("Pull requests",.Reviews); m.enabled(a.repo.project != "")
+        m.item("Agent requests",.Inbox); m.enabled(!a.read_only)
+        m.item("GitHub sign-in",.Account); m.enabled(!a.read_only)
+    }
+    menu.menu("Workspace") { mut m =>
+        m.item("Use copied folder…",.Desktop(.PasteFolder))
+        m.item("Start page",.Start(.Open)); m.key(chord(prefs,0))
+        m.item("Open repository…",.Open); m.key(chord(prefs,1))
+        m.item("New window",.NewWindow); m.key(chord(prefs,9))
+        let index = a.active_tab()
+        m.item("Close repository tab",.CloseTab(index))
+        m.enabled(index < a.workspace.tabs.len() && a.workspace.tabs[index].root == a.repo.root)
+        if a.workspace.tabs.len()>1 {
+            m.item("Previous tab",.Tab(a.adjacent(false))); m.key(ui.cmd("["))
+            m.item("Next tab",.Tab(a.adjacent(true))); m.key(ui.cmd("]"))
+        }
+        m.item("Keyboard shortcuts",.KeyboardHelp); m.key(ui.cmd("/"))
+        if std.os.target_os() == 1 { m.item("Match system appearance",.Option(9)); m.checked(prefs.system) }
+        m.item("High contrast",.Option(5)); m.checked(prefs.contrast)
+        m.item("Reduce motion",.Option(8)); m.checked(prefs.reduce_motion)
+        m.item("Settings",.Settings); m.key(ui.cmd(","))
+    }
+    if !a.read_only {
+        menu.menu("My commands") { mut m =>
+            let list = a.custom_list()
+            let place = a.command_place()
+            for i in 0..list.len() { m.item(list[i].name,.Custom(.Review(i))); m.enabled((try list[i].arguments(place)).is_ok()) }
+            m.item("Manage commands…",.Custom(.Open))
+        }
+    }
+    // A typed branch name is the shortest way to it.
+    let typed = std.text.lower(a.draft.trim())
+    if typed.len() > 1 && !a.read_only && a.repo.session == "" {
+        menu.menu("Branches") { mut m =>
+            let shown = 0u64
+            for r in a.repo.refs {
+                if shown >= 8 { break }
+                if (r.kind != .Local && r.kind != .Remote) || r.name == a.repo.branch || !std.text.lower(r.name).contains(typed) { continue }
+                if r.kind == .Local { m.item("Switch to ${r.name}",.ContextAction(.SwitchLocal(r.name.clone()))) }
+                else {
+                    let slash = r.name.find("/") ?? continue
+                    let short = r.name[slash+1..r.name.len()].clone()
+                    let have = short == "HEAD" || short == a.repo.branch
+                    for l in a.repo.refs { if l.kind == .Local && l.name == short { have = true; break } }
+                    if have { continue }
+                    m.item("Check out ${r.name}",.ContextAction(.CheckoutRemote(r.name.clone())))
+                }
+                shown += 1
+            }
+        }
+    }
+    menu.menu("Git") { mut m =>
+        for op in a.commands() { m.item(op.title(),.Choose(op)) }
+    }
+    move menu
+}
+
+priv fn key_hint(chord: Option<ui.KeyChord>) -> str {
+    let .Some(k) = chord else { return "" }
+    let mac = std.os.target_os() == 1
+    let shifted = (k.mods & ui.tokens.MOD_SHIFT.to_u16()) != 0
+    let title = if mac { if shifted { "⇧⌘" } else { "⌘" } } else if shifted { "Ctrl Shift " } else { "Ctrl " }
+    let key = ""
+    std.text.push_char(mut key,std.text.Char(k.key_code))
+    "$title${std.text.upper(key)}"
+}
+
+priv fn normalized_chord(text: str) -> str {
+    let lower = std.text.lower(text).replace("+","").replace(" ","")
+    lower.replace("command","mod").replace("cmd","mod").replace("ctrl","mod").replace("⌘","mod").replace("⇧","shift").replace("shiftmod","modshift")
+}
+
+priv fn menu_rows(a: App,menu: ui.Menu<Msg>,query: str) -> Vec<WorkspaceRow> {
+    let rows: Vec<WorkspaceRow> = []
+    let partial: Vec<WorkspaceRow> = []
+    let q = std.text.lower(query.trim())
+    let shortcut_query = normalized_chord(q)
+    let group = ""
+    for node in menu.nodes() {
+        match node {
+            .SubmenuStart { label } => group = a.translate(label)
+            .Item { id,label,chord,enabled,checked } => if enabled {
+                let title = a.translate(label)
+                let key = key_hint(chord)
+                let english = std.text.lower(label)
+                let shown = std.text.lower(title)
+                let exact = q == "" || english == q || shown == q || (key != "" && normalized_chord(key) == shortcut_query)
+                if !exact && !english.contains(q) && !shown.contains(q) { continue }
+                let row = WorkspaceRow { id,label: title,group: group.clone(),key,checked }
+                if exact { rows.push(move row) } else { partial.push(move row) }
+            }
+            _ => {}
+        }
+    }
+    for row in partial { rows.push(row.clone()) }
+    move rows
+}
+
+pub fn App.palette_rows(a: App) -> Vec<WorkspaceRow> {
+    menu_rows(a,portable_menu(a),a.draft)
+}
+
+pub fn App.run_command(mut a: App, index: u64) {
+    if a.form != .Palette || a.locked || a.plan.is_some() || a.editor.is_some() { return }
+    let menu = portable_menu(a)
+    let rows = menu_rows(a,menu,a.draft)
+    if index >= rows.len() || !menu.is_enabled(rows[index].id) { return }
+    let .Some(action) = menu.take(rows[index].id) else { return }
+    a.form = .None
+    a.draft = ""
+    if action == .Find {
+        a.wide = false
+        if a.page == .Activity { a.act(.Go(.History)) }
+        a.filter_open = true
+        return
+    }
+    if action == .Flow(.Open) { a.form = .Sync }
+    if action == .Configuration { a.act(.Settings) }
+    if action == .Inbox { a.act(.Go(.Activity)) }
+    if action == .Orbit(.Enter) && !a.overview() { a.act(.Go(.History)) }
+    a.act(move action)
+}

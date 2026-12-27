@@ -1,0 +1,178 @@
+namespace lizard.git
+
+priv fn now_ms() -> u64 needs { std.sys.Clock } { std.sys.Clock.wall().ns.to_u64()/1000000 }
+
+priv fn request_store(create: bool = true) -> str needs { std.sys.Env, std.sys.Fs } fails { Problem } {
+    private_folder("requests-v1",create)?
+}
+
+priv fn ticket_at(folder: str, id: str) -> lizard.core.Ticket needs { std.sys.Fs } fails { Problem } {
+    let err = Problem { message: "Request missing or invalid." }
+    let uuid = std.Uuid.parse(id) ?? fail err
+    if uuid.text() != id { fail err }
+    let path = std.path.join(folder, "$id.json")
+    let info = std.sys.Fs.lstat(path) ?? fail err
+    if info.kind != .File || info.nlink != 1 || info.len > 65536 { fail err }
+    let text = std.sys.Fs.read_text(path) ?? fail err
+    let ticket = std.json.decode<lizard.core.Ticket>(text) ?? fail err
+    if ticket.version != 1 || ticket.id != id || !lizard.core.printable(ticket.requester) { fail err }
+    ticket
+}
+
+priv fn persist_ticket(folder: str, ticket: lizard.core.Ticket) needs { std.sys.Fs } fails { Problem } {
+    let path = std.path.join(folder,"${ticket.id}.json")
+    regular_or_missing(path)?
+    let text = std.json.encode(ticket)
+    if text.len() > 65536 || (try std.sys.Fs.write_durable(path,text,.Stable)).is_err() { fail Problem { message: "Could not record the request." } }
+}
+
+// Include unrelated changes too. Never serialize a remote URL, patch or
+// untracked contents. A changed byte invalidates the previous review.
+priv fn working_proof(root: str) -> str needs { std.sys.Env, std.sys.Process, std.sys.Fs, Interest } fails { Problem } {
+    let paths = run(root,["ls-files","-z","--others","--exclude-standard"])?
+    let hashes = ""
+    let prefix: Vec<str> = ["hash-object","--no-filters","--"]
+    let args = prefix.clone()
+    let count = 0u64
+    for name in paths.split("\x00") {
+        if name == "" { continue }
+        count += 1
+        let path = std.path.join(root,name)
+        let err = Problem { message: "Verify untracked files before requesting automation." }
+        let info = std.sys.Fs.lstat(path) ?? fail err
+        if count > 4096 || info.kind != .File || (std.sys.Fs.resolve(path) ?? "") != path { fail err }
+        args.push(name.clone())
+        if args.len() >= 35 { hashes.push(run(root,args)?); args = prefix.clone() }
+    }
+    if args.len() > prefix.len() { hashes.push(run(root,args)?) }
+    if hashes.lines().len() != count { fail Problem { message: "Could not verify untracked file contents." } }
+    let parts: Vec<str> = [std.enc.hex_32(std.crypto.sha256(paths)),std.enc.hex_32(std.crypto.sha256(hashes)),
+        std.enc.hex_32(std.crypto.sha256(run(root,["diff","--binary","--no-textconv","--no-ext-diff","--ignore-submodules=none","--"])?)),
+        std.enc.hex_32(std.crypto.sha256(run(root,["config","--local","--null","--includes","--list"])?))]
+    std.enc.hex_32(std.crypto.sha256(std.json.encode(parts)))
+}
+
+priv fn proof(p: lizard.core.Plan) -> str needs { std.sys.Env, std.sys.Process, std.sys.Fs, Interest } fails { Problem } {
+    let parts: Vec<str> = [working_proof(p.root)?,p.root.clone(),p.common.clone(),p.dir.clone(),p.branch.clone(),p.head.clone(),std.json.encode(p.arguments),
+        std.enc.hex_32(std.crypto.sha256(p.index)),std.enc.hex_32(std.crypto.sha256(p.preview)),
+        std.enc.hex_32(std.crypto.sha256(run(p.root,["for-each-ref","--format=%(refname) %(objectname)"])?))]
+    std.enc.hex_32(std.crypto.sha256(std.json.encode(parts)))
+}
+
+priv fn request_plan(t: lizard.core.Ticket) -> lizard.core.Plan needs { std.sys.Env, std.sys.Process, std.sys.Fs, Interest } fails { Problem } {
+    let .Some(action) = (lizard.core.requested(t.commandId,t.input) ?? .None) else { fail Problem { message: "Unsupported command or arguments." } }
+    let (branch,head) = identity(t.root)?
+    plan(t.root,head,branch,action)?
+}
+
+pub struct Submission { path: str, command: str, input: str, requester: str }
+
+pub fn submit(s: Submission) -> lizard.core.Ticket needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Random, std.sys.Clock, Interest } fails { Problem } {
+    let path = s.path
+    let command = s.command
+    let input = s.input
+    let requester = s.requester
+    let invalid = Problem { message: "Invalid request." }
+    if input.len() > 16384 || path.trim() == "" || path.contains("\x00") || !lizard.core.printable(requester) || requester.len() > 200 { fail invalid }
+    let root = line(path,["rev-parse","--show-toplevel"])?
+    let (_,dir) = locations(root)?
+    let uuid = std.Uuid.v4() ?? fail invalid
+    let t = lizard.core.Ticket { id: uuid.text(), root, dir, requester: requester.clone(), commandId: command.clone(),
+        input: input.clone(), fingerprint: "", createdAt: now_ms() }
+    if command == "" {
+        if !(lizard.core.permission(input,t.root) ?? false) { fail invalid }
+    } else {
+        let p = request_plan(t)?
+        t.fingerprint = proof(p)?
+    }
+    let folder = request_store()?
+    let guard = acquire(folder)?
+    defer (move guard).release()
+    if std.sys.Fs.exists(std.path.join(folder,"${t.id}.json")) ?? true { fail invalid }
+    persist_ticket(folder,t)?
+    t
+}
+
+pub fn request_status(id: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Clock } fails { Problem } {
+    let t = ticket_at(request_store()?,id)?
+    let state = t.status(now_ms())
+    "{\"requestId\":\"$id\",\"status\":${std.json.encode(state)},\"expiresAt\":${t.createdAt+t.ttl()}}"
+}
+
+pub fn inbox(root: str) -> Vec<lizard.core.Ticket> needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { Problem } {
+    let folder = request_store(false)?
+    if folder == "" { return [] }
+    let items = std.sys.Fs.list(folder) ?? fail Problem { message: "Could not list requests." }
+    let out: Vec<lizard.core.Ticket> = []
+    let now = now_ms()
+    for item in items {
+        if !item.name.ends_with(".json") || item.name.len() != 41 { continue }
+        let .Ok(t) = (try ticket_at(folder,item.name[0..36])) else { continue }
+        let state = t.status(now)
+        if t.root == root && (state == "pending" || state == "approved" || state == "running") { out.push(t) }
+    }
+    out
+}
+
+priv fn check_ticket(folder: str, t: lizard.core.Ticket) needs { std.sys.Fs, std.sys.Clock } fails { Problem } {
+    if t.status(now_ms()) != "pending" || ticket_at(folder,t.id)? != t { fail Problem { message: "This request expired or changed. Refresh the inbox." } }
+}
+
+pub fn review_ticket(t: lizard.core.Ticket) -> lizard.core.Plan needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, Interest } fails { Problem } {
+    check_ticket(request_store()?,t)?
+    let p = request_plan(t)?
+    if p.dir != t.dir || t.fingerprint != proof(p)? { fail Problem { message: "Repository changed since submission. Deny this request and ask for a new one." } }
+    p.ticket = .Some(t.clone())
+    p
+}
+
+@derive(Copy, Eq) pub enum Decision { Deny, Allow }
+pub fn decide(t: lizard.core.Ticket, decision: Decision, read_only: bool) needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Clock, Interest } fails { Problem } {
+    let allow = decision == .Allow
+    let err = Problem { message: "Cannot change this decision." }
+    if read_only { fail err }
+    let folder = request_store()?
+    let guard = acquire(folder)?
+    defer (move guard).release()
+    let next = t.clone()
+    if !allow && t.status(now_ms()) == "approved" && t.commandId == "" && ticket_at(folder,t.id)? == t { next.state = "revoked" }
+    else {
+        check_ticket(folder,t)?
+        if allow {
+            let (_,dir) = locations(t.root)?
+            if t.commandId != "" || dir != t.dir || !(lizard.core.permission(t.input,t.root) ?? false) { fail err }
+        }
+        next.state = if allow { "approved" } else { "denied" }
+    }
+    persist_ticket(folder,next)?
+}
+
+// Lock order is repository then inbox. Never hold the inbox during a Git
+// write. A crash leaves a non-replayable running receipt for human recovery.
+pub fn execute_ticket(p: lizard.core.Plan, read_only: bool) -> str needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Clock, Interest } fails { Problem } {
+    let err = Problem { message: "The reviewed request no longer matches this operation." }
+    let .Some(t) = p.ticket else { fail err }
+    if read_only || p.root != t.root { fail err }
+    let (common,dir) = locations(p.root)?
+    if common != p.common || dir != t.dir { fail err }
+    let guard = acquire(common)?
+    defer (move guard).release()
+    let current = review_ticket(t)?
+    if p.action != current.action || proof(p)? != t.fingerprint || p.command != current.command { fail err }
+    let folder = request_store()?
+    let next = t.clone()
+    next.state = "running"
+    {
+        let lock = acquire(folder)?
+        defer (move lock).release()
+        check_ticket(folder,t)?
+        persist_ticket(folder,next)?
+    }
+    let applied = try execute_locked(current)
+    let lock = acquire(folder)?
+    defer (move lock).release()
+    if ticket_at(folder,t.id)? != next { fail err }
+    next.state = if applied.is_ok() { "applied" } else { "failed" }
+    persist_ticket(folder,next)?
+    match applied { .Ok(value) => value.clone(), .Err(problem) => fail problem.clone() }
+}

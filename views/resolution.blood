@@ -1,0 +1,101 @@
+namespace lizard
+
+priv fn resolution_view(r: lizard.core.Resolution, mut v: ui.View<Msg>, w: f32, replay: bool) {
+    let blocks = r.blocks()
+    if !r.manual && r.focus<blocks.len() { conflict_view(r,mut v,w,replay,blocks[r.focus],blocks.len()); return }
+    v.col("resolution", ui.Box { h: .Fill, gap: 10.0, pad: ui.Insets.all(16.0) }) { mut v =>
+        v.row("title",ui.Box { align: .Center,gap: 8.0 }) { mut v =>
+            txt(mut v,"title",if !r.undo.is_empty() && blocks.is_empty() { "Resolved in draft" } else { "Edit working copy" },17.0,INK)
+            v.space()
+            if !r.undo.is_empty() { quiet(mut v,"undo","Undo",.UndoBlock) }
+            if !blocks.is_empty() { quiet(mut v,"resume","Resolve blocks",.ManualEdit) }
+        }
+        mono(mut v, "path", fit(mut v, r.path, w-38.0, 12.0, ui.FACE_MONO), 12.0, ACCENT)
+        v.row("actions", ui.Box { gap: 6.0 }) { mut v =>
+            button(mut v, "save-stage", "Save & stage", .SaveAndStage, true)
+            button(mut v, "review", "Save only…", .SaveEdit, false)
+            button(mut v, "cancel", "Cancel", .Cancel, false)
+            button(mut v, "eol", if r.newline { "✓ Final newline" } else { "Final newline" }, .Newline, false)
+        }
+        txt(mut v, "hint", "Save & stage writes the resolved file and marks it ready to commit.", 12.0, SOFT)
+        v.scroll("lines", ui.Box { h: .Fill, gap: 2.0 }) { mut v =>
+            for i in 0..r.lines.len() {
+                let line = r.lines[i]
+                let marker = line.starts_with("<<<<<<<") || line.starts_with("=======") || line.starts_with(">>>>>>>") || line.starts_with("|||||||")
+                let st = v.style(ui.Style { radius: 3.0, bg: .Some(color(if marker { 0x39272a } else { BG })),
+                    color: .Some(color(if marker { GOLD } else { INK })), font: ui.Font.sized(12.0, ui.FACE_MONO), pad: ui.Insets.xy(6.0, 4.0) })
+                v.row_ix(i, ui.Box { h: .Fixed(30.0), gap: 5.0, align: .Center }) { mut v =>
+                    v.text_box("number", "${i+1}", .Fixed(25.0), .Hug, font(mut v, 11.0, DIM, ui.FACE_MONO))
+                    v.field("value", "", line, ui.FieldSpec { w: .Fill, h: .Fixed(29.0), style: st }) { move value => .EditRow { i, value: .Some(move value), add: false } }
+                    button(mut v, "insert", "+", .EditRow { i, value: .None, add: true }, false)
+                    button(mut v, "delete", "−", .EditRow { i, value: .None, add: false }, false)
+                }
+            }
+        }
+    }
+}
+
+priv fn conflict_side(r: lizard.core.Resolution, mut v: ui.View<Msg>, w: f32, b: lizard.core.Block, replay: bool, incoming: bool) {
+    let start = if incoming { b.split+1 } else { b.first+1 }
+    let end = if incoming { b.last } else { b.ancestor }
+    let marker = r.lines[if incoming { b.last } else { b.first }]
+    let name = if (try marker.find(" ")) is .Ok(space) { marker[space+1..marker.len()].clone() } else { "" }
+    let label = if incoming { if replay { "Replayed" } else { "Incoming" } } else if replay { "Onto" } else { "Current" }
+    let ink = if incoming { GREEN } else { ACCENT }
+    let key = if incoming { "incoming" } else { "current" }
+    v.col(key,ui.Box { gap: 9.0,pad: ui.Insets.all(12.0),style: surface(mut v,PANEL) }) { mut v =>
+        v.row("label",ui.Box { align: .Center,gap: 8.0 }) { mut v =>
+            badge(mut v,"side",label,ink)
+            txt(mut v,"source",fit(mut v,name,w-300.0,12.0,ui.FACE_MEDIUM),12.0,SOFT)
+            v.space()
+            button(mut v,"keep","Keep ${std.text.lower(label)}",.KeepBlock(b,if incoming { .Incoming } else { .Current }),false)
+        }
+        if end==start { txt(mut v,"empty","No lines on this side",12.5,DIM) }
+        else { for i in start..end {
+            v.text_box("code$i",if r.lines[i]=="" { " " } else { r.lines[i] },.Fill,.Hug,font(mut v,12.0,INK,ui.FACE_MONO))
+        } }
+    }
+}
+
+priv fn conflict_view(r: lizard.core.Resolution, mut v: ui.View<Msg>, w: f32, replay: bool, b: lizard.core.Block, count: u64) {
+    v.col("resolve",ui.Box { h: .Fill,gap: 13.0,pad: ui.Insets.all(18.0) }) { mut v =>
+        v.row("title",ui.Box { align: .Center,gap: 8.0 }) { mut v =>
+            headline(mut v,"Resolve conflicts")
+            v.space()
+            if !r.undo.is_empty() { quiet(mut v,"undo","Undo",.UndoBlock) }
+            quiet(mut v,"cancel","Cancel",.Cancel)
+        }
+        mono(mut v,"path",fit(mut v,r.path,w-46.0,12.5,ui.FACE_MONO),12.5,SOFT)
+        rule(mut v,"top",false)
+        v.row("navigate",ui.Box { align: .Center,gap: 8.0 }) { mut v =>
+            txt(mut v,"at",if count==1 { "1 conflict left" } else { "Conflict ${r.focus+1} of $count" },13.0,INK)
+            mono(mut v,"line","Line ${b.first+1}",12.0,DIM)
+            v.space()
+            if count>1 {
+                button(mut v,"prev","←",.NextBlock(false),false)
+                v.describe(0,"Previous unresolved conflict")
+                button(mut v,"next","→",.NextBlock(true),false)
+                v.describe(0,"Next unresolved conflict")
+            }
+        }
+        v.scroll("block${b.first}.${r.undo.len()}",ui.Box { gap: 10.0,h: .Fill }) { mut v =>
+            if b.first>0 { v.text_box("above",r.lines[b.first-1],.Fill,.Hug,font(mut v,12.0,DIM,ui.FACE_MONO)) }
+            conflict_side(r,mut v,w,b,replay,false)
+            if b.ancestor<b.split {
+                txt(mut v,"base","Common ancestor",12.0,DIM)
+                for i in b.ancestor+1..b.split { v.text_box("old$i",r.lines[i],.Fill,.Hug,font(mut v,12.0,SOFT,ui.FACE_MONO)) }
+            }
+            conflict_side(r,mut v,w,b,replay,true)
+            if b.last+1<r.lines.len() { v.text_box("below",r.lines[b.last+1],.Fill,.Hug,font(mut v,12.0,DIM,ui.FACE_MONO)) }
+        }
+        rule(mut v,"bottom",false)
+        v.row("actions",ui.Box { align: .Center,gap: 6.0 }) { mut v =>
+            button(mut v,"both","Keep both",.KeepBlock(b,.Both),false)
+            button(mut v,"reversed",if replay { "Replayed first" } else { "Incoming first" },.KeepBlock(b,.Reversed),false)
+            if b.ancestor<b.split { button(mut v,"keep-base","Keep base",.KeepBlock(b,.Base),false) }
+            v.space()
+            quiet(mut v,"edit","Edit manually",.ManualEdit)
+        }
+        txt(mut v,"hint","Choose a resolution for each block, then Save & stage.",12.0,SOFT)
+    }
+}

@@ -1,0 +1,12 @@
+namespace lizard.git
+
+// Runs only when a person asks for it. The words typed, and nothing else,
+// go to the project's own server.
+pub fn find_issues(project: str, words: str) -> Vec<lizard.core.IssueHit> needs { std.sys.Process,std.sys.Env,Interest } fails { Problem } {
+    let d = lizard.core.destination(project)
+    if d.host != "github.com" || words.trim() == "" || words.len() > 200 { fail Problem { message: "Search works for GitHub projects." } }
+    let auth = try review_header(d.host)
+    let query = lizard.core.component("repo:${d.path} is:issue ${words.trim()}")
+    let raw = https("https://api.github.com/search/issues?per_page=20&q=$query",if auth is .Ok(line) { line.clone() } else { "" },true)?
+    lizard.core.issue_hits(raw,project) ?? fail Problem { message: "GitHub sent an answer that could not be read." }
+}

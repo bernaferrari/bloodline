@@ -1,0 +1,126 @@
+namespace lizard.git
+
+test "submodule registration is specific offline and rejects stale sources" {
+    provide { std.sys.Host, Always } {
+        std.r#test.with_temp_dir("module-init") { root =>
+            let pin = seed(root)?
+            let path = "my lib"
+            let source = "https://example.invalid/team/lib.git"
+            let modules = "[submodule \"library\"]\n\tpath = my lib\n\turl = $source\n[submodule \"other\"]\n\tpath = other\n\turl = https://example.invalid/other\n"
+            std.sys.write_text("$root/.gitmodules",modules)?
+            let _ = run(root,["add",".gitmodules"])?
+            let _ = run(root,["update-index","--add","--cacheinfo","160000,$pin,$path"])?
+            let _ = run(root,["update-index","--add","--cacheinfo","160000,$pin,other"])?
+            let _ = run(root,["commit","-qm","register"])?
+            let (branch,head) = identity(root)?
+            assert inspect_module(root,path,"")?.can_init
+            let action = lizard.core.Action.Run(lizard.core.Request { op:.InitModule,value:path.clone(),id:pin.clone() })
+            let init = plan(root,head,branch,action)?
+            assert init.preview.contains(source) && !init.command.contains(source)
+            assert (try execute(init,true)).is_err()
+            std.sys.write_text("$root/.gitmodules",modules.replace(source,"https://example.invalid/substitution"))?
+            assert (try execute(init,false)).is_err()
+            std.sys.write_text("$root/.gitmodules",modules)?
+            assert (try line(root,["config","--get","submodule.library.url"])).is_err()
+            let _ = execute(init,false)?
+            assert line(root,["config","--get","submodule.library.url"])?==source
+            assert (try line(root,["config","--get","submodule.other.url"])).is_err()
+            assert inspect_module(root,path,"")?.registered && !std.sys.Fs.exists("$root/$path")?
+            assert (try plan(root,head,branch,action)).is_err()
+            assert identity(root)?==(branch.clone(),head.clone())
+            let (common,_) = locations(root)?
+            assert !timeline(common)?.entries[0].reversible
+        }?
+    }
+}
+
+test "submodule update previews exact pin refuses stale or ignored work and detaches only the child" {
+    provide { std.sys.Host, Always } {
+        std.r#test.with_temp_dir("module-update") { root =>
+            let _ = seed(root)?
+            let child = "$root/my lib"
+            std.sys.Fs.create_dir(child)?
+            let first = seed(child)?
+            let second = add_step(child,"two")?
+            let _ = run(root,["update-index","--add","--cacheinfo","160000,$first,my lib"])?
+            let _ = run(root,["commit","-qm","pin"])?
+            let (branch,head) = identity(root)?
+            let index = run(root,["ls-files","--stage","-z"])?
+            let action = lizard.core.Action.Run(lizard.core.Request { op:.UpdateModule,value:"my lib",id:first.clone() })
+            let change = plan(root,head,branch,action)?
+            assert change.preview.contains(first) && change.preview.contains(second) && change.preview.contains("diff --git ")
+            assert (try execute(change,true)).is_err()
+            std.sys.write_text("$child/.git/info/exclude","scratch\n")?
+            std.sys.write_text("$child/scratch","keep")?
+            assert (try execute(change,false)).is_err()
+            assert std.sys.Fs.read_text("$child/scratch")?=="keep"
+            std.sys.Fs.remove("$child/scratch")?
+            let _ = run(child,["config","submodule.recurse","true"])?
+            assert (try execute(change,false)).is_err()
+            let prepared = plan(root,head,branch,action)?
+            let _ = run(root,["update-index","--cacheinfo","160000,$second,my lib"])?
+            assert (try execute(prepared,false)).is_err()
+            let _ = run(root,["update-index","--cacheinfo","160000,$first,my lib"])?
+            assert identity(child)?==("main",second.clone())
+            let _ = execute(prepared,false)?
+            assert identity(child)?==("",first.clone()) && line(child,["rev-parse","main"])?==second
+            assert identity(root)?==(branch.clone(),head.clone()) && run(root,["ls-files","--stage","-z"])?==index
+            assert !std.sys.Fs.exists("$child/.git/FETCH_HEAD")? && !std.sys.Fs.exists("$child/two")?
+            assert (try plan(root,head,branch,action)).is_err()
+        }?
+    }
+}
+
+test "submodule registration rejects credentials local sources and custom updates before review" {
+    provide { std.sys.Host, Always } {
+        std.r#test.with_temp_dir("module-unsafe") { root =>
+            let pin = seed(root)?
+            let _ = run(root,["update-index","--add","--cacheinfo","160000,$pin,lib"])?
+            for source in ["file:///tmp/lib","../relative","https://token@example.invalid/lib","https://example.invalid/lib?secret=1","https://example.invalid/lib\n\tupdate = !false"] {
+                std.sys.write_text("$root/.gitmodules","[submodule \"lib\"]\n\tpath = lib\n\turl = $source\n")?
+                let _ = run(root,["add",".gitmodules"])?
+                let _ = run(root,["commit","-qm","test source"])?
+                let (branch,head) = identity(root)?
+                let action = lizard.core.Action.Run(lizard.core.Request { op:.InitModule,value:"lib",id:pin.clone() })
+                assert (try plan(root,head,branch,action)).is_err()
+                assert (try line(root,["config","--get","submodule.lib.url"])).is_err()
+            }
+        }?
+    }
+}
+
+test "maintenance submodule sync handles the parent and checkout independently without fetching" {
+    provide { std.sys.Host,Always } {
+        std.r#test.with_temp_dir("module-sync") { root =>
+            let _ = seed(root)?
+            let child = "$root/lib"
+            std.sys.Fs.create_dir(child)?
+            let pin = seed(child)?
+            let source = "https://example.invalid/new/project"
+            let stale = "https://example.invalid/old/project"
+            std.sys.write_text("$root/.gitmodules","[submodule \"project\"]\n\tpath = lib\n\turl = $source\n")?
+            let _ = run(root,["add",".gitmodules"])?
+            let _ = run(root,["update-index","--add","--cacheinfo","160000,$pin,lib"])?
+            let _ = run(root,["commit","-qm","module"])?
+            let _ = run(root,["config","submodule.project.url",stale.clone()])?
+            let _ = run(child,["config","remote.origin.url",stale.clone()])?
+            let m = inspect_module(root,"lib","")?
+            assert m.sync_parent && m.sync_origin
+            let (_,head) = identity(root)?
+            let request = lizard.core.Request { op:.SyncModule(false),value:"lib",id:pin.clone() }
+            let parent = plan(root,head,"main",.Run(request.clone()))?
+            assert parent.preview.contains(stale) && parent.preview.contains(source) && !parent.command.contains(source)
+            assert (try execute(parent,true)).is_err()
+            let _ = execute(parent,false)?
+            assert direct_url(root,"submodule.project.url")?==source && direct_url(child,"remote.origin.url")?==stale
+            request.op = .SyncModule(true)
+            let step = plan(root,head,"main",.Run(request.clone()))?
+            let _ = run(child,["config","remote.origin.url","https://secret@example.invalid/private"])?
+            assert (try execute(step,false)).is_err()
+            assert !inspect_module(root,"lib","")?.sync_origin
+            let _ = run(child,["config","remote.origin.url",stale.clone()])?
+            apply_to(root,.Run(request))?
+            assert direct_url(child,"remote.origin.url")?==source && !std.sys.Fs.exists("$child/.git/FETCH_HEAD")?
+        }?
+    }
+}

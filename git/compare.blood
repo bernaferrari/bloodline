@@ -1,0 +1,23 @@
+namespace lizard.git
+
+// Endpoints are pinned to commit IDs in the loaded snapshot, including
+// peeled tags. No branch name or user-entered text becomes a revision.
+pub fn compare_tips(root: str, base: str, tip: str, since: bool, reading: lizard.core.Reading = lizard.core.Reading {}) -> (lizard.core.ComparisonFacts,lizard.core.Patch) needs { std.sys.Env,std.sys.Process,Interest } fails { Problem } {
+    if !valid_oid(base) || !valid_oid(tip) { fail Problem { message: "Choose two local commits to compare." } }
+    let counts = line(root,["rev-list","--left-right","--count","$base...$tip","--"])?.split("\t")
+    let bad = Problem { message: "Could not count the commits on each side." }
+    if counts.len() != 2 { fail bad }
+    let facts = lizard.core.ComparisonFacts { left: std.num.parse_u64(counts[0]) ?? fail bad,right: std.num.parse_u64(counts[1]) ?? fail bad }
+    if since {
+        // Exit code 1 means no common history. Other Git errors propagate.
+        let roots = run_diff(root,["merge-base","--all",base.clone(),tip.clone()],true)?.trim()
+        if roots == "" { facts.unavailable = "These histories have no common ancestor. Choose Direct to compare their files." }
+        else if roots.contains("\n") { facts.unavailable = "These histories have multiple merge bases. Choose Direct to compare their files." }
+        else if !valid_oid(roots) { fail Problem { message: "Could not identify a merge base." } }
+        else { facts.ancestor = roots.clone() }
+        if facts.unavailable != "" { return (move facts,lizard.core.Patch {}) }
+    }
+    let start = if since { facts.ancestor.clone() } else { base.clone() }
+    let patch = review(root,.Pair { base: start,tip: tip.clone() },reading)?
+    (move facts,move patch)
+}

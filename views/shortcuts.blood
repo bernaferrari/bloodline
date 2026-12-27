@@ -1,0 +1,67 @@
+namespace lizard
+
+priv fn shortcut(a: App, i: u64) -> str {
+    key_hint(.Some(chord(a.workspace.preferences,i)))
+}
+
+priv fn shortcuts_view(a: App,mut v: ui.View<Msg>,width: f32) {
+    let group = a.shortcut_group
+    v.col("shortcuts",ui.Box { h: .Fill,gap: 12.0,pad: ui.Insets.all(18.0) }) { mut v =>
+        v.row("heading",ui.Box { align: .Center }) { mut v =>
+            headline(mut v,a.translate("Keyboard shortcuts"))
+            v.space()
+            quiet(mut v,"close",a.translate("Done"),.Cancel)
+        }
+        v.row("groups",ui.Box { align: .Center,gap: 6.0 }) { mut v =>
+            for i in 0..3u64 {
+                let name = a.translate(match i { 0 => "Navigation",1 => "Actions",_ => "Reference" })
+                toggle(mut v,"group$i",name,.ShortcutSection(i),group==i)
+            }
+        }
+        rule(mut v,"line",false)
+        if group == 2 {
+            shortcut_reference(a,mut v)
+            return
+        }
+        let hint = if a.binding.is_some() { "Press 0–9 or B D E F G I J K L N O P R S T U Y. Esc cancels." } else { "Select a shortcut to change it. Conflicts swap keys." }
+        v.text_box("hint",a.translate(hint),.Fill,.Hug,font(mut v,12.0,if a.binding.is_some() { ACCENT } else { SOFT },ui.FACE_REGULAR))
+        let first = if group==0 { 0u64 } else { lizard.core.DEFAULT_KEYS.len() }
+        let end = if group==0 { lizard.core.DEFAULT_KEYS.len() } else { a.workspace.preferences.key_count() }
+        v.scroll("keys",ui.Box { h: .Fill,gap: 3.0 }) { mut v =>
+            for i in first..end {
+                let active = a.binding == .Some(i)
+                let name = a.translate(binding_name(i))
+                let key = if active { a.translate("Press key…") } else { shortcut(a,i) }
+                v.row_ix(i,ui.Box { h: .Fixed(33.0),align: .Center }) { mut v =>
+                    txt(mut v,"title",fit(mut v,name,width-170.0,13.0,ui.FACE_MEDIUM),13.0,if active { ACCENT } else { INK })
+                    v.space()
+                    button(mut v,"key",key,.Rebind(i),active)
+                    v.describe(if active { ui.SELECTED } else { 0u8 },"$name   $key")
+                }
+            }
+        }
+        v.row("footer",ui.Box { align: .Center }) { mut v =>
+            txt(mut v,"guide",a.translate("← →   Sections"),12.0,DIM)
+            v.space()
+            quiet(mut v,"reset",a.translate("Restore defaults"),.ResetKeys)
+        }
+    }
+}
+
+priv fn shortcut_reference(a: App,mut v: ui.View<Msg>) {
+    let mod_key = if std.os.target_os()==1 { "⌘" } else { "Ctrl " }
+    v.scroll("reference",ui.Box { h: .Fill,gap: 5.0 }) { mut v =>
+        for pair in [("Settings", "$mod_key,"),("Keyboard shortcuts","$mod_key/"),("Switch tabs","$mod_key[   $mod_key]"),
+            ("Choose a branch","${mod_key}B"),("Orbit · Authors","A"),("Orbit · Highlight author","H"),("Orbit · Replay / pause","R   /   Space"),
+            ("Orbit · Trace parents","T"),("Orbit · Follow parent / back","1–9   /   B"),("Orbit · Zoom / reset","−   =   /   0"),("Navigate","↑  ↓"),("Open selection","↵"),("Select commits","Space"),
+            ("Previous or next file",if std.os.target_os()==1 { "⌥↑   ⌥↓" } else { "Alt ↑   Alt ↓" }),("First or last row","Home   End"),("Change focus","Tab   ⇧Tab"),("Cancel","Esc")] {
+            let (title,key) = pair
+            v.row(title,ui.Box { h: .Fixed(29.0),align: .Center }) { mut v =>
+                txt(mut v,"action",a.translate(title),13.0,INK)
+                v.space()
+                txt(mut v,"key",key,12.0,SOFT)
+            }
+        }
+        v.text_box("note",a.translate("Choose a branch works in merge, rebase and cherry-pick. Shortcuts never apply a Git write."),.Fill,.Hug,font(mut v,12.0,DIM,ui.FACE_REGULAR))
+    }
+}

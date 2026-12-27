@@ -1,0 +1,62 @@
+namespace lizard
+
+priv fn activity_label(a: App, i: u64) -> str {
+    let n = a.activity.len()-i-1
+    let prefix = if n >= a.repo.timeline.cursor { "↶  " } else { "✓  " }
+    let line = a.activity[n]
+    "$prefix${line[0..line.find("\n") ?? line.len()]}"
+}
+
+priv fn activity(a: App, mut v: ui.View<Msg>) {
+    let t = a.repo.timeline
+    v.scroll("receipt", ui.Box { h: .Fill, gap: 16.0, pad: ui.Insets.all(22.0) }) { mut v =>
+        v.row("head", ui.Box { align: .Center }) { mut v =>
+            headline(mut v,"Activity")
+            v.space()
+            if !a.read_only { quiet(mut v, "inbox", "Agent requests", .Inbox) }
+        }
+        let started = false
+        for i in 0..a.repo.refs.len() {
+            let r = a.repo.refs[i]
+            if r.kind != .Worktree || !r.detail.starts_with("agent/") { continue }
+            if !started { txt(mut v,"agents","Agent worktrees",13.0,SOFT); started = true }
+            v.row_ix(i,ui.Box { h: .Fixed(46.0), gap: 12.0, pad: ui.Insets.xy(12.0,0.0), align: .Center, style: clickable(mut v,r.name == a.repo.root,8.0) }) { mut v =>
+                if r.name != a.repo.root { v.on_click(.Ref(i)) }
+                txt(mut v,"branch",fit(mut v,r.detail,170.0,13.0,ui.FACE_MEDIUM),13.0,INK)
+                v.space()
+                mono(mut v,"tip",lizard.core.short(r.id),11.5,DIM)
+                txt(mut v,"open",if r.name == a.repo.root { "Here" } else { "Open  ›" },12.0,ACCENT)
+            }
+        }
+        if started { rule(mut v,"sessions",false) }
+        if !a.read_only && a.workspace.tabs.len() > 1 { quiet(mut v,"group","Restack across repositories…",.Group) }
+        if a.repo.journal_error != "" { txt(mut v, "error", a.repo.journal_error, 13.0, GOLD) }
+        if t.pending {
+            badge(mut v, "stopped", "Interrupted", GOLD)
+            v.text_box("pending", t.pending_entry.command, .Fill, .Hug, font(mut v, 13.0, SOFT, ui.FACE_MONO))
+            if !a.read_only { button(mut v, "reconcile", "Review interruption…", .Reconcile, true) }
+        }
+        if a.selected < t.entries.len() {
+            let i = t.entries.len()-a.selected-1
+            let item = t.entries[i]
+            let done = i < t.cursor
+            badge(mut v, "ok", if item.command.starts_with("Stopped") || item.command.starts_with("Interrupted") { "Stopped" } else if done { "Completed" } else { "Undone" }, if done { GREEN } else { GOLD })
+            v.text_box("cmd", item.command, .Fill, .Hug, font(mut v, 13.0, INK, ui.FACE_MONO))
+            rule(mut v, "line", false)
+            if item.reversible {
+                if item.landing is .Some(landing) {
+                    let verb = if done { "Received" } else { "Undid" }
+                    let source = landing.tracking
+                    v.text_box("landed","$verb ${landing.count} incoming from $source",.Fill,.Hug,font(mut v,13.0,SOFT,ui.FACE_MEDIUM))
+                }
+                txt(mut v, "target", if item.reference == "" { "Staging area" } else { item.reference.clone() }, 14.0, SOFT)
+                let before = if item.before == "" { "absent" } else { lizard.core.short(item.before) }
+                let after = if item.after == "" { "absent" } else { lizard.core.short(item.after) }
+                mono(mut v, "range", "$before  →  $after", 13.0, ACCENT)
+                if !a.read_only && !t.pending && (i == t.cursor || i+1 == t.cursor) {
+                    button(mut v, "recover", if done { "Review undo…" } else { "Review redo…" }, .Recover(!done), true)
+                }
+            } else { txt(mut v, "limit", "This operation has no local undo.", 13.0, DIM) }
+        } else if !t.pending { txt(mut v, "hint", "Completed commands will appear here.", 13.0, SOFT) }
+    }
+}

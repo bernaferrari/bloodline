@@ -1,0 +1,24 @@
+namespace lizard.git
+
+// Reverse one exact reviewed change against the working file. Git's index
+// remains the baseline, even when that same file has staged edits.
+priv fn discard_patch(root: str, change: lizard.core.Action) -> (str,str) needs { std.sys.Env, std.sys.Fs, std.sys.Process, Interest } fails { Problem } {
+    let .Discard { path,part,old,new } = change else { fail Problem { message: "Choose an unstaged edit." } }
+    let err = Problem { message: "Choose a current text edit in a regular tracked file." }
+    if path == "" || path.starts_with("/") || path.contains("\n") || path.contains("\r") || path.contains("\\") { fail err }
+    for piece in path.split("/") { if piece == "" || piece == "." || piece == ".." { fail err } }
+    let full = std.path.join(root,path)
+    regular_or_missing(full)?
+    if (std.sys.Fs.resolve(full) ?? "") != full { fail err }
+    let records = run(root,["ls-files","--stage","-z","--",path.clone()])?
+    if !records.starts_with("100") || !records.ends_with(" 0\t$path\x00") || records.split("\x00").len() != 2 { fail err }
+    let digest = line(root,["hash-object","--no-filters","--",path.clone()])?
+    if !valid_oid(digest) { fail err }
+    if !current_hunks(root,.Work,path,[part.clone()],false)? { fail Problem { message: "The unstaged changes moved. Review the latest diff." } }
+    let patch = if old == 0 && new == 0 { part.clone() } else { lizard.core.isolate(part,true,old,new) }
+    if patch == "" { fail err }
+    let check = argv(change,false)
+    check.push("--check")
+    let _ = invoke(root,check,false,patch)?
+    (move patch,move digest)
+}

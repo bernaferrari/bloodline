@@ -1,0 +1,104 @@
+namespace lizard.git
+
+// Read a single gitlink in the parent. Neither .gitmodules URLs nor Git's
+// recursive submodule commands are required to inspect an existing checkout.
+priv fn gitlink(root: str, path: str, indexed: bool) -> str needs { std.sys.Env,std.sys.Process,Interest } fails { Problem } {
+    let args: Vec<str> = if indexed { ["ls-files","--stage","-z","--",path.clone()] }
+        else { ["ls-tree","-z","HEAD","--",path.clone()] }
+    for row in run(root,args)?.split("\x00") {
+        if !row.starts_with("160000 ") { continue }
+        let at = row.find("\t") ?? continue
+        if row[at+1..row.len()] != path { continue }
+        let fields = row[0..at].clone().split(" ")
+        if fields.len()!=3 { continue }
+        let id = if indexed { fields[1].clone() } else { fields[2].clone() }
+        if indexed && fields[2] != "0" { fail Problem { message: "Resolve the parent repository’s submodule conflict first." } }
+        if valid_oid(id) { return id }
+    }
+    ""
+}
+
+// Accept an embedded repository or a normal Git-managed .git file. Resolve
+// the pointer before launching any child command. Never let discovery fall
+// back to the parent repository or follow a checkout outside this project.
+priv fn module_admin(root: str, child: str) -> str needs { std.sys.Fs,std.sys.Env,std.sys.Process,Interest } fails { Problem } {
+    let dot = std.path.join(child,".git")
+    let error = Problem { message: "Cannot verify the submodule checkout." }
+    let st = std.sys.Fs.lstat(dot) ?? fail error
+    if st.kind == .Dir { return dot }
+    if st.kind != .File || st.nlink!=1 || st.len>4096 { fail error }
+    let text = (std.sys.Fs.read_text(dot) ?? fail error).trim()
+    if !text.starts_with("gitdir: ") || text.contains("\n") || text.contains("\x00") { fail error }
+    let name = text[8..text.len()].clone()
+    let dir = std.sys.Fs.resolve(if name.starts_with("/") { name.clone() } else { std.path.join(child,name) }) ?? fail error
+    let (common,_) = locations(root)?
+    if !dir.starts_with("$common/modules/") { fail error }
+    dir
+}
+
+priv fn local_module(mut m: lizard.core.Submodule) needs { std.sys.Fs,std.sys.Env,std.sys.Process,Interest } fails { Problem } {
+    let child = std.path.join(m.root,m.path)
+    if !(std.sys.Fs.exists(child) ?? true) { m.status = .Missing; return }
+    if (std.sys.Fs.resolve(child) ?? "") != child { return }
+    if !(std.sys.Fs.exists(std.path.join(child,".git")) ?? true) { m.status = .Missing; return }
+    let admin = module_admin(m.root,child)?
+    let (common,dir) = locations(child)?
+    if common!=admin || dir!=admin || line(child,["rev-parse","--show-toplevel"])? != child { return }
+    let (branch,head) = identity(child)?
+    if head=="" { m.status = .Unborn; return }
+    if !valid_oid(head) { return }
+    screen_filters(child)?
+    let snapshot = lizard.core.Snapshot {}
+    status(run(child,["status","--porcelain=v1","-z","--no-renames","--untracked-files=normal","--ignore-submodules=all"])?,mut snapshot)?
+    if identity(child)? != (branch.clone(),head.clone()) { return }
+    m.checkout = head.clone()
+    m.branch = branch
+    m.files = move snapshot.changes
+    m.status = .Ready
+    for id in [m.recorded.clone(),m.indexed.clone(),head.clone(),m.selected.clone()] {
+        if id == "" { continue }
+        let known = for row in m.subjects { if row.key == id { break true } } else { false }
+        if known { continue }
+        let subject = line(child,["show","--no-ext-diff","--no-textconv","--no-show-signature","-s","--format=%s",id.clone(),"--"]) ?? ""
+        if subject!="" { m.subjects.push(lizard.core.Setting { key: id.clone(),value: subject }) }
+    }
+    if m.indexed == head { return }
+    let counts = line(child,["rev-list","--left-right","--count","${m.indexed}...$head","--"])?.split("\t")
+    if counts.len()!=2 { return }
+    m.removed = std.num.parse_u64(counts[0]) ?? return
+    m.added = std.num.parse_u64(counts[1]) ?? return
+    m.compared = true
+}
+
+pub fn inspect_module(root: str, path: str, selected: str) -> lizard.core.Submodule needs { std.sys.Fs,std.sys.Env,std.sys.Process,Interest } fails { Problem } {
+    let bad = Problem { message: "Select a valid tracked submodule." }
+    if path=="" || path.contains("\x00") || (selected!="" && !valid_oid(selected)) { fail bad }
+    if !path.starts_with("//bytes:") {
+        for part in path.split("/") { if part=="" || part==".." || part=="." || std.text.lower(part)==".git" { fail bad } }
+    }
+    let (_,head) = identity(root)?
+    let recorded = if head=="" { "" } else { gitlink(root,path,false)? }
+    let indexed = gitlink(root,path,true)?
+    if recorded=="" && indexed=="" && selected=="" { fail bad }
+    let info = lizard.core.Submodule { root: root.clone(),path: path.clone(),selected: selected.clone(),recorded,indexed,status: .Protected }
+    if info.indexed!="" && !path.starts_with("//bytes:") {
+        if (try local_module(mut info)).is_err() && info.checkout=="" { info.status = .Protected }
+        if (info.status==.Missing || info.status==.Ready) && (try module_source(root,path)) is .Ok(source) {
+            info.registered = source.registered
+            info.can_init = info.status==.Missing && !source.registered
+            info.can_remove = info.status==.Ready && info.indexed==info.recorded && info.checkout==info.indexed && info.files.is_empty()
+            info.sync_parent = source.registered && source.previous!=source.url
+            if info.status==.Ready && source.registered && (try direct_url(std.path.join(root,path),"remote.origin.url")) is .Ok(origin) {
+                info.sync_origin = origin!=source.url
+                if !info.sync_parent && !info.sync_origin {
+                    let child=std.path.join(root,path)
+                    info.topic=module_topic(child,source.branch,root) ?? ""
+                    if info.topic!="" { info.remote_tip=line(child,["rev-parse","--revs-only","--end-of-options","refs/remotes/origin/${info.topic}"]) ?? "" }
+                }
+            }
+        }
+    }
+    let (_,now) = identity(root)?
+    if head!=now || gitlink(root,path,true)? != info.indexed { fail Problem { message: "The submodule pin changed. Inspect it again." } }
+    move info
+}

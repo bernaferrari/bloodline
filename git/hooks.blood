@@ -1,0 +1,145 @@
+namespace lizard.git
+
+// Only inspect known names. No directory enumeration, file reads, Git hook
+// invocations or arbitrary commands. Samples cannot be active hooks.
+priv const HOOK_NAMES: [str; 28] = [
+    "pre-commit","prepare-commit-msg","commit-msg","post-commit","pre-push",
+    "pre-rebase","pre-merge-commit","post-merge","post-rewrite","post-checkout",
+    "post-index-change","reference-transaction","applypatch-msg","pre-applypatch",
+    "post-applypatch","pre-auto-gc","sendemail-validate","fsmonitor-watchman",
+    "pre-receive","update","proc-receive","post-receive","post-update",
+    "push-to-checkout","p4-changelist","p4-prepare-changelist","p4-post-changelist","p4-pre-submit"
+]
+
+// Only create no-op examples for ordinary developer hooks. Some Git events
+// (e.g. fsmonitor and proc-receive) instead require a protocol implementation.
+priv fn template_event(event: str) -> bool {
+    match event {
+        "pre-commit" | "prepare-commit-msg" | "commit-msg" | "post-commit" |
+        "pre-push" | "pre-rebase" | "pre-merge-commit" | "post-merge" |
+        "post-rewrite" | "post-checkout" => true
+        _ => false
+    }
+}
+
+priv fn available_hook(mut hooks: lizard.core.HookInventory,file: str,name: str) needs { std.sys.Fs } {
+    let vacant = false
+    if hooks.standard {
+        match try std.sys.Fs.lstat("$file.bloodline-disabled") {
+            .Ok(saved) => if saved.kind==.File && saved.nlink==1 {
+                hooks.entries.push(lizard.core.Hook { event:name.clone(),state:.Inactive,parked:true })
+            }
+            .Err(e) => vacant = e.kind==.NotFound
+        }
+    }
+    match try std.sys.Fs.lstat("$file.sample") {
+        .Ok(sample) => if sample.kind==.File && sample.nlink==1 {
+            hooks.samples += 1
+            if vacant { hooks.choices.push(lizard.core.HookChoice { event:name.clone(),source:.Sample }) }
+        }
+        .Err(e) => if vacant && e.kind==.NotFound && template_event(name) && std.os.target_os()!=2 {
+            hooks.choices.push(lizard.core.HookChoice { event:name.clone(),source:.Template })
+        }
+    }
+}
+
+priv fn hook_files(mut hooks: lizard.core.HookInventory, root: str, common: str, configured: Option<str>) needs { std.sys.Fs } {
+    let dir = common.clone()
+    let path = "hooks"
+    if configured is .Some(value) {
+        if value == "/dev/null" || (std.os.target_os()==2 && std.text.upper(value) == "NUL") {
+            hooks.location = "Hook files disabled by core.hooksPath"
+            return
+        }
+        hooks.location = "Custom core.hooksPath"
+        hooks.note = "Outside the checkout or an unsafe path. Files not inspected."
+        if !lizard.core.printable(value) || value.len()>1024 { return }
+        let base = std.sys.Fs.resolve(root) ?? return
+        let raw = if std.os.target_os()==2 { value.replace("\\","/") } else { value.clone() }
+        let git = common.replace("\\","/")
+        let work = base.replace("\\","/")
+        if raw.starts_with("$git/") { path = raw[git.len()+1..raw.len()].clone() }
+        else if raw.starts_with("$work/") { dir = base.clone(); path = raw[work.len()+1..raw.len()].clone() }
+        else if !raw.starts_with("/") && !raw.starts_with("~") && !raw.starts_with("%(") {
+            dir = base.clone()
+            path = raw.clone()
+        } else { return }
+        if path.contains(":") || path.contains("\\") { return }
+        hooks.location = "core.hooksPath   ·   $path"
+    }
+    // Validate each component before descending, including the hook folder.
+    hooks.note = "Linked or inaccessible hook folder. Files not inspected."
+    for part in path.split("/") {
+        if part == "" || part == "." { continue }
+        if part == ".." { return }
+        dir = std.path.join(dir,part)
+        let st = try { std.sys.Fs.lstat(dir)? } catch {
+            std.sys.IoError { kind: .NotFound, .. } => { hooks.note = "Hook directory is absent."; return }
+            std.sys.IoError { .. } => return
+        }
+        if st.kind != .Dir { return }
+    }
+    hooks.note = ""
+    hooks.directory = dir.clone()
+    hooks.standard = configured.is_none()
+    for name in HOOK_NAMES {
+        let file = std.path.join(dir,name)
+        let st = try { std.sys.Fs.lstat(file)? } catch {
+            std.sys.IoError { kind: .NotFound, .. } => {
+                available_hook(mut hooks,file,name)
+                continue
+            }
+            std.sys.IoError { .. } => {
+                hooks.entries.push(lizard.core.Hook { event: name.clone(),state: .Unchecked })
+                continue
+            }
+        }
+        let state: lizard.core.HookState = if st.kind != .File || st.nlink != 1 { .Unchecked }
+            else if std.os.target_os()==2 { .Configured }
+            else if st.mode & 73u16 != 0 { .Executable } else { .Inactive }
+        hooks.entries.push(lizard.core.Hook { event: name.clone(),state })
+    }
+}
+
+priv fn hook_inventory(root: str, common: str) -> lizard.core.HookInventory needs { std.sys.Fs,std.sys.Env,std.sys.Process,Interest } fails { Problem } {
+    let hooks = lizard.core.HookInventory {}
+    // Include direct local and worktree entries, ignoring the command-level
+    // hooksPath override the process adapter sets to disable inspection hooks.
+    let rows = run(root,["config","--no-includes","--show-scope","--null","--get-regexp","^(core\\.hookspath|hook\\..*\\.(event|enabled))$"])?.split("\x00")
+    let location: Option<str> = .None
+    let enabled: Map<str,bool> = Map.new()
+    let events: Vec<(str,str)> = []
+    let i: u64 = 0
+    while i+1 < rows.len() {
+        let scope = rows[i]
+        let pair = rows[i+1]
+        i += 2
+        if scope != "local" && scope != "worktree" { continue }
+        let sep = pair.find("\n") ?? pair.len()
+        let key = pair[0..sep]
+        let value = if sep < pair.len() { pair[sep+1..pair.len()].clone() } else { "true" }
+        if key == "core.hookspath" { location = .Some(value.clone()) }
+        else if key.ends_with(".enabled") && key.len()>13 {
+            let name = key[5..key.len()-8]
+            let v = std.text.lower(value.trim())
+            enabled.insert(name.clone(),v != "false" && v != "off" && v != "no" && v != "0" && v != "")
+        } else if key.ends_with(".event") && key.len()>11 {
+            let name = key[5..key.len()-6]
+            if events.len() >= 64 || name.len()>80 || !lizard.core.printable(name) { hooks.incomplete = true; continue }
+            for candidate in HOOK_NAMES {
+                if candidate == value { events.push((name.clone(),value.clone())); break }
+            }
+        }
+    }
+    hook_files(mut hooks,root,common,location)
+    if !events.is_empty() {
+        // --name-only keeps command bodies and embedded secrets out of the app.
+        let keys = invoke(root,["config","--no-includes","--name-only","--null","--get-regexp","^hook\\..*\\.command$"],true,"")?.split("\x00")
+        for event in events {
+            let (name,kind) = event
+            let state: lizard.core.HookState = if !(enabled.lookup(name) ?? true) || !keys.contains("hook.$name.command") { .Inactive } else { .Configured }
+            hooks.entries.push(lizard.core.Hook { event: kind.clone(),label: name.clone(),state })
+        }
+    }
+    move hooks
+}

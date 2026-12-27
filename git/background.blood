@@ -1,0 +1,61 @@
+namespace lizard.git
+
+// A fetch nobody asked for must never surprise anyone. It asks for no
+// password, runs no hook, removes nothing and gives way to every other task.
+priv fn quiet_command(root: str, name: str, look: bool) -> std.sys.Command needs { std.sys.Env } {
+    let args: Vec<str> = ["fetch","--no-recurse-submodules","--no-auto-maintenance","--no-prune","--no-write-fetch-head"]
+    if look { args.push("--dry-run") }
+    args.push(name.clone())
+    let cmd = command(root,args,.None)
+    let next: Vec<str> = []
+    for arg in cmd.args {
+        if arg == "--literal-pathspecs" {
+            for extra in ["-c","credential.interactive=false","-c","core.hooksPath=${if std.os.target_os() == 2 { "NUL" } else { "/dev/null" }}"] { next.push(extra.clone()) }
+        }
+        next.push(arg.clone())
+    }
+    cmd.args = move next
+    cmd.timeout_ns = if look { 60_000_000_000 } else { 20_000_000_000 }
+    cmd
+}
+
+// Git runs in the C locale here, so these phrases are stable. The text is
+// only classified. It can hold an address and never reaches the window.
+priv fn refused(text: str) -> bool {
+    for phrase in ["Authentication failed","could not read Username","could not read Password","terminal prompts disabled","Permission denied","Host key verification failed","returned error: 401","returned error: 403","Repository not found"] {
+        if text.contains(phrase) { return true }
+    }
+    false
+}
+
+pub fn fetch_quietly(root: str) -> lizard.core.Arrival needs { std.sys.Env,std.sys.Process,std.sys.Fs,Interest } fails { Problem } {
+    let result = lizard.core.Arrival { root: root.clone() }
+    let (common,_) = locations(root)?
+    check_idle(root)?
+    let guard = acquire(common)?
+    defer (move guard).release()
+    for name in run(root,["remote"])?.lines() {
+        if name == "" { continue }
+        if (try transport_destination(root,name,false)).is_err() { continue }
+        // Looking first downloads the objects and touches no ref, so it can
+        // stop at any moment. Refs then move in one short step that is not
+        // interrupted, so no lock file stays behind.
+        let found = try {
+            let bytes = collect(quiet_command(root,name,true),"Background fetch","",false,true,false)?
+            std.bytes.Bytes.into_str_lossy(move bytes)
+        } catch {
+            Problem { message } => {
+                if !Interest.current() { fail Problem { message: "Cancelled" } }
+                if refused(message) { result.refused = true } else { result.failed = true }
+                continue
+            }
+        }
+        if found.trim() == "" { continue }
+        if !Interest.current() { fail Problem { message: "Cancelled" } }
+        provide { Always } {
+            if (try collect(quiet_command(root,name,false),"Background fetch","",false,true,false)).is_ok() { result.changed = true }
+            else { result.failed = true }
+        }
+    }
+    result
+}

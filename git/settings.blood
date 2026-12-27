@@ -1,0 +1,66 @@
+namespace lizard.git
+
+// Only read an explicit allowlist of non-secret local config, never the
+// whole file. Submodule IDs come from the index without entering checkouts,
+// interpreting .gitmodules URLs or contacting a remote.
+pub fn repository_settings(root: str) -> lizard.core.RepositorySettings needs { std.sys.Env, std.sys.Process, Interest, std.sys.Fs } fails { Problem } {
+    let info = lizard.core.RepositorySettings {}
+    let (common,_) = locations(root)?
+    info.hooks = hook_inventory(root,common) ?? lizard.core.HookInventory { location: "Hook settings unavailable",note: "Unable to inspect local configuration." }
+    if (try std.sys.Fs.lstat(std.path.join(common,"lfs/objects"))) is .Ok(st) && st.kind == .Dir { info.lfs = true }
+    for key in ["user.name","user.email","commit.gpgsign","gpg.format","user.signingkey","pull.rebase","push.default"] {
+        let value = line(root,["config","--local","--no-includes","--get",key.clone()]) ?? ""
+        if value == "" { continue }
+        info.options.push(lizard.core.Setting { key: key.clone(), value: if key == "user.signingkey" { "Configured" } else { lizard.core.display(value) } })
+    }
+    for row in run(root,["ls-files","--stage","-z"])?.split("\x00") {
+        if !row.starts_with("160000 ") { continue }
+        let tab = row.find("\t") ?? continue
+        let fields = row[0..tab].clone().split(" ")
+        if fields.len() != 3 || fields[2] != "0" || !valid_oid(fields[1]) { continue }
+        info.count += 1
+        if info.modules.len() < 100 {
+            info.modules.push(lizard.core.Setting { key: row[tab+1..row.len()].clone(), value: lizard.core.short(fields[1]) })
+        }
+    }
+    info
+}
+
+// One named local key per review. This cannot select an include file,
+// rewrite a remote URL, set a helper, or read the value of a signing key.
+priv fn configure(root: str, key: lizard.core.ConfigKey, value: str) -> Invocation needs { std.sys.Env, std.sys.Process, Interest, std.sys.Fs } fails { Problem } {
+    if !key.valid(value) { fail Problem { message: "Expected ${key.hint()}." } }
+    let (common,_) = locations(root)?
+    regular_or_missing(std.path.join(common,"config"))?
+    let name = key.key()
+    if key==.Production || key==.Development {
+        let _ = run(root,["check-ref-format","refs/heads/$value"])?
+        if resolve_ref(root,"refs/heads/$value")?=="" { fail Problem { message:"Select an existing local branch first." } }
+        let other = if key==.Production { "gitflow.branch.develop" } else { "gitflow.branch.master" }
+        if (line(root,["config","--local","--no-includes","--get",other.clone()]) ?? "")==value {
+            fail Problem { message:"Production and development must be different branches." }
+        }
+    }
+    if key is .Prefix(k) {
+        let _ = run(root,["check-ref-format","refs/heads/${value}topic"])?
+        for kind in [lizard.core.FlowKind.Feature,.Release,.Hotfix] {
+            if kind==k { continue }
+            let other = lizard.core.ConfigKey.Prefix(kind)
+            let configured = line(root,["config","--local","--no-includes","--get",other.key()]) ?? "${std.text.lower(kind.title())}/"
+            if value==configured { fail Problem { message:"Each Gitflow branch type needs a distinct prefix." } }
+        }
+    }
+    let raw = invoke(root,["config","--local","--no-includes","--null","--get-all",name.clone()],true,"")?
+    let old = if raw=="" { "" } else {
+        let parts = raw.split("\x00")
+        if parts.len()!=2 || parts[0].contains("\n") || parts[0].contains("\r") {
+            fail Problem { message: "This key has multiple values or lines. Review its entries in Git." }
+        }
+        parts[0].clone()
+    }
+    if old==value { fail Problem { message: "This repository already uses that value." } }
+    let prior = if raw=="" { "No local override" } else if old=="" { "Empty value" } else { lizard.core.display(old) }
+    let note = "This repository and its linked worktrees only. Global settings stay unchanged."
+    Invocation { args: ["config","--local","--no-includes",name.clone(),value.clone()],
+        evidence: "${key.title()}   ·   $name\nBefore    $prior\nAfter     $value\n\n$note" }
+}

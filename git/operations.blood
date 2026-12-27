@@ -1,0 +1,282 @@
+namespace lizard.git
+
+priv struct Invocation { module_stamp: str = "", pick: Option<lizard.core.PickResult> = .None, projection: Option<lizard.core.Projection> = .None, args: Vec<str>, evidence: str }
+
+priv fn clean(root: str, ignored: bool) needs { std.sys.Env, std.sys.Process, Interest } fails { Problem } {
+    let args: Vec<str> = ["status", "--porcelain", "-z", "-uall", "--ignore-submodules=none"]
+    if ignored { args.push("--ignored") }
+    if run(root, args)? != "" { fail Problem { message: if ignored { "Worktree contains changes or ignored files." } else { "Commit or stash changes first, including untracked files." } } }
+}
+
+priv fn canonical_new(path: str) needs { std.sys.Fs } fails { Problem } {
+    let parent = std.path.parent(path) ?? ""
+    if parent == "" || (std.sys.Fs.resolve(parent) ?? "") != parent || path.ends_with("/") || path.ends_with("/..") || path.ends_with("/.") ||
+        (try std.sys.Fs.lstat(path)) is .Ok(_) {
+        fail Problem { message: "Use a new absolute path in an existing physical folder." }
+    }
+}
+
+priv fn stash_diff(root: str, id: str, reading: lizard.core.Reading = lizard.core.Reading {}) -> str needs { std.sys.Env, std.sys.Process, Interest } fails { Problem } {
+    if !valid_oid(id) { fail Problem { message: "Choose a stash first." } }
+    let args: Vec<str> = ["diff", "--no-ext-diff", "--no-textconv", "--binary"]
+    for flag in reading.flags(true) { args.push(flag.clone()) }
+    for arg in ["$id^1", id.clone(), "--"] { args.push(arg.clone()) }
+    let text = run(root, args)?
+    if line(root, ["rev-parse", "--revs-only", "--end-of-options", "$id^3"])? != "" {
+        text.push(run(root, ["show", "--root", "--format=", "--no-ext-diff", "--no-textconv", "--binary", "$id^3", "--"])?)
+    }
+    text
+}
+
+priv fn stash_save(root: str, r: lizard.core.Request) -> Invocation needs { std.sys.Env, std.sys.Process, Interest } fails { Problem } {
+    let untracked = if r.options is .Stash { untracked, .. } { untracked } else { true }
+    let keep = r.options is .Stash { keep_index: true, .. }
+    let args: Vec<str> = ["stash","push"]
+    if untracked { args.push("--include-untracked") }
+    if keep { args.push("--keep-index") }
+    args.push("-m")
+    args.push(r.value.clone())
+    let patch = run(root, ["status", "--porcelain=v1", "-uall"])?
+    if patch.trim() == "" { fail Problem { message: "Nothing to stash." } }
+    let summary = ""
+    let stamp = ""
+    let hash_args: Vec<str> = ["hash-object", "--no-filters", "--"]
+    let count: u64 = 0
+    for row in patch.lines() {
+        if row == "" { continue }
+        count += 1
+        if summary.len() < 131072 { summary.push("$row\n") }
+        if count <= 200 && row.len() > 3 {
+            let p = row[3..row.len()].trim()
+            if p != "" && !p.ends_with("/") && !p.contains(" -> ") { hash_args.push(p) }
+        }
+    }
+    if hash_args.len() > 2 {
+        stamp = (try run(root, hash_args)).ok() ?? ""
+    }
+    let header = if count == 1 { "Stash 1 file" } else { "Stash $count files" }
+    Invocation { module_stamp: stamp, args, evidence: "$header\n\n$summary" }
+}
+
+priv fn operation(root: str, branch: str, head: str, r: lizard.core.Request) -> Invocation needs { std.sys.Fs, std.sys.Env, std.sys.Process, Interest } fails { Problem } {
+    let name = r.value
+    let id = r.id
+    let op = r.op
+    if r.cleanup.is_some() && op!=.DeleteBranch { fail Problem { message:"Unexpected Gitflow cleanup." } }
+    if op.hint() != "" && (name == "" || name.starts_with("-") || name.contains("\n") || name.contains("\x00")) {
+        fail Problem { message: "Enter a valid ${op.hint()}." }
+    }
+    if op.selected() && op != .HardReset && (!valid_oid(id) || line(root, ["cat-file", "-t", id.clone()])? != "commit") {
+        fail Problem { message: "Select a commit first." }
+    }
+    if op == .HardReset && (!valid_oid(id) || line(root, ["cat-file", "-t", id.clone()])? != "commit") {
+        fail Problem { message: "Select a commit to reset to." }
+    }
+    if !r.picks.is_empty() && op != .Pick && op != .Revert { fail Problem { message: "Only cherry-pick and revert accept a list of commits." } }
+    if op == .AmendStep { return amend_step(root,head,name)? }
+    if op == .EditTodo { return edit_remaining(root,head,r)? }
+    if r.todo_stamp != "" { fail Problem { message: "Unexpected paused rebase." } }
+    if !r.steps.is_empty() && op != .Rebase { fail Problem { message: "Replay edits require rebase." } }
+    if r.reference != "" {
+        if op == .CreateSwitch && !r.reference.starts_with("refs/heads/") { fail Problem { message: "Choose a local base branch." } }
+        if op != .Rebase && op != .Merge && op != .FastForward && op != .CreateSwitch { fail Problem { message: "Unexpected integration branch." } }
+        check_tip(root,r.reference,id)?
+    }
+    if op.is_module() { return module_operation(root,r)? }
+    if op is .Lfs(kind) { return lfs_operation(root,head,kind,r)? }
+    if op.is_hook() { return hook_change(root,r)? }
+    if op is .Rules(kind) { return rules_operation(root,kind,r)? }
+    if op is .Configure(key) { return configure(root,key,name)? }
+    if op == .Bisect || op.marker() == "BISECT_START" { return bisect(root, head, r)? }
+    if (op == .Merge || op == .Rebase) && name != "" {
+        let tips = exchange(root, name)?
+        if tips.tip != id || (r.sync is .Some(route) && route != tips.route) { fail Problem { message: "The tracking branch changed. Reopen Sync." } }
+    }
+    if op.rewrites() { return rewrite(root, branch, head, r, false)? }
+    if op.network() { return transport(root, branch, head, r)? }
+    if op.resolving() || op.marker() != "" { return resolution(root, r)? }
+    if head == "" { fail Problem { message: "Make a first commit before this operation." } }
+    if op is .Maintenance(kind) {
+        let args: Vec<str> = match kind {
+            .Gc => ["gc", "--auto"]
+            .Fsck => ["fsck", "--full"]
+            .PruneRemotes => ["remote", "prune", if name == "" { "origin" } else { name.clone() }]
+            .PruneWorktrees => ["worktree", "prune"]
+            .CommitGraph => ["commit-graph", "write", "--reachable"]
+        }
+        return Invocation { args, evidence: "Run repository maintenance: ${kind.title()}" }
+    }
+    if op == .DiscardFile {
+        if name == "" || name.starts_with("/") || name.contains("\n") || name.contains("\r") || name.contains("\\") {
+            fail Problem { message: "Choose a valid repository path." }
+        }
+        for piece in name.split("/") { if piece == "" || piece == "." || piece == ".." || piece == ".git" { fail Problem { message: "Refusing unsafe path." } } }
+        let full = std.path.join(root, name)
+        regular_or_missing(full)?
+        let st = run(root, ["status", "--porcelain=v1", "-z", "-uall", "--", name.clone()])?
+        if st.starts_with("?? ") {
+            return Invocation { args: ["clean", "-f", "--", name.clone()], evidence: "Delete untracked file $name\nThis cannot be undone." }
+        }
+        return Invocation { args: ["restore", "--worktree", "--", name.clone()], evidence: "Discard unstaged edits in $name\nThis cannot be undone." }
+    }
+    if op == .DiscardAll {
+        let st = run(root, ["status", "--porcelain=v1", "-uall"])?
+        if st.trim() == "" { fail Problem { message: "No changes to discard." } }
+        let count = st.lines().len()
+        let untracked = r.options is .Stash { untracked: true, .. }
+        let label = if untracked { "Discard all $count tracked and untracked changes" } else { "Discard all tracked unstaged changes ($count entries)" }
+        return Invocation { args: if untracked { ["clean", "-fd"] } else { ["checkout", "--", "."] }, evidence: "$label\nThis cannot be undone." }
+    }
+    if op == .Uncommit {
+        if branch == "" || head == "" { fail Problem { message: "Check out a local branch with commits first." } }
+        if line(root, ["rev-parse", "--revs-only", "--end-of-options", "HEAD~1"])? == "" {
+            fail Problem { message: "The initial commit cannot be uncommitted." }
+        }
+        let subject = line(root, ["log", "-1", "--format=%s", "HEAD"])?
+        return Invocation { args: ["reset", "--soft", "HEAD~1"], evidence: "Uncommit HEAD ($subject)\nChanges stay staged for editing or splitting." }
+    }
+    if op == .HardReset {
+        if branch == "" { fail Problem { message: "Check out a local branch first." } }
+        return Invocation { args: ["reset", "--hard", id.clone()], evidence: "Hard reset $branch to $id\nPrevious HEAD is pinned under refs/lizard/safety/.\n${delta(root, head, id)?}" }
+    }
+    if op == .PruneWorktrees {
+        return Invocation { args: ["worktree", "prune", "-v"], evidence: "Remove stale worktree metadata." }
+    }
+    if op == .RestoreDroppedStash {
+        if !valid_oid(id) { fail Problem { message: "Invalid stash object ID." } }
+        let msg = if name == "" { "Restored stash" } else { name.clone() }
+        return Invocation { args: ["stash", "store", "-m", msg.clone(), id.clone()], evidence: "Restore stash $id ($msg) to refs/stash." }
+    }
+    if op == .SwitchRemote {
+        let slash = name.find("/") ?? name.len()
+        if slash == 0 || slash + 1 >= name.len() { fail Problem { message: "Choose a remote branch such as origin/feature." } }
+        let remote_name = name[0..slash].clone()
+        let local_name = name[slash+1..name.len()].clone()
+        if local_name.starts_with("-") || local_name == "HEAD" { fail Problem { message: "Choose a named remote branch." } }
+        let _ = run(root, ["check-ref-format", "refs/heads/$local_name"])?
+        let tracking = "refs/remotes/$remote_name/$local_name"
+        let oid = line(root, ["rev-parse", "--revs-only", "--end-of-options", tracking.clone()])?
+        if !valid_oid(oid) { fail Problem { message: "Fetch first to inspect $tracking." } }
+        let existing = resolve_ref(root, "refs/heads/$local_name")?
+        if existing != "" {
+            return Invocation { args: ["switch", "--no-overwrite-ignore", "--no-guess", "--", local_name.clone()], evidence: "Switch to existing local branch $local_name ($existing)." }
+        }
+        return Invocation { args: ["switch", "--no-overwrite-ignore", "-c", local_name.clone(), "--track", tracking.clone()], evidence: "Create and switch to $local_name tracking $tracking at $oid." }
+    }
+    if op == .SetAsideSwitch {
+        let value = resolve_ref(root, "refs/heads/$name")?
+        if !valid_oid(value) { fail Problem { message: "No such local branch." } }
+        return Invocation { args: ["switch", "--no-overwrite-ignore", "--no-guess", "--", name.clone()], evidence: "Set aside local edits in a tagged stash and switch to $name ($value)." }
+    }
+    if op == .StashBranch {
+        if name == "" || name.starts_with("-") { fail Problem { message: "Choose a valid new branch name." } }
+        let _ = run(root, ["check-ref-format", "refs/heads/$name"])?
+        let ids = run(root, ["stash", "list", "--format=%H"])?.lines()
+        for i in 0..ids.len() {
+            if ids[i] == id {
+                return Invocation { args: ["stash", "branch", name.clone(), "stash@{$i}"], evidence: "Create branch $name from stash@{$i} ($id)." }
+            }
+        }
+        fail Problem { message: "The selected stash is no longer available." }
+    }
+    if op == .ForceDeleteBranch {
+        let reference = "refs/heads/$name"
+        let value = resolve_ref(root, reference)?
+        if !valid_oid(value) { fail Problem { message: "No such local branch." } }
+        if name == branch { fail Problem { message: "Switch off $name before deleting it." } }
+        for field in run(root, ["worktree", "list", "--porcelain", "-z"])?.split("\x00") {
+            if field == "branch $reference" { fail Problem { message: "The branch is checked out in another worktree." } }
+        }
+        return Invocation { args: ["branch", "-D", "--", name.clone()], evidence: "Force delete unmerged branch $name\nTip $value will be pinned under refs/lizard/safety/." }
+    }
+    match op {
+        .Switch | .Rename | .DeleteBranch | .DeleteTag | .CreateSwitch => {
+            let prefix = if op == .DeleteTag { "refs/tags" } else { "refs/heads" }
+            let reference = "$prefix/$name"
+            let value = resolve_ref(root, reference)?
+            if name == "HEAD" || name == branch && op != .DeleteTag { fail Problem { message: "Choose another name." } }
+            if op == .Rename || op == .CreateSwitch {
+                if value != "" { fail Problem { message: "This name already exists." } }
+                if op == .Rename {
+                    if branch == "" { fail Problem { message: "Select a local branch first." } }
+                    return Invocation { args: ["branch", "-m", "--", name.clone()], evidence: "Rename $branch to $name\n$head\nTracking settings follow the branch." }
+                }
+                return Invocation { args: ["switch", "--no-overwrite-ignore", "-c", name.clone(), id.clone()], evidence: delta(root, head, id)? }
+            }
+            if !valid_oid(value) { fail Problem { message: "No such local reference." } }
+            if op == .Switch {
+                if r.id != "" && r.id != value { fail Problem { message: "The branch moved. Choose it again." } }
+                return Invocation { args: ["switch", "--no-overwrite-ignore", "--no-guess", "--", name.clone()], evidence: delta(root, head, value)? }
+            }
+            let proof = ""
+            if op == .DeleteBranch {
+                if r.cleanup is .Some(destinations) {
+                    if id != value || destinations.development=="" || (branch!=destinations.production && branch!=destinations.development) {
+                        fail Problem { message:"The topic or destination changed. Reopen Gitflow." }
+                    }
+                    for target in [destinations.development.clone(),destinations.production.clone()] {
+                        if target=="" { continue }
+                        if target==name || !lizard.core.flow_name(target) { fail Problem { message:"Choose a different destination." } }
+                        let tip = resolve_ref(root,"refs/heads/$target")?
+                        if !valid_oid(tip) || (try run(root,["merge-base","--is-ancestor",value.clone(),tip.clone()])).is_err() {
+                            fail Problem { message:"The topic must be merged into $target before cleanup." }
+                        }
+                        proof.push("\nMerged into $target at $tip")
+                    }
+                }
+                let _ = run(root, ["merge-base", "--is-ancestor", value.clone(), head.clone()])?
+                for field in run(root, ["worktree", "list", "--porcelain", "-z"])?.split("\x00") {
+                    if field == "branch $reference" { fail Problem { message: "The branch is checked out in another worktree." } }
+                }
+            }
+            let args: Vec<str> = if op == .DeleteBranch { ["branch", "-d", "--", name.clone()] } else { ["update-ref", "--no-deref", "-d", reference.clone(), value.clone()] }
+            Invocation { args, evidence: "Remove $reference\n$value\nThis only removes the local name.$proof" }
+        }
+        .ReplayStack | .RollbackStack => {
+            let (group,_) = plan_series(root,r,false)?
+            series_preview(group)
+        }
+        .Land | .Restack => stack_operation(root, branch, head, r)?
+        .Agent | .Link => {
+            canonical_new(name)?
+            if name.starts_with("$root/") { fail Problem { message: "Create linked checkouts outside this working directory." } }
+            if op == .Agent {
+                let parts = name.replace("\\", "/").split("/")
+                let topic = "agent/${parts[parts.len()-1]}"
+                if resolve_ref(root, "refs/heads/$topic")? != "" { fail Problem { message: "Agent branch already exists." } }
+                return Invocation { args: ["worktree", "add", "-b", topic.clone(), "--", name.clone(), id.clone()], evidence: "Create $name\nBranch $topic from $id\nNo external service is contacted." }
+            }
+            Invocation { args: ["worktree", "add", "--detach", "--", name.clone(), id.clone()], evidence: "Create $name\nDetached at $id" }
+        }
+        .Unlink => {
+            let (common, _) = locations(root)?
+            if name == root || (std.sys.Fs.resolve(name) ?? "") != name || line(name, ["rev-parse", "--show-toplevel"])? != name {
+                fail Problem { message: "Select a different linked checkout by physical path." }
+            }
+            let (shared, dir) = locations(name)?
+            if common != shared || dir == shared { fail Problem { message: "Only linked checkouts in this repository can be removed." } }
+            clean(name, true)?
+            let (b, tip) = identity(name)?
+            if b == "" { let _ = run(root, ["merge-base", "--is-ancestor", tip.clone(), head.clone()])? }
+            Invocation { args: ["worktree", "remove", "--", name.clone()], evidence: "Remove directory $name\n$b   $tip\nNo changed or ignored files." }
+        }
+        .Save => stash_save(root, r)?
+        .ApplyStash | .Pop | .Drop => {
+            let ids = run(root, ["stash", "list", "--format=%H"])?.lines()
+            let action = if op == .Pop { "pop" } else if op == .Drop { "drop" } else { "apply" }
+            for i in 0..ids.len() {
+                if ids[i] == id {
+                    let args: Vec<str> = ["stash", action, "stash@{$i}"]
+                    return Invocation { args, evidence: "Stash $id\n${stash_diff(root, id)?}" }
+                }
+            }
+            fail Problem { message: "The selected stash is no longer available." }
+        }
+        _ => integration(root, branch, head, r)?
+    }
+}
+
+priv fn delta(root: str, base: str, tip: str) -> str needs { std.sys.Env, std.sys.Process, Interest } fails { Problem } {
+    let patch = run(root, ["diff", "--no-ext-diff", "--no-textconv", "--binary", base.clone(), tip.clone(), "--"])?
+    "From $base\nTo $tip\n$patch"
+}

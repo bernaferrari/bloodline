@@ -1,0 +1,105 @@
+namespace lizard
+
+priv fn browse_sheet(a: App, mut v: ui.View<Msg>, w: f32) {
+    let r = a.refs
+    v.key(.Down,ui.Mods {},.Step(true))
+    v.key(.Up,ui.Mods {},.Step(false))
+    v.key(.PageDown,ui.Mods {},.Browse(.Jump(.Next)))
+    v.key(.PageUp,ui.Mods {},.Browse(.Jump(.Prior)))
+    if !r.rows.is_empty() { v.key(.Enter,ui.Mods {},.Browse(.Show)) }
+    sheet_head(a,mut v,if r.log { "Where HEAD has been" } else { "Tags" }) { mut v =>
+        toggle(mut v,"tags",a.translate("Tags"),.Browse(.Open(false)),!r.log)
+        toggle(mut v,"log",a.translate("Reflog"),.Browse(.Open(true)),r.log)
+    }
+    v.row("find",ui.Box { h: .Fixed(50.0),align: .Center,pad: ui.Insets.xy(16.0,0.0) }) { mut v =>
+        search_box(mut v,"text",a.translate(if r.log { "Search events, branches or IDs" } else { "Find a tag" }),r.filter,false) { move text => .Browse(.Filter(move text)) }
+    }
+    rule(mut v,"find-line",false)
+    let left = std.f32.round(w*0.46)
+    v.row("panes",ui.Box { h: .Fixed(r.room) }) { mut v =>
+        browse_list(a,mut v,left)
+        rule(mut v,"seam",true)
+        browse_detail(a,mut v,w-left-1.0)
+    }
+    let more = r.entries.len() >= lizard.core.BROWSE_LIMIT
+    sheet_foot(a,mut v,w,if !r.loaded { "Loading…" } else if more { "Showing the newest 2,000." } else { "↑ ↓   Choose      ↵   Open      Esc   Close" })
+}
+
+priv fn browse_list(a: App, mut v: ui.View<Msg>, w: f32) {
+    let r = a.refs
+    if r.rows.is_empty() {
+        v.col("none",ui.Box { w: .Fixed(w),h: .Fill,align: .Center,justify: .Center }) { mut v =>
+            if r.loaded { txt(mut v,"text",a.translate(if r.filter != "" { "No matches" } else if r.log { "HEAD has not moved yet" } else { "No tags yet" }),13.0,SOFT) }
+        }
+        return
+    }
+    let at = visible(r.rows.len(),r.offset,r.room,BROWSE_H)
+    let travel = Travel { list: .Browse,offset: r.offset,max: r.rows.len().to_f32()*BROWSE_H-r.room }
+    v.list("rows",ui.Box { w: .Fixed(w),h: .Fill,style: surface(mut v,BG) },at) { mut v =>
+        for i in at.first..at.end {
+            let e = r.entries[r.rows[i]]
+            let on = i == r.cursor
+            v.row_ix(i,ui.Box { h: .Fixed(BROWSE_H),align: .Center,gap: 9.0,pad: ui.Insets.xy(14.0,0.0),style: clickable(mut v,on,0.0) }) { mut v =>
+                v.on_click(.Browse(.Pick(i)))
+                icon(mut v,"kind",if r.log { log_symbol(e.term) } else if e.annotated { "tag.fill" } else { "tag" },12.0,if on { ACCENT } else { DIM })
+                v.col("words",ui.Box { w: .Fill,gap: 2.0 }) { mut v =>
+                    v.row("top",ui.Box { gap: 7.0,align: .Center }) { mut v =>
+                        txt(mut v,"name",fit(mut v,if r.log { a.translate(e.name) } else { e.name.clone() },w-150.0,13.0,ui.FACE_MEDIUM),13.0,INK)
+                        v.space()
+                        txt(mut v,"date",if r.log { e.date.clone() } else { lizard.core.short_date(e.date,a.repo.year,a.workspace.preferences.portuguese) },11.5,DIM)
+                    }
+                    txt(mut v,"title",fit(mut v,if r.log { e.note } else { e.title },w-60.0,11.5,ui.FACE_MEDIUM),11.5,DIM)
+                }
+            }
+            v.on_input() { move e => scrolled(travel,e) }
+            v.describe(if on { ui.SELECTED } else { 0u8 },if r.log { "${a.translate(e.name)}, ${e.note}, ${e.date}" } else { "${e.name}, ${e.title}, ${e.date}" })
+        }
+    }
+    v.on_input() { move e => scrolled(travel,e) }
+}
+
+priv fn log_symbol(term: str) -> str {
+    match term { "checkout" => "arrow.left.arrow.right", "reset" | "branch" => "arrow.uturn.backward", "merge" | "pull" => "arrow.triangle.merge", "rebase" => "arrow.triangle.branch",
+        "cherry-pick" => "doc.on.doc", "clone" => "arrow.down.circle", "revert" => "arrow.uturn.left", _ => "circle.inset.filled" }
+}
+
+priv fn browse_detail(a: App, mut v: ui.View<Msg>, w: f32) {
+    let r = a.refs
+    let .Some(e) = a.browsed() else { v.space(); return }
+    let writable = !a.read_only && a.repo.session == ""
+    v.col("detail",ui.Box { w: .Fixed(w),h: .Fill,gap: 10.0,pad: ui.Insets.all(18.0) }) { mut v =>
+        v.text("name",fit(mut v,if r.log { a.translate(e.name) } else { e.name.clone() },w-40.0,17.0,ui.FACE_SEMIBOLD),font(mut v,17.0,INK,ui.FACE_SEMIBOLD))
+        v.describe_heading()
+        v.row("facts",ui.Box { h: .Fixed(20.0),align: .Center,gap: 10.0 }) { mut v =>
+            mono(mut v,"id",lizard.core.short(e.id),12.0,ACCENT)
+            if e.before != "" { txt(mut v,"from","←",12.0,DIM); mono(mut v,"before",lizard.core.short(e.before),12.0,SOFT) }
+            txt(mut v,"date",e.date,12.0,DIM)
+            if e.who != "" { txt(mut v,"who",fit(mut v,e.who,w-260.0,12.0,ui.FACE_MEDIUM),12.0,SOFT) }
+            if r.log && e.term != "" { mono(mut v,"term",e.term,11.5,DIM) }
+        }
+        v.scroll("message",ui.Box { h: .Fill,gap: 8.0 }) { mut v =>
+            if e.title != "" { v.text_box("title",lizard.core.display(e.title),.Fill,.Hug,font(mut v,13.0,INK,ui.FACE_MEDIUM)) }
+            if e.note != "" && e.note != e.title { v.text_box("note",plain_lines(e.note,20000),.Fill,.Hug,font(mut v,12.5,SOFT,ui.FACE_REGULAR)) }
+            if !e.commit { txt(mut v,"object",a.translate("This tag does not point to a commit."),12.5,GOLD) }
+        }
+        if r.log && writable {
+            v.row("rescue",ui.Box { h: .Fixed(34.0),align: .Center,gap: 8.0 }) { mut v =>
+                input(mut v,"branch","recovered-${lizard.core.short(e.id)}",r.name,BG) { move text => .Browse(.Name(move text)) }
+                button(mut v,"create",a.translate("Create branch"),.Browse(.Branch),false)
+            }
+        }
+        v.row("actions",ui.Box { h: .Fixed(32.0),align: .Center,gap: 6.0 }) { mut v =>
+            if e.commit { button(mut v,"show",a.translate("Show commit"),.Browse(.Show),true) }
+            if e.commit && r.log && e.before != "" { quiet(mut v,"past",a.translate("Changes"),.Browse(.Compare(true))) }
+            if e.commit && !r.log && r.rows[r.cursor]+1 < r.entries.len() { quiet(mut v,"past",a.translate("Since previous tag"),.Browse(.Compare(true))) }
+            if e.commit { quiet(mut v,"now",a.translate("Compare to HEAD"),.Browse(.Compare(false))) }
+        }
+        v.row("rest",ui.Box { h: .Fixed(28.0),align: .Center,gap: 6.0 }) { mut v =>
+            quiet(mut v,"copy",a.translate(if r.log { "Copy ID" } else { "Copy name" }),.Browse(.Copy))
+            if !r.log && writable {
+                if !a.repo.remotes.is_empty() { quiet(mut v,"publish",a.translate("Publish…"),.Browse(.Tag(.PublishTag))) }
+                quiet(mut v,"delete",a.translate("Delete…"),.Browse(.Tag(.DeleteTag)))
+            }
+        }
+    }
+}

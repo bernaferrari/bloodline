@@ -1,0 +1,48 @@
+namespace lizard.core
+
+// How a diff is read, never what Git will write. Staging still sends Git's
+// own bytes, so ignoring whitespace turns partial staging off.
+pub const WHOLE_FILE: u64 = 99999
+@derive(Copy, Eq) pub struct Reading { ignore_space: bool = false, context: u64 = 3 }
+
+pub fn Reading.flags(r: Reading, whole_tree: bool) -> Vec<str> {
+    let flags: Vec<str> = ["--unified=${r.context}"]
+    if r.ignore_space { flags.push("--ignore-all-space") }
+    // One selected file has no second path to pair with.
+    flags.push(if whole_tree { "--find-renames" } else { "--no-renames" })
+    flags
+}
+
+pub fn Preferences.reading(p: Preferences) -> Reading {
+    let known = p.context == 10 || p.context == WHOLE_FILE
+    Reading { ignore_space: p.ignore_space, context: if known { p.context } else { 3 } }
+}
+
+// The code of one line as it is shown: no sign, tabs widened.
+pub fn Line.code(line: Line) -> str {
+    let signed = line.text != "" && (line.tone == .Added || line.tone == .Removed || (line.tone == .Code && line.old+line.new > 0))
+    (if signed { line.text[1..line.text.len()].clone() } else { line.text.clone() }).replace("\t","    ")
+}
+
+// The changed part of an edited line. Lines that share almost nothing are
+// better read whole, so they carry no mark.
+pub fn Patch.changed(p: Patch, i: u64) -> Option<DiffSpan> {
+    if i >= p.mates.len() || p.mates[i] >= p.lines.len() { return .None }
+    let other = p.mates[i]
+    let mine = p.lines[i].code()
+    let (span,_) = intraline(mine,p.lines[other].code())
+    let size = span.end-span.start
+    if size == 0 || size*10 > mine.len()*8 { .None } else { .Some(span) }
+}
+
+test "an edited line marks only its changed part in tabs, runs and unpaired lines" {
+    let p = patch("@@ -1,3 +1,2 @@\n-\tlet timeout = 1500\n-gone entirely\n+\tlet timeout = 3000\n same\n+new\n",false)
+    assert p.changed(1) is .Some(old) && p.lines[1].code()[old.start..old.end] == "15"
+    assert p.changed(3) is .Some(new) && p.lines[3].code()[new.start..new.end] == "30"
+    assert p.changed(2).is_none() && p.changed(4).is_none() && p.changed(5).is_none()
+}
+
+test "unknown saved context falls back to three lines" {
+    assert Preferences { context: 7 }.reading().context == 3
+    assert Preferences { context: 10,ignore_space: true }.reading().flags(true) == ["--unified=10","--ignore-all-space","--find-renames"]
+}

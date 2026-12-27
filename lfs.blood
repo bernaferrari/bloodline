@@ -1,0 +1,88 @@
+namespace lizard
+
+@derive(Eq) pub enum LfsAction { Sync, Remote(u64), Path(str), Review(lizard.core.LfsCommand), Unlock(u64), Refresh, Query(str), Unavailable, Select(u64), Copy, Export }
+
+pub struct LfsPanel {
+    sync: bool = false, remote: str = "", path: str = "", report: Option<lizard.core.LfsReport> = .None
+    inventory: Option<lizard.core.LfsInventory> = .None, query: str = "", unavailable: bool = false
+    visible: Vec<u64> = [], offset: i64 = 0, selected: Option<u64> = .None, picking: bool = false
+}
+
+pub fn LfsPanel.filter(mut panel: LfsPanel) {
+    panel.offset = 0
+    panel.visible = []
+    let .Some(inv) = panel.inventory else { return }
+    let key = std.text.lower(panel.query.trim())
+    for i in 0..inv.items.len() {
+        let item = inv.items[i]
+        if panel.unavailable && item.state==.Cached { continue }
+        if key=="" || item.oid.contains(key) || std.text.lower(lizard.core.display(item.path)).contains(key) { panel.visible.push(i) }
+    }
+}
+
+priv fn App.exportable(a: App) -> bool {
+    if a.read_only || a.locked || a.form!=.Settings { return false }
+    let .Some(inv) = a.lfs.inventory else { return false }
+    let .Some(i) = a.lfs.selected else { return false }
+    inv.root==a.repo.root && i<inv.items.len() && inv.items[i].state==.Cached && inv.items[i].size<=lizard.core.LFS_EXPORT_LIMIT
+}
+
+pub fn App.lfs_action(mut a: App,move action: LfsAction) {
+    if a.form!=.Settings || a.config.is_none() { return }
+    match move action {
+        .Sync => if a.lfs.inventory is .Some(inv) && !a.read_only {
+            a.lfs.sync = true
+            if !inv.remotes.contains(a.lfs.remote) && !inv.remotes.is_empty() {
+                a.lfs.remote = if inv.remotes.contains("origin") { "origin" } else { inv.remotes[0].clone() }
+            }
+            if a.lfs.selected is .Some(i) && i<inv.items.len() { a.lfs.path = inv.items[i].path.clone() }
+        }
+        .Remote(i) => if a.lfs.sync && a.lfs.inventory is .Some(inv) && i<inv.remotes.len() {
+            a.lfs.remote = inv.remotes[i].clone()
+            a.lfs.report = .None
+        }
+        .Path(path) => if a.lfs.sync { a.lfs.path = move path }
+        .Review(kind) => if kind!=.Unlock { a.prepare_lfs(kind,0) }
+        .Unlock(i) => a.prepare_lfs(.Unlock,i)
+        .Refresh => a.queue(.Lfs(a.repo.root.clone()))
+        .Query(text) => { a.lfs.query = move text; a.lfs.filter() }
+        .Unavailable => { a.lfs.unavailable = !a.lfs.unavailable; a.lfs.filter() }
+        .Select(i) => if a.lfs.inventory is .Some(inv) && i<inv.items.len() && a.lfs.visible.contains(i) { a.lfs.selected = .Some(i) }
+        .Copy => if a.lfs.inventory is .Some(inv) && a.lfs.selected is .Some(i) && i<inv.items.len() { a.copy = inv.items[i].oid.clone() }
+        .Export => if a.exportable() { a.lfs.picking = true }
+    }
+}
+
+pub fn App.choose_lfs_export(mut a: App) needs { ui.desktop.Host } {
+    if !a.exportable() { return }
+    let .Some(inv) = a.lfs.inventory else { return }
+    let .Some(i) = a.lfs.selected else { return }
+    let item = inv.items[i]
+    let options = ui.desktop.SaveFileOptions { title: .Some("Save a verified copy outside the checkout"),prompt: .Some("Export"),default_name: .Some("lfs-${item.oid[0..12]}.bin") }
+    let path = ui.desktop.save_file(options) ?? { a.error = "Save dialog unavailable."; return }
+    if path is .Some(destination) {
+        let request = lizard.git.LfsExport { root: inv.root.clone(),common: inv.common.clone(),dir: inv.dir.clone(),item: item.clone(),destination: destination.clone() }
+        a.writing = true
+        a.queue(.ExportLfs(move request))
+    }
+}
+
+priv fn App.prepare_lfs(mut a: App,kind: lizard.core.LfsCommand,index: u64) {
+    if a.read_only || !a.lfs.sync || a.form!=.Settings || a.repo.session!="" { return }
+    let .Some(inv) = a.lfs.inventory else { return }
+    if !inv.client || !inv.remotes.contains(a.lfs.remote) || inv.root!=a.repo.root { return }
+    let proof = lizard.core.LfsEvidence {}
+    if kind==.Lock { proof.lock.path = a.lfs.path.clone() }
+    if kind==.Unlock || kind==.Prune {
+        let .Some(report) = a.lfs.report else { return }
+        if report.remote!=a.lfs.remote { return }
+        if kind==.Unlock {
+            if report.kind!=.Locks || index>=report.locks.len() { return }
+            proof.lock = report.locks[index].clone()
+        } else {
+            if report.kind!=.InspectPrune || report.objects.is_empty() { return }
+            proof.objects = report.objects.clone()
+        }
+    }
+    a.prepare(.Run(lizard.core.Request { op:.Lfs(kind),value:a.lfs.remote.clone(),lfs:move proof }))
+}

@@ -1,0 +1,219 @@
+namespace lizard
+
+// The workspace is always the same node. An overlay is drawn beside it, so
+// opening one never costs the panes their hover, focus or motion.
+pub fn draw(a: App, mut v: ui.View<Msg>) {
+    let over = a.menu.is_some() || (a.form == .Palette && a.plan.is_none()) || a.picker.open || a.code.open || a.sheet != .None || a.identity_prompt.is_some() || a.modal()
+    if !over { bindings(a,mut v) }
+    v.stack("root",ui.Box.fill()) { mut v =>
+        workspace_view(a,mut v)
+        if a.menu is .Some(menu) { context_menu_overlay(a,menu,mut v) }
+        else if a.form == .Palette && a.plan.is_none() { floating_palette(a,mut v) }
+        else if a.picker.open { branch_dialog(a,mut v) }
+        else if a.code.open { code_dialog(a,mut v) }
+        else if a.sheet != .None { sheet_view(a,mut v) }
+        else if a.identity_prompt is .Some(prompt) { identity_dialog(prompt,mut v) }
+        else if a.modal() { dialog_view(a,mut v) }
+        if a.has_toast() { toast(a,mut v) }
+    }
+    apply_theme(a,mut v)
+}
+
+priv fn floating_palette(a: App, mut v: ui.View<Msg>) {
+    let pw = std.num.min(580.0f32, v.width() - 40.0)
+    let ph = std.num.min(460.0f32, v.height() - 140.0)
+    backdrop(mut v)
+    let veil = v.style(ui.Style { bg: .Some(ui.Color.clear()), overlay: true, blocks_input: true })
+    v.row("palette-overlay", ui.Box { w: .Fill, h: .Fill, align: .Start, justify: .Center, pad: ui.Insets { top: 82.0, specified: true }, style: veil }) { mut v =>
+        v.on_click(.Cancel)
+        let card = v.style(ui.Style { bg: .Some(color(PANEL)), border: .Some(color(LINE)), border_w: 1.0, radius: 14.0, clip_children: true, shadow_blur: 48.0, shadow_dy: 18.0, shadow_alpha: 0.42, fade_enter: true, enter_dy: 8.0, fade_exit: true, transition: .Curve(ui.motion.Spring { duration: 0.18, bounce: 0.0 }) })
+        v.col("palette-card", ui.Box { w: .Fixed(pw), h: .Fixed(ph), style: card }) { mut v =>
+            bindings(a, mut v)
+            palette(a, mut v, pw)
+        }
+    }
+}
+
+priv fn workspace_view(a: App, mut v: ui.View<Msg>) {
+    if a.sky.open && a.sky.focus < a.rows.len() { bloodline(a,mut v); return }
+    let width = v.width()
+    let nav = if !a.sidebar_open { 0.0f32 } else { std.num.clamp(a.sidebar_w, 160.0f32, std.num.min(360.0f32, width * 0.35)) }
+    let middle = if a.page == .History { std.num.max(352.0f32, (width-nav)*a.middle_ratio) } else { std.num.max(310.0f32, (width-nav)*a.middle_ratio*0.86) }
+    v.col("app", ui.Box { h: .Fill, style: surface(mut v, BG) }) { mut v =>
+        bar(a, mut v)
+        tab_bar(a, mut v)
+        rule(mut v, "top", false)
+        if a.repo.root == "" || a.home { welcome(a, mut v) } else {
+            let framed = a.framed()
+            let edge = if framed { FRAME_RIGHT } else { 0.0f32 }
+            // Neighbouring panes overlap by their one-point borders.
+            v.row("body", ui.Box { h: .Fill, gap: if framed { -1.0 } else { 0.0 }, pad: ui.Insets { top: if framed { FRAME_TOP } else { 0.0 }, right: edge }, style: surface(mut v, if framed { NAV } else { BG }) }) { mut v =>
+                if a.form == .Integration {
+                    let side = if width>=1530.0 && !a.studio.editing && a.plan.is_none() { nav } else { 0.0f32 }
+                    if side>0.0 { sidebar(a,mut v,side) }
+                    let room = width-side
+                    if !a.studio.editing && a.plan.is_none() && eligible(a,a.studio.peer) && a.repo.branch != "" {
+                        studio(a,mut v,room)
+                        return
+                    }
+                    let graph = if a.studio.editing && a.plan.is_none() { std.num.clamp(room-920.0,204.0f32,480.0f32) } else { std.num.min(room*0.315,470.0f32) }
+                    if a.studio.editing && a.plan.is_none() && a.studio.todo_stamp=="" && !a.studio.show_now && eligible(a,a.studio.peer) {
+                        draft_history(a,mut v,graph)
+                    } else { live_history(a,mut v,graph) }
+                    rule(mut v,"seam",true)
+                    if a.plan.is_none() { studio(a,mut v,room-graph-1.0); return }
+                    let chart = if !a.wide && width>=1220.0 && a.plan is .Some(p) && p.projection.is_some() { width*0.275 } else { 0.0f32 }
+                    if chart>0.0 { outcomes(a,mut v,chart); rule(mut v,"between",true) }
+                    inspector(a,mut v,room-graph-chart-2.0)
+                    return
+                }
+                if a.plan is .Some(p) && p.pick is .Some(result) && a.form == .Operation && !a.wide {
+                    let panel = std.num.clamp(width*0.35,335.0f32,485.0f32)
+                    pick_history(a,mut v,panel,p,result)
+                    rule(mut v,"pick-divider",true)
+                    inspector(a,mut v,width-panel-1.0)
+                    return
+                }
+                if a.sidebar_open {
+                    sidebar(a, mut v, nav)
+                    v.rect("side-drag", ui.Box { w: .Fixed(4.0), h: .Fill, style: divider(mut v) })
+                    v.on_drag() { e =>
+                        match e.kind {
+                            .Start => .Some(.SidebarDrag(true, 0.0))
+                            .Move | .End => .Some(.SidebarDrag(false, e.dx))
+                            .Cancel => .None
+                        }
+                    }
+                }
+                let room = width-nav-edge-(if a.sidebar_open { 4.0f32 } else { 0.0f32 })
+                if a.overview() { history_table(a,mut v,room); return }
+                if !a.wide {
+                    listing(a, mut v, middle)
+                    v.rect("middle-drag", ui.Box { w: .Fixed(6.0), h: .Fill, style: divider(mut v) })
+                    let at = nav + (if a.sidebar_open { 4.0f32 } else { 0.0f32 })
+                    let span = std.num.max(1.0f32, width - nav)
+                    v.on_drag() { e => if e.kind == .Move || e.kind == .End { .Some(.ResizeMiddle((e.x - at - 3.0) / span)) } else { .None } }
+                }
+                inspector(a, mut v, if a.wide { room } else { room - middle - 6.0 })
+            }
+        }
+        terminal_panel(a,mut v,width)
+        if a.has_footer() { status_bar(a,mut v,width) }
+    }
+}
+
+// Always present, so a message never pushes the workspace around.
+priv fn status_bar(a: App, mut v: ui.View<Msg>, width: f32) {
+    v.row("footer", ui.Box { h: .Fixed(STATUS_H), align: .Center, gap: 8.0, pad: ui.Insets.xy(16.0, 0.0), style: surface(mut v, NAV) }) { mut v =>
+        let label = if a.stopping { "Stopping transport and recording its state…" }
+            else if a.transport { "Contacting remote…    Esc to cancel" } else if a.writing { "Applying reviewed changes…" }
+            else if a.notice != "" && !a.has_toast() { a.notice.clone() } else if a.stale { "This checkout changed outside the window. Refresh to update." } else { "" }
+        if label != "" {
+            txt(mut v, "state", "●", 10.0, if a.writing || a.transport { ACCENT } else if a.stale { GOLD } else { GREEN })
+            txt(mut v, "status", fit(mut v, label, width-420.0, 11.5, ui.FACE_MEDIUM), 11.5, INK)
+            if a.notice != "" && !a.has_toast() { txt(mut v, "dismiss", "Dismiss", 11.5, ACCENT); v.on_click(.Clear) }
+        } else if a.repo.root != "" && !a.home {
+            icon(mut v,"branch","arrow.triangle.branch",11.0,ACCENT)
+            txt(mut v,"name",fit(mut v,if a.repo.branch == "" { "Detached at ${lizard.core.short(a.repo.head)}" } else { a.repo.branch.clone() },220.0,11.5,ui.FACE_MEDIUM),11.5,SOFT)
+            if a.repo.tracking != "" { txt(mut v,"tracking",fit(mut v,a.repo.tracking,160.0,11.5,ui.FACE_MEDIUM),11.5,GREEN) }
+            let n = a.repo.commits.len()
+            txt(mut v,"commits",if a.workspace.preferences.portuguese && n != 1 { "$n${if a.repo.more { "+" } else { "" }} commits" } else if a.repo.more { "$n+ commits" } else if n == 1 { "1 commit" } else { "$n commits" },11.5,DIM)
+        }
+        v.space()
+        if a.repo.root == "" || a.home { return }
+        if a.read_only { txt(mut v,"mode",a.translate("Read only"),11.5,DIM) }
+        let changes = a.repo.changes.len()
+        if changes > 0 && a.page != .Changes {
+            txt(mut v,"pending",if a.workspace.preferences.portuguese { if changes == 1 { "1 alteração local" } else { "$changes alterações locais" } } else if changes == 1 { "1 uncommitted change" } else { "$changes uncommitted changes" },11.5,SOFT)
+            v.on_click(.Go(.Changes))
+        }
+    }
+}
+
+// The palette's field sits inside a search box. Other forms use a plain field.
+priv fn draft_key(a: App) -> ui.Id {
+    if a.form == .Palette {
+        ui.key("root").child("palette-overlay").child("palette-card").child("summary").child("box").child("draft")
+    } else {
+        (if a.modal_form() { dialog_key() } else { ui.key("root").child("app").child("body").child("detail") }).child("summary").child("draft")
+    }
+}
+
+// A sheet that opens on a field puts the caret there.
+priv fn sheet_field(a: App) -> Option<ui.Id> {
+    match a.sheet {
+        .Custom => if a.custom.stage == .Edit { .Some(sheet_key().child("form").child("name")) } else { .None }
+        .Browse => .Some(sheet_key().child("find").child("box").child("text"))
+        .Issues => .Some(sheet_key().child("body").child("add").child("text"))
+        .Assist => if a.assist.stage == .Setup { .Some(sheet_key().child("body").child("address")) } else { .None }
+        .Stats | .None => .None
+    }
+}
+
+pub fn update(mut a: App, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    let before = sheet_field(a)
+    let shell = a.terminal.open
+    let next = route(mut a,move msg,move cmds)
+    if a.terminal.open && !shell { next.focus(terminal_grid()) }
+    let after = sheet_field(a)
+    if after is .Some(id) && before != after { next.focus(id) }
+    move next
+}
+
+priv fn route(mut a: App, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    if a.picker.open {
+        let opener = a.picker_opener()
+        a.act(move msg)
+        if !a.picker.open {
+            cmds.focus(opener)
+            if a.stale && a.form == .Integration && !a.busy { a.queue(.Live(a.repo.root.clone())) }
+        }
+        return move cmds
+    }
+    if msg is .Code(.Open) {
+        a.act(move msg)
+        if a.code.open { cmds.focus(code_field_key()) }
+        return move cmds
+    }
+    if msg is .BranchPicker(.Open) || msg is .BranchPicker(.Flow(_)) {
+        a.act(move msg)
+        if a.picker.open { cmds.focus(branch_field_key()) }
+        return move cmds
+    }
+    if (msg is .MenuChoice(_) || msg is .Prepare) && a.form == .Palette && !a.locked && a.plan.is_none() {
+        a.act(move msg)
+        if a.code.open { cmds.focus(code_field_key()) }
+        else if a.form == .Shortcuts { cmds.focus(shortcut_focus(0)) }
+        else if a.form == .Operation || a.form == .Branch || a.form == .Tag { cmds.focus(draft_key(a)) }
+        else if a.finding { cmds.focus(ui.key("root").child("app").child("body").child("detail").child("find").child("query")) }
+        else if a.find_ref { cmds.focus(ui.key("root").child("app").child("body").child("nav").child("box").child("refquery")) }
+        else if a.filter_open && a.form == .None { cmds.focus(ui.key("root").child("app").child("body").child("listing").child("head").child("search").child("box").child("query")) }
+    } else if (msg is .KeyboardHelp || msg is .ShortcutSection(_)) && !a.locked && a.plan.is_none() {
+        a.act(move msg)
+        if a.form == .Shortcuts { cmds.focus(shortcut_focus(a.shortcut_group)) }
+    } else if (msg is .Compose(_) || msg is .Choose(_)) && !a.locked && a.plan.is_none() {
+        a.act(move msg)
+        cmds.focus(draft_key(a))
+    } else if msg is .ComposeJoin && !a.locked && a.plan.is_none() {
+        a.act(.ComposeJoin)
+        cmds.focus(ui.key("root").child("app").child("body").child("studio").child("sheet").child("modes").child("subject"))
+    } else if msg is .Join(.Verb(i,.Reword)) && !a.locked && a.plan.is_none() {
+        a.act(.Join(.Verb(i,.Reword)))
+        cmds.focus(ui.key("root").child("app").child("body").child("studio").child("sheet").child("steps").index(i).child("message"))
+    } else if msg is .FindRef && !a.locked && a.plan.is_none() {
+        a.act(.FindRef)
+        cmds.focus(ui.key("root").child("app").child("body").child("nav").child("box").child("refquery"))
+    } else if msg is .Files && !a.locked && a.plan.is_none() {
+        a.act(.Files)
+        if a.files { cmds.focus(ui.key("root").child("app").child("body").child("detail").child("filebar").child("query")) }
+    } else if msg is .FindPatch && !a.locked && a.plan.is_none() {
+        a.act(.FindPatch)
+        if !a.find_ref && a.finding { cmds.focus(ui.key("root").child("app").child("body").child("detail").child("find").child("query")) }
+    } else if msg is .Find && !a.locked && a.plan.is_none() {
+        a.wide = false
+        if a.page == .Activity { a.act(.Go(.History)) }
+        a.filter_open = true
+        cmds.focus(ui.key("root").child("app").child("body").child("listing").child("head").child("search").child("box").child("query"))
+    } else { a.act(move msg) }
+    move cmds
+}

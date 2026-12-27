@@ -1,0 +1,72 @@
+namespace lizard
+
+// Keep the commit and immutable tree IDs together. Switching to flat search
+// retains the active directory so returning never resolves a mutable ref.
+pub struct TreeLocation {
+    commit: str = "", folders: Vec<lizard.core.Entry> = [], all: bool = false
+}
+
+pub fn TreeLocation.current(t: TreeLocation) -> (str,str) {
+    if t.all || t.folders.is_empty() { return (t.commit.clone(),"") }
+    let last = t.folders[t.folders.len()-1]
+    (last.oid.clone(),last.path.clone())
+}
+
+pub fn App.open_files(mut a: App) {
+    let id = a.oid()
+    if id == "" { return }
+    if a.target is .Some(.Blob(_)) && a.location.commit == id {
+        a.form = .None
+        a.browsing = true
+        return
+    }
+    a.queue(.Tree { root: a.repo.root.clone(),location: TreeLocation { commit: id } })
+}
+
+pub fn App.open_entry(mut a: App, i: u64) {
+    if !a.browsing || a.location.commit != a.oid() || i >= a.tree.len() { return }
+    let item = a.tree[i].clone()
+    if item.mode == "040000" {
+        let location = a.location.clone()
+        location.folders.push(move item)
+        a.queue(.Tree { root: a.repo.root.clone(),location })
+    } else {
+        a.browsing = false
+        a.review(.Blob(move item))
+    }
+}
+
+pub fn App.tree_mode(mut a: App, all: bool) {
+    if !a.browsing || a.location.commit != a.oid() || a.location.all == all { return }
+    let location = a.location.clone()
+    location.all = all
+    a.queue(.Tree { root: a.repo.root.clone(),location })
+}
+
+pub fn App.tree_parent(mut a: App) {
+    if !a.browsing || a.location.commit != a.oid() { return }
+    if a.location.all { a.tree_mode(false); return }
+    if a.location.folders.is_empty() { a.act(.Back); return }
+    let location = a.location.clone()
+    let _ = location.folders.pop() ?? return
+    a.queue(.Tree { root: a.repo.root.clone(),location })
+}
+
+pub fn App.filter_tree(mut a: App) {
+    a.tree_offset = 0
+    a.tree_rows = []
+    let q = std.text.lower(a.draft)
+    for i in 0..a.tree.len() {
+        if q == "" || std.text.lower(lizard.core.display(a.tree[i].path)).contains(q) { a.tree_rows.push(i) }
+    }
+}
+
+pub fn App.accept_tree(mut a: App, move location: TreeLocation, move items: Vec<lizard.core.Entry>) {
+    if location.commit != a.oid() { return }
+    if !a.browsing || a.location.all == location.all { a.draft = "" }
+    a.form = .None
+    a.browsing = true
+    a.tree = move items
+    a.location = move location
+    a.filter_tree()
+}

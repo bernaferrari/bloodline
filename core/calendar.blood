@@ -1,0 +1,41 @@
+namespace lizard.core
+
+// Anchor the calendar to the most recent author date in this result. A
+// historical ref still has a useful calendar even after years of inactivity.
+pub struct Day { date: str = "", count: u64 = 0 }
+pub struct Calendar { days: Vec<Day> = [], peak: u64 = 0, total: u64 = 0 }
+
+pub fn calendar(commits: Vec<Commit>) -> Calendar {
+    let grid = Calendar {}
+    let last = std.i64.MIN
+    for c in commits {
+        if (try std.time.parse_date(c.date)) is .Ok(d) { last = std.num.max(last, std.time.days_from_civil(d)) }
+    }
+    if last == std.i64.MIN { return grid }
+    let start = last - 111
+    for n in 0..112u64 {
+        let day = start + n.to_i64()
+        if day < std.time.CIVIL_MIN_DAY { grid.days.push(Day {}); continue }
+        grid.days.push(Day { date: std.time.format_date(std.time.civil_from_days(day)) })
+    }
+    for c in commits {
+        if (try std.time.parse_date(c.date)) is .Ok(d) {
+            let n = std.time.days_from_civil(d) - start
+            if n < 0 { continue }
+            grid.days[n.to_u64()].count += 1
+            grid.total += 1
+            grid.peak = std.num.max(grid.peak, grid.days[n.to_u64()].count)
+        }
+    }
+    grid
+}
+
+test "calendar uses author dates, handles gaps and crosses leap days" {
+    let cs: Vec<Commit> = []
+    for date in ["2024-02-28", "2024-03-01", "2024-02-28", "2020-01-01"] {
+        cs.push(Commit { id: "", parents: [], author: "", date: date.clone(), subject: "" })
+    }
+    let g = calendar(cs)
+    assert g.days[110].date == "2024-02-29" && g.days[110].count == 0
+    assert g.total == 3 && g.peak == 2
+}

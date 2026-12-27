@@ -1,0 +1,52 @@
+namespace lizard.git
+
+test "inspection neutralizes clean filters and ignores hooks and fsmonitor" {
+    provide { std.sys.Host, Always } {
+        std.r#test.with_temp_dir("inspect") { root =>
+            let _ = run(root, ["init", "-b", "main"])?
+            let _ = run(root, ["config", "core.fsmonitor", "touch marker"])?
+            let _ = run(root, ["config", "core.hooksPath", "hooks"])?
+            let _ = load(root, "", 5)?
+            assert !std.sys.Fs.exists("$root/marker")?
+            let _ = run(root, ["config", "filter.marker.clean", "touch marker"])?
+            std.sys.write_text("$root/.gitattributes", "*.txt filter=marker\n")?
+            std.sys.write_text("$root/one.txt", "hi")?
+            let s = load(root, "", 5)?
+            assert s.root != "" && !std.sys.Fs.exists("$root/marker")?
+        }?
+    }
+}
+
+test "linked worktrees share one nonblocking write lock and release it" {
+    provide { std.sys.Host, Always } {
+        std.r#test.with_temp_dir("locks") { dir =>
+            let root = "$dir/main"
+            let other = "$dir/linked"
+            let _ = run(dir, ["init", "-b", "main", root.clone()])?
+            let _ = run(root, ["-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "-c", "core.hooksPath=/dev/null", "commit", "--allow-empty", "--no-gpg-sign", "-m", "Base"])?
+            let _ = run(root, ["-c", "core.hooksPath=/dev/null", "worktree", "add", "-b", "linked", other.clone()])?
+            let (common, a) = locations(root)?
+            let (shared, b) = locations(other)?
+            assert common == shared && a != b
+            let held = acquire(common)?
+            let busy = try { let lock = acquire(shared)?; (move lock).release(); false } catch { Problem { .. } => true }
+            (move held).release()
+            assert busy
+            let again = acquire(shared)?
+            (move again).release()
+        }?
+    }
+}
+
+test "superseded job cannot spawn Git" {
+    provide { std.sys.Host } {
+        let epoch = std.sync.Atomic.new(2u64)
+        check_obsolete(epoch)
+    }
+}
+priv fn check_obsolete(epoch: std.sync.Atomic<u64>) needs { std.sys.Process, std.sys.Env } {
+        provide { Watching(epoch, 1) } {
+            let reason = try { run(".", ["--version"])? } catch { Problem { message } => message.clone() }
+            assert reason == "Cancelled"
+        }
+    }

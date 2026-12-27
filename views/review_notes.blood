@@ -1,0 +1,15 @@
+namespace lizard
+
+priv fn note_editor(a: App, mut v: ui.View<Msg>, w: f32, anchor: ReviewAnchor) {
+    let body = if a.note_index(anchor) is .Some(i) { a.notes.entries[i].body.clone() } else { "" }
+    rule(mut v,"rule",false)
+    v.row("heading",ui.Box { align: .Center,gap: 8.0 }) { mut v =>
+        txt(mut v,"title","Review note",14.0,INK)
+        mono(mut v,"where",fit(mut v,anchor.label(),w-230.0,12.0,ui.FACE_MONO),12.0,ACCENT)
+        v.space()
+        if body != "" { quiet(mut v,"remove","Remove",.ReviewNoteText("")) }
+    }
+    let st = input_style(mut v, body == "", BG)
+    v.field("comment","Add a comment on this line…",body,ui.FieldSpec { w: .Fill,h: .Fixed(36.0),style: st }) { move value => .ReviewNoteText(move value) }
+    v.text_box("privacy","Notes stay in this window. Copy them before closing it.",.Fixed(w-36.0),.Hug,font(mut v,12.0,SOFT,ui.FACE_REGULAR))
+}

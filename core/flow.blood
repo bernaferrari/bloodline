@@ -1,0 +1,45 @@
+namespace lizard.core
+
+@derive(Eq) pub struct FlowCleanup { development: str, production: str = "" }
+
+// Git history is topological. Missing paths stay unproven when a page,
+// filter or shallow boundary cuts the graph. The adapter verifies again.
+pub fn Snapshot.includes_tip(s: Snapshot, target: str, tip: str) -> bool {
+    if tip=="" || target=="" { return false }
+    if target==tip { return true }
+    let active: Set<str> = Set.new()
+    active.insert(target.clone())
+    for c in s.commits {
+        if !active.contains(c.id) { continue }
+        for parent in c.parents {
+            if parent==tip { return true }
+            active.insert(parent.clone())
+        }
+    }
+    false
+}
+
+pub struct FlowConfig {
+    main: str = "", develop: str = ""
+    feature: str = "feature/", release: str = "release/", hotfix: str = "hotfix/"
+}
+
+@derive(Copy,Eq) pub enum FlowKind { Feature, Release, Hotfix }
+
+pub fn FlowKind.title(k: FlowKind) -> str {
+    match k { .Feature => "Feature",.Release => "Release",.Hotfix => "Hotfix" }
+}
+
+pub fn FlowConfig.prefix(f: FlowConfig,k: FlowKind) -> str {
+    match k { .Feature => f.feature.clone(),.Release => f.release.clone(),.Hotfix => f.hotfix.clone() }
+}
+
+// Early feedback only. Git validates the full name again at review and apply.
+pub fn flow_name(name: str) -> bool {
+    if !printable(name) || name.starts_with("-") || name.ends_with(".") || name.contains("..") || name.contains("@{") { return false }
+    for bad in [" ","~","^",":","?","*","[","\\"] { if name.contains(bad) { return false } }
+    for component in name.split("/") {
+        if component == "" || component.starts_with(".") || component.ends_with(".lock") { return false }
+    }
+    true
+}

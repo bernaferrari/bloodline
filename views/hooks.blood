@@ -1,0 +1,97 @@
+namespace lizard
+
+priv fn hook_settings(a: App,mut v: ui.View<Msg>, hooks: lizard.core.HookInventory) {
+    let card = v.style(ui.Style { radius: 9.0,bg: .Some(color(PANEL)) })
+    v.col("hooks",ui.Box { gap: 8.0,pad: ui.Insets.xy(13.0,12.0),style: card }) { mut v =>
+        v.row("heading",ui.Box { align: .Center }) { mut v =>
+            txt(mut v,"title","Git hooks",13.0,INK)
+            v.space()
+            if hooks.samples == 1 { txt(mut v,"samples","1 inactive sample",11.5,DIM) }
+            else if hooks.samples>1 { txt(mut v,"samples","${hooks.samples} inactive samples",11.5,DIM) }
+        }
+        v.text_box("path",hooks.location,.Fill,.Hug,font(mut v,11.5,SOFT,ui.FACE_MONO))
+        if hooks.note != "" {
+            v.text_box("note",hooks.note,.Fill,.Hug,font(mut v,12.0,GOLD,ui.FACE_MEDIUM))
+        }
+        if hooks.entries.is_empty() && hooks.note == "" && !hooks.incomplete {
+            txt(mut v,"empty","No local hooks found",12.0,SOFT)
+        }
+        if hooks.incomplete {
+            txt(mut v,"partial","Some registrations are omitted",12.0,GOLD)
+        }
+        for i in 0..hooks.entries.len() {
+            let entry = hooks.entries[i]
+            let label = match entry.state {
+                .Executable => "Executable", .Configured => "Configured", .Inactive => "Inactive", .Unchecked => "Not checked"
+            }
+            let ink = match entry.state { .Executable | .Configured => ACCENT, .Inactive => DIM, .Unchecked => GOLD }
+            v.row_ix(i,ui.Box { align: .Center,gap: 8.0 }) { mut v =>
+                v.col("name",ui.Box { w: .Fill,gap: 3.0 }) { mut v =>
+                    mono(mut v,"event",entry.event,12.0,INK)
+                    if entry.label != "" {
+                        v.text_box("label",entry.label,.Fill,.Hug,font(mut v,11.5,DIM,ui.FACE_MEDIUM))
+                    }
+                }
+                if entry.label=="" && entry.state!=.Unchecked && hooks.directory!="" {
+                    quiet(mut v,"read","View…",.ReadHook(entry.event.clone()))
+                }
+                badge(mut v,"status",if entry.parked { "Disabled" } else { label.clone() },ink)
+            }
+        }
+        if !hooks.choices.is_empty() && (!a.read_only || hooks.samples>0) {
+            quiet(mut v,"choices",if a.hook_choices { "Hide samples" } else if a.read_only { "View samples" } else { "Samples & templates" },.HookChoices)
+            if a.hook_choices {
+                v.col("choices-list",ui.Box { gap: 5.0 }) { mut v =>
+                    for i in 0..hooks.choices.len() {
+                        let item = hooks.choices[i]
+                        if a.read_only && item.source==.Template { continue }
+                        v.row_ix(i,ui.Box { align:.Center,gap:8.0 }) { mut v =>
+                            mono(mut v,"name",item.event,12.0,SOFT)
+                            v.space()
+                            let action = if item.source==.Sample { "View sample…" } else { "New template…" }
+                            quiet(mut v,"inspect",action,.ReadHook(item.event.clone()))
+                            v.describe(0,"$action ${item.event}")
+                        }
+                    }
+                }
+            }
+        }
+        rule(mut v,"divider",false)
+        v.text_box("policy","This inspection runs no hooks. Git may run hooks during approved writes. Global and included settings are outside this list.",.Fill,.Hug,font(mut v,12.0,SOFT,ui.FACE_REGULAR))
+    }
+}
+
+priv fn hook_reader(a: App,mut v: ui.View<Msg>,file: lizard.core.HookFile) {
+    v.col("hook-reader",ui.Box { h: .Fill,gap: 12.0,pad: ui.Insets.all(16.0) }) { mut v =>
+        v.row("title",ui.Box { gap: 9.0,align: .Center }) { mut v =>
+            headline(mut v,"Git hook")
+            let mode = match file.source {
+                .Template => "New sample", .Sample => "Inactive sample"
+                .Installed => if file.parked { "Disabled" } else { "Source" }
+            }
+            badge(mut v,"mode",mode,ACCENT)
+            v.space()
+            quiet(mut v,"close","Back",.Cancel)
+        }
+        mono(mut v,"event",if file.source==.Installed { file.event.clone() } else { "${file.event}.sample" },13.0,INK)
+        if file.toggle && !a.read_only {
+            let note = match file.source {
+                .Template => "Save a private, inactive sample in the shared hooks folder. You can edit it there before enabling it."
+                .Sample => "Keep the sample and install an executable copy for all linked worktrees. Git may run this script."
+                .Installed => "This file is shared by linked worktrees. Review the full script before enabling it. Git may run enabled hooks."
+            }
+            v.text_box("note",note,.Fill,.Hug,font(mut v,12.5,SOFT,ui.FACE_MEDIUM))
+            let action = if file.source==.Template { "Review creation…" } else if file.source==.Sample || file.parked { "Review enabling…" } else { "Review disabling…" }
+            button(mut v,"toggle",action,.ToggleHook,false)
+        } else if file.source==.Sample && !a.read_only {
+            v.text_box("note","Only local scripts with an interpreter line and ordinary Unix permissions can be enabled.",.Fill,.Hug,font(mut v,12.0,SOFT,ui.FACE_REGULAR))
+        }
+        rule(mut v,"start",false)
+        v.scroll("source",ui.Box { h: .Fill,gap: 5.0 }) { mut v =>
+            let lines = file.text.lines()
+            for i in 0..lines.len() {
+                v.text_box("line$i",lizard.core.display(lines[i]),.Fill,.Hug,font(mut v,12.0,SOFT,ui.FACE_MONO))
+            }
+        }
+    }
+}

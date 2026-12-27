@@ -1,0 +1,94 @@
+namespace lizard
+
+priv fn files(a: App,mut v: ui.View<Msg>,w:f32,h:f32) {
+    let b = a.browser_files
+    let grouped = b.grouped && b.query.trim()==""
+    v.row("filebar",ui.Box { h:.Fixed(50.0),align:.Center,pad:ui.Insets.xy(12.0,0.0),gap:8.0 }) { mut v =>
+        input(mut v,"query",a.translate("Filter files"),b.query,BG) { move text => .BrowsePatch(.Filter(move text)) }
+        list_keys(mut v,.BrowsePatch(.Move(false)),.BrowsePatch(.Move(true)))
+        if b.query == "" {
+            v.on_key(.Right,ui.Mods {},.BrowsePatch(.Unfold(true)))
+            v.on_key(.Left,ui.Mods {},.BrowsePatch(.Unfold(false)))
+        }
+        if w >= 360.0 { quiet(mut v,"all",a.translate(if b.expanded.is_empty() { "Expand all" } else { "Collapse all" }),.BrowsePatch(.All(b.expanded.is_empty()))) }
+        if b.query.trim()=="" { quiet(mut v,"group",a.translate(if grouped { "List" } else { "Folders" }),.BrowsePatch(.Group)) }
+        else { mono(mut v,"matches","${b.rows.len()}/${a.patch.files.len()}",11.0,DIM) }
+        quiet(mut v,"close","×",.Files)
+        v.describe(0,a.translate("Close"))
+    }
+    if b.rows.is_empty() {
+        v.col("empty",ui.Box { pad:ui.Insets.all(18.0) }) { mut v => txt(mut v,"message",a.translate("No matching files"),13.0,DIM) }
+        return
+    }
+    let room = std.num.max(34.0f32,h-50.0)
+    let total = b.top(b.rows.len())
+    let y = std.num.clamp(b.offset,0i64,std.num.max(0i64,total-room.to_i64()))
+    let from = b.spot(y)
+    let to = b.spot(y+room.to_i64())
+    let count = b.items()
+    let at = ui.ListAt { first: from.item,anchor: from.item,end: std.num.min(count,to.item+1),top: (from.top-y).to_f32(),sticky: .None,count }
+    v.list("files",ui.Box { h:.Fill,pad:ui.Insets.xy(10.0,0.0) },at) { mut v =>
+        let row = from.row
+        let line = from.line
+        for item in at.first..at.end {
+            if row >= b.rows.len() { break }
+            if line == 0 { file_row(a,mut v,item,row,grouped,w) }
+            else if b.rows[row] is .Path(index) {
+                let (start,_) = file_lines(a.patch,index)
+                inline_line(a,mut v,item,start+line-1,a.patch.files[index].name,w-20.0)
+            }
+            line += 1
+            if line > b.under(row) { row += 1; line = 0 }
+        }
+    }
+    wheel(mut v,.PatchFiles,b.offset,total.to_f32()-room)
+}
+
+priv fn file_row(a: App, mut v: ui.View<Msg>, item: u64, i: u64, grouped: bool, w: f32) {
+    let b = a.browser_files
+    v.row_ix(item,ui.Box { h:.Fixed(34.0),align:.Center,gap:7.0,pad:ui.Insets { left: 2.0,right: 9.0 },style:clickable(mut v,b.cursor==i,6.0) }) { mut v =>
+        match b.rows[i] {
+            .Directory(path,n) => {
+                v.on_click(.BrowsePatch(.Fold(path.clone())))
+                v.row("exp",ui.Box { w: .Fixed(24.0),h: .Fixed(28.0),align: .Center,justify: .Center }) { mut v => chevron(mut v,"arrow",!b.folded.contains(path)) }
+                txt(mut v,"folder",fit(mut v,path,w-113.0,12.5,ui.FACE_MEDIUM),12.5,SOFT)
+                v.space()
+                mono(mut v,"count","$n",11.0,DIM)
+            }
+            .Path(index) => if index<a.patch.files.len() {
+                let f = a.patch.files[index]
+                let is_open = b.expanded.contains(index)
+                let indent = grouped && f.name.contains("/")
+                // The whole row opens the diff. The arrow opens it here.
+                v.on_click(.File(index))
+                if indent { v.spacer("indent",.Fixed(10.0),.Hug) }
+                v.row("exp",ui.Box { w: .Fixed(24.0),h: .Fixed(28.0),align: .Center,justify: .Center,style: clickable(mut v,false,5.0) }) { mut v => chevron(mut v,"arrow",is_open) }
+                v.on_click(.BrowsePatch(.ExpandFile(index)))
+                v.describe(0,"${a.translate(if is_open { "Hide changes" } else { "Show changes here" })}, ${f.name}")
+                let label = if indent { leaf(f.name) } else { f.name.clone() }
+                let width = w-(if w>=460.0 { 248.0f32 } else { 192.0f32 })-(if indent { 19.0f32 } else { 0.0f32 })
+                mono(mut v,"path",fit(mut v,label,width,12.0,ui.FACE_MONO),12.0,if index==a.file { ACCENT } else { INK })
+                v.space()
+                mono(mut v,"add","+${f.added}",11.0,GREEN)
+                mono(mut v,"del","−${f.removed}",11.0,RED)
+                if w>=460.0 { change_bar(mut v,f.added,f.removed) }
+            }
+        }
+    }
+}
+
+priv fn inline_line(a: App, mut v: ui.View<Msg>, item: u64, i: u64, name: str, w: f32) {
+    let line = a.patch.lines[i]
+    let bg = match line.tone { .Added => DIFF_ADD, .Removed => DIFF_DEL, .Hunk => HUNK, _ => BG }
+    v.row_ix(item,ui.Box { h: .Fixed(20.0),align: .Center,gap: 6.0,pad: ui.Insets { left: 6.0,right: 8.0 },style: surface(mut v,bg) }) { mut v =>
+        if line.tone == .Hunk { txt(mut v,"source",fit(mut v,hunk_title(line.text),w-20.0,11.0,ui.FACE_MEDIUM),11.0,DIM); return }
+        let number = v.style(ui.Style { color: .Some(color(DIM)),font: ui.Font.aligned(10.0,ui.FACE_MONO,.Right) })
+        let wide = w > 420.0
+        if wide { v.text_box("old",if line.old > 0 { "${line.old}" } else { "" },.Fixed(30.0),.Hug,number) }
+        let place = if line.new > 0 { line.new } else if wide { 0u64 } else { line.old }
+        v.text_box("new",if place > 0 { "$place" } else { "" },.Fixed(30.0),.Hug,number)
+        mono(mut v,"sign",match line.tone { .Added => "+", .Removed => "−", _ => " " },11.0,match line.tone { .Added => GREEN, .Removed => RED, _ => DIM })
+        let ink = match line.tone { .Added | .Removed => INK, .Note => DIM, _ => SOFT }
+        source_line_for(mut v,line.code(),name,w-(if wide { 100.0f32 } else { 64.0f32 }),11.5,ink,a.workspace.preferences.syntax && line.tone != .Note)
+    }
+}

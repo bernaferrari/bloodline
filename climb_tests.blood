@@ -1,0 +1,45 @@
+namespace lizard
+
+test "the gecko rests on HEAD, climbs when it moves and stands still for reduced motion" {
+    let place = ui.key("root").child("app").child("body").child("listing").child("timeline").child("list")
+    for reduced in [false,true] {
+        let a = sample()
+        a.workspace.preferences.reduce_motion = reduced
+        a.follow_head()
+        assert a.climb.trips == 0
+        let scene = ui.Scene.open<Msg>(8192,1440.0,860.0)
+        scene.prefer(if reduced { .Reduced } else { .Full })
+        let sh = ui.FakeShell {}
+        let _ = scene.step_with(a,mut sh,ui.OutlineText {},draw)
+        assert scene.rect_of(place.index(0).child("graph").child("gecko0")).is_some()
+        assert scene.rect_of(place.index(1).child("graph").child("gecko0")).is_none()
+        a.repo.head = a.repo.commits[2].id.clone()
+        a.follow_head()
+        a.follow_head()
+        assert a.climb.trips == 1 && a.climb.row == 0
+        scene.invalidate()
+        let _ = scene.step_with(a,mut sh,ui.OutlineText {},draw)
+        // It has not left yet, or it is simply there.
+        assert scene.rect_of(place.index(2).child("graph").child("gecko0")).is_some() == reduced
+        assert scene.rect_of(place.index(0).child("graph").child("gecko0")).is_some() != reduced
+    }
+}
+
+test "the gecko leaves with a filter, another repository and its setting" {
+    let a = sample()
+    a.follow_head()
+    a.repo.root = "/other"
+    a.repo.head = a.repo.commits[1].id.clone()
+    a.follow_head()
+    assert a.climb.trips == 0
+    let place = ui.key("root").child("app").child("body").child("listing").child("timeline").child("list").index(1).child("graph").child("gecko0")
+    let scene = ui.Scene.open<Msg>(8192,1440.0,860.0)
+    let sh = ui.FakeShell {}
+    let _ = scene.step_with(a,mut sh,ui.OutlineText {},draw)
+    assert scene.rect_of(place).is_some()
+    a.preference(10)
+    assert !a.workspace.preferences.gecko && a.dirty
+    scene.invalidate()
+    let _ = scene.step_with(a,mut sh,ui.OutlineText {},draw)
+    assert scene.rect_of(place).is_none()
+}

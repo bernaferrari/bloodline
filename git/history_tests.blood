@@ -1,0 +1,112 @@
+namespace lizard.git
+
+test "page cursor rejects changed tips, global history and blob inspection preserve paths" {
+    provide { std.sys.Host, Always } {
+        std.r#test.with_temp_dir("paging") { root =>
+            let first = seed(root)?
+            std.sys.write_text("$root/path with space", "needle\n")?
+            let _ = run(root, ["add", "path with space"])?
+            let _ = run(root, ["commit", "-m", "add file"])?
+            let s = load(root, "", 1)?
+            assert s.more
+            let next = page(root, lizard.core.PageQuery { cursor: s.cursor.clone(), skip: 1, limit: 1 })?
+            assert next.commits[0].id == first && !next.more
+            s.extend(move next, false)
+            assert s.lanes.len() == 2 && s.lanes[1].incoming
+            for q in ["path:path with space", "code:needle", "base", "author:Git Lizard"] {
+                assert page(root, lizard.core.PageQuery { query: q.clone(), limit: 10 })?.commits.len() > 0
+            }
+            let tree = entries(root, s.head)?
+            assert tree.len() == 2 && blob(root, tree[1])? == "needle\n"
+            let _ = run(root, ["branch", "new"])?
+            assert (try page(root, lizard.core.PageQuery { cursor: s.cursor.clone(), skip: 1, limit: 1 })).is_err()
+        }?
+    }
+}
+
+test "refresh signal covers refs and subsequent edits to an already dirty path" {
+    provide { std.sys.Host, Always } {
+        std.r#test.with_temp_dir("monitor") { root =>
+            let _ = seed(root)?
+            let s = load(root, "", 10)?
+            assert probe(root)? == s.observed
+            let _ = run(root, ["branch", "another"])?
+            assert probe(root)? != s.observed
+            std.sys.write_text("$root/a", "conflicting\n")?
+            let dirty = probe(root)?
+            std.sys.write_text("$root/a", "a second edit\n")?
+            assert probe(root)? != dirty
+        }?
+    }
+}
+
+test "branch ancestry skips symbolic remotes and excludes a divergent topic" {
+    provide { std.sys.Host, Always } {
+        std.r#test.with_temp_dir("contains") { root =>
+            let base = seed(root)?
+            let _ = run(root, ["branch", "topic"])?
+            let _ = run(root, ["commit", "--allow-empty", "-m", "local"])?
+            let (_, head) = identity(root)?
+            let _ = run(root, ["update-ref", "refs/remotes/o/main", head.clone()])?
+            assert containing(root, base)?.len() == 3
+            let matches = containing(root, head)?
+            assert matches.len() == 2 && matches[0].name == "main" && matches[1].name == "o/main"
+        }?
+    }
+}
+
+test "an origin change prevents even starting the provider" {
+    provide { std.sys.Host, Always } {
+        std.r#test.with_temp_dir("reviews") { root =>
+            let _ = seed(root)?
+            let _ = run(root, ["remote", "add", "origin", "https://github.com/team/one.git"])?
+            assert project(root) == "team/one"
+            assert (try review_list(root, "team/two", false)).is_err()
+        }?
+    }
+}
+
+test "file trail crosses a rename alongside a dangling remote HEAD" {
+    provide { std.sys.Host, Always } {
+        std.r#test.with_temp_dir("trail") { root =>
+            let _ = seed(root)?
+            let _ = run(root, ["symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/missing"])?
+            let _ = run(root, ["mv", "a", "today.txt"])?
+            let _ = run(root, ["commit", "-m", "rename"])?
+            let s = load(root, "", 4)?
+            assert s.commits.len() == 2
+            let trail = origins(root,lizard.core.OriginQuery { id: s.head.clone(),path: "today.txt",blame: false })?
+            assert trail.rows.len() == 2 && trail.rows[0].subject == "rename" && trail.rows[1].subject == "base"
+            assert trail.rows[1].id == s.commits[1].id
+            let page = origins(root,lizard.core.OriginQuery { id: s.head.clone(),path: "today.txt",blame: false,skip: 1 })?
+            assert page.rows.len() == 1 && page.rows[0].id == s.commits[1].id
+            let blame = origins(root,lizard.core.OriginQuery { id: s.head.clone(),path: "today.txt",blame: true })?
+            assert blame.rows[0].id == s.commits[1].id && blame.rows[0].line == 1 && blame.rows[0].code == "first"
+        }?
+    }
+}
+
+test "non UTF-8 index path survives status preview and unstage without aliasing" {
+    if std.os.target_os() == 2 { return }
+    provide { std.sys.Host, Always } {
+        std.r#test.with_temp_dir("path") { root =>
+            let _ = seed(root)?
+            let id = line(root, ["rev-parse","HEAD:a"])?
+            let data = std.bytes.Bytes.new()
+            data.push_str("100644 $id\todd-�\x00100644 $id\todd-")
+            data.push_byte(255)
+            data.push_byte(0)
+            let _ = collect(command(root,["update-index","-z","--index-info"],.None),"test",data.view_of(),false,false,false)?
+            let key = "//bytes:6f64642dff"
+            let s = load(root,"",3)?
+            let found = false
+            for c in s.changes { if c.side == .Index && c.path == key { found = true } }
+            assert found && lizard.core.display(key) == "Bytes   odd-\\xff"
+            assert diff(root,.File { side: .Index, path: key.clone() })?.contains("+first")
+            assert review(root,.File { side: .Index, path: key.clone() })?.hunks.is_empty()
+            apply_to(root,.Unstage(key.clone()))?
+            assert run(root,["ls-files","-z"])? == "a\x00odd-�\x00"
+            for key2 in ["//bytes:ff00","//bytes:2e2e2fff","//bytes:6162","//bytes:2fff"] { assert (try raw_argument(key2)).is_err() }
+        }?
+    }
+}

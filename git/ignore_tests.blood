@@ -1,0 +1,41 @@
+namespace lizard.git
+
+test "ignore one literal file preserves neighbors index and missing final newline" {
+    provide { std.sys.Host, Always } {
+        std.r#test.with_temp_dir("ignore-file") { root =>
+            let head = seed(root)?
+            let (branch,_) = identity(root)?
+            let path = "build [1].log"
+            std.sys.write_text("$root/$path","one")?
+            std.sys.write_text("$root/build 1.log","two")?
+            std.sys.write_text("$root/.gitignore","temp/\r\ncache/")?
+            let a = lizard.core.Action.Ignore(path.clone())
+            let p = plan(root,head,branch,a)?
+            assert p.preview.contains("+/build\\ \\[1\\].log")
+            assert (try execute(p,true)).is_err()
+            std.sys.write_text("$root/.gitignore","tmp/\r\ncache/")?
+            assert (try execute(p,false)).is_err()
+            let _ = execute(plan(root,head,branch,a)?,false)?
+            assert std.sys.Fs.read_text("$root/.gitignore")? == "tmp/\r\ncache/\r\n/build\\ \\[1\\].log\r\n"
+            assert run(root,["ls-files","--others","--exclude-standard","--","build 1.log",path.clone()])? == "build 1.log\n"
+            assert std.sys.Fs.read_text("$root/$path")? == "one"
+            assert run(root,["diff","--cached"])? == ""
+            assert (try plan(root,head,branch,a)).is_err()
+        }?
+    }
+}
+
+test "ignore one file can create a root ignore file and refuses unsafe or tracked names" {
+    provide { std.sys.Host, Always } {
+        std.r#test.with_temp_dir("new-ignore") { root =>
+            let head = seed(root)?
+            let (branch,_) = identity(root)?
+            for path in ["a",".gitignore","../sibling","dir/../other","bad\n*","//bytes:00","/tmp",""] {
+                assert (try plan(root,head,branch,.Ignore(path.clone()))).is_err()
+            }
+            std.sys.write_text("$root/!logs","contents")?
+            let _ = execute(plan(root,head,branch,.Ignore("!logs"))?,false)?
+            assert std.sys.Fs.read_text("$root/.gitignore")? == "/!logs\n"
+        }?
+    }
+}

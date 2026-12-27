@@ -1,0 +1,62 @@
+namespace lizard.git
+
+// Reopening an identical clone at the same path must not authorize a reset.
+priv fn landing_for(root: str, dir: str, branch: str, update: lizard.core.Landing) -> Option<lizard.core.Landing> needs { std.sys.Fs,std.sys.Env,std.sys.Process,Interest } fails { Problem } {
+    let tracking = update.tracking
+    if !tracking.starts_with("refs/remotes/") || branch == "" { return .None }
+    let configured = line(root,["for-each-ref","--format=%(upstream)","refs/heads/$branch"])?
+    if configured != tracking { return .None }
+    let work = std.sys.Fs.lstat(root) ?? return .None
+    let admin = std.sys.Fs.lstat(dir) ?? return .None
+    if work.kind != .Dir || admin.kind != .Dir || work.inode == 0 || admin.inode == 0 { return .None }
+    let checkout = fingerprint(root,"$root\x00${work.inode}\x00$dir\x00${admin.inode}")?
+    .Some(lizard.core.Landing { tracking: tracking.clone(),checkout,count: update.count })
+}
+
+priv fn verify_landing(root: str, dir: str, item: lizard.core.Receipt, landing: lizard.core.Landing) needs { std.sys.Fs,std.sys.Env,std.sys.Process,Interest } fails { Problem } {
+    if landing_for(root,dir,item.branch,landing)? != .Some(landing.clone()) {
+        fail Problem { message: "The checkout or configured upstream changed. Review the branches again." }
+    }
+    check_tip(root,landing.tracking,item.after)?
+    clean(root,false)?
+    // Clean status is insufficient when an index entry opts out of checks.
+    for row in run(root,["ls-files","-v","-z"])?.split("\x00") {
+        if row != "" && !row.starts_with("H ") { fail Problem { message: "Sparse or unchecked paths prevent a safe undo." } }
+    }
+}
+
+// Git reset --keep can overwrite ignored files. Refuse any path that
+// would be newly created over an existing file, directory or symlink.
+priv fn check_additions(root: str, from: str, to: str) needs { std.sys.Fs,std.sys.Env,std.sys.Process,Interest } fails { Problem } {
+    let names = run(root,["diff","--no-ext-diff","--no-textconv","--no-renames","--name-only","-z","--diff-filter=A",from.clone(),to.clone(),"--"])?
+    for name in names.split("\x00") {
+        if name == "" { continue }
+        let path = root.clone()
+        let parts = name.split("/")
+        for i in 0..parts.len() {
+            path = std.path.join(path,parts[i])
+            let st = try { std.sys.Fs.lstat(path)? } catch {
+                std.sys.IoError { kind: .NotFound,.. } => break
+                std.sys.IoError { .. } => fail Problem { message: "Cannot check $name before recovery." }
+            }
+            if i+1 == parts.len() || st.kind != .Dir { fail Problem { message: "Preserve $name outside this checkout before recovery." } }
+        }
+    }
+}
+
+priv fn recover_landing(root: str, dir: str, item: lizard.core.Receipt, landing: lizard.core.Landing, redo: bool, generation: u64) -> (Vec<str>,str) needs { std.sys.Fs,std.sys.Env,std.sys.Process,Interest } fails { Problem } {
+    if item.reference != "refs/heads/${item.branch}" || item.head != item.before || !valid_oid(item.before) || !valid_oid(item.after) || item.before == item.after {
+        fail Problem { message: "Invalid tracking receipt. Review Activity." }
+    }
+    verify_landing(root,dir,item,landing)?
+    let count = line(root,["rev-list","--left-right","--count","${item.before}...${item.after}"])?
+    if count != "0\t${landing.count}" { fail Problem { message: "Cannot verify the original fast-forward." } }
+    let from = if redo { item.before.clone() } else { item.after.clone() }
+    let to = if redo { item.after.clone() } else { item.before.clone() }
+    check_additions(root,from,to)?
+    let verb = if redo { "Restore" } else { "Undo" }
+    let changes = delta(root,from,to)?
+    let args: Vec<str> = ["reset","--keep",to.clone()]
+    let text = "$verb ${landing.count} incoming commits on ${item.branch}.\nThis changes the branch, index and working files. The remote stays unchanged.\nTracking   ${landing.tracking}\nReceipt   $generation   ${landing.checkout}\n$changes"
+    (move args,move text)
+}

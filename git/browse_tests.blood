@@ -1,0 +1,61 @@
+namespace lizard.git
+
+test "tags and reflog entries carry the peeled commit, notes and previous position" {
+    provide { std.sys.Host,Always } {
+        std.r#test.with_temp_dir("browse") { root =>
+            fixture(root)?
+            assert browse(root,true)?.is_empty() && browse(root,false)?.is_empty()
+            let base = seed(root)?
+            let _ = run(root,["tag","light",base.clone()])?
+            let _ = run(root,["tag","-a","full","-m","First harvest\n\nTwo lines\nof notes",base.clone()])?
+            let tree = line(root,["rev-parse","HEAD^{tree}"])?
+            let _ = run(root,["tag","folder",tree])?
+            std.sys.write_text("$root/b","b\n")?
+            let _ = run(root,["add","b"])?
+            let _ = run(root,["commit","-m","Second"])?
+            let tags = browse(root,false)?
+            assert tags.len() == 3
+            let seen: u64 = 0
+            for t in tags {
+                if t.name == "full" { seen += 1; assert t.annotated && t.commit && t.id == base && t.title == "First harvest" && t.note == "Two lines\nof notes" }
+                if t.name == "light" { seen += 1; assert !t.annotated && t.commit && t.id == base && t.title == "base" }
+                if t.name == "folder" { seen += 1; assert !t.commit }
+            }
+            assert seen == 3
+            let log = browse(root,true)?
+            assert log.len() == 2 && log[0].before == base && log[0].name == "Saved a commit" && log[1].before == "" && log[0].date.len() == 16
+        }?
+    }
+}
+
+test "dropping several commits replays the rest once and keeps the old tip" {
+    provide { std.sys.Host,Always } {
+        std.r#test.with_temp_dir("drop") { root =>
+            let base = seed(root)?
+            for i in 0..5u64 {
+                std.sys.write_text("$root/work$i","work $i\n")?
+                let _ = run(root,["add","work$i"])?
+                let _ = run(root,["commit","-m","Local $i"])?
+            }
+            let head = line(root,["rev-parse","HEAD"])?
+            let steps = replay_steps(root,head,lizard.core.Request { op: .Rebase,id: base.clone() })?
+            steps[1].verb = .Drop
+            steps[4].verb = .Drop
+            let r = lizard.core.Request { op: .Rebase,id: base.clone(),steps }
+            let p = plan(root,head,"main",.Run(r.clone()))?
+            assert p.preview.contains("stay in the reflog")
+            // Once a server branch holds one of them, the review says so.
+            let _ = run(root,["update-ref","refs/remotes/origin/main",head.clone()])?
+            let shared = plan(root,head,"main",.Run(r))?
+            assert shared.preview.contains("Already on origin/main")
+            let _ = execute(shared,false)?
+            assert line(root,["log","--format=%s","--reverse","$base..HEAD"])? == "Local 0\nLocal 2\nLocal 3"
+            assert !std.sys.Fs.exists("$root/work1")? && !std.sys.Fs.exists("$root/work4")?
+            // Git still holds the old tip, and the browser offers it.
+            assert shared.projection is .Some(q) && q.shared && q.dropped == 2
+            let kept = false
+            for e in browse(root,true)? { if e.id == head { kept = true } }
+            assert kept
+        }?
+    }
+}

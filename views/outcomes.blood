@@ -1,0 +1,200 @@
+namespace lizard
+
+// A projection belongs to the reviewed plan. Never read the live selector
+// to decide where the two branch tips will end up.
+@derive(Copy,Eq) priv enum HistoryEffect { Unchanged, Advance, Join, Replay, Stage }
+
+priv fn history_effect(p: lizard.core.Projection) -> HistoryEffect {
+    if p.edited { return .Replay }
+    if p.incoming == 0 { return .Unchanged }
+    if p.squash { return .Stage }
+    if p.forced { return .Join }
+    if p.local == 0 { return .Advance }
+    if p.rebase { .Replay } else { .Join }
+}
+
+priv fn replay_count(steps: Vec<lizard.core.ReplayStep>, local: u64) -> u64 {
+    if steps.is_empty() { return local }
+    let kept = 0u64
+    for step in steps {
+        if step.verb == .Pick || step.verb == .Edit || step.verb == .Reword { kept += 1 }
+    }
+    kept
+}
+
+priv fn commit_count(n: u64) -> str {
+    if n == 1 { "1 commit" } else { "$n commits" }
+}
+
+priv fn preview_tip(a: App, mut v: ui.View<Msg>, w: f32, name: str, id: str, n: u64, local: bool) {
+    let key = if local { "local" } else { "incoming" }
+    let ink = if local { ACCENT } else { GREEN }
+    let summary = ""
+    for c in a.repo.commits {
+        if c.id == id { summary = c.subject.clone(); break }
+    }
+    v.col(key,ui.Box { gap: 5.0 }) { mut v =>
+        v.row("branch",ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+            v.rect("dot",ui.Box { w: .Fixed(9.0),h: .Fixed(9.0),style: v.style(ui.Style { radius: 4.5,bg: .Some(color(ink)) }) })
+            txt(mut v,"name",fit(mut v,name,w-150.0,14.0,ui.FACE_MEDIUM),14.0,ink)
+            v.space()
+            let label = if local { "$n local" } else { "$n incoming" }
+            txt(mut v,"count",label,12.0,SOFT)
+        }
+        v.row("latest",ui.Box { gap: 10.0, align: .Center, pad: ui.Insets { left: 17.0 } }) { mut v =>
+            mono(mut v,"tip",lizard.core.short(id),11.5,DIM)
+            txt(mut v,"subject",fit(mut v,summary,w-96.0,12.0,ui.FACE_MEDIUM),12.0,SOFT)
+        }
+    }
+}
+
+// One point per commit for short ranges. The break in a long range
+// abbreviates its interior, keeping the two newest commits distinct.
+priv fn series_marks(mut c: ui.canvas.Ctx, start: f32, end: f32, y: f32, n: u64, ink: u32, paper: u32, rewritten: bool) {
+    let slots = std.num.min(5u64,n)
+    for i in 0..slots {
+        let x = start+(end-start)*(i+1).to_f32()/slots.to_f32()
+        if n > slots && i == 2 {
+            c.line(pt(x-9.0,y),pt(x+9.0,y),stroke(paper,5.0))
+            for j in 0..3u64 { dot(mut c,x-5.0+5.0*j.to_f32(),y,1.4,ink) }
+        } else {
+            dot(mut c,x,y,5.5,ink)
+            if rewritten { dot(mut c,x,y,2.8,paper) }
+        }
+    }
+}
+
+priv fn history_path(mut c: ui.canvas.Ctx, w: f32, shape: lizard.core.Projection, effect: HistoryEffect, kept: u64, palette: Palette) {
+    let start = 14.0f32
+    let end = w-14.0
+    let length = end-start
+    let local = palette.accent
+    let paper = palette.panel
+    let fork = effect == .Join || (effect == .Unchanged && shape.local > 0 && shape.incoming > 0)
+    let y = if fork { 20.0f32 } else { 42.0f32 }
+    let head = end
+    if fork {
+        let lower = 64.0f32
+        let split = start+length*0.26
+        let finish = if effect == .Join { end-length*0.26 } else { end }
+        let dx = (split-start)*0.50
+        c.line(pt(start,y),pt(end,y),stroke(local,2.75))
+        c.cubic_bezier(pt(start,y),pt(start+dx,y),pt(split-dx,lower),pt(split,lower),stroke(GREEN,2.75))
+        c.line(pt(split,lower),pt(finish,lower),stroke(GREEN,2.75))
+        if effect == .Join {
+            c.cubic_bezier(pt(finish,lower),pt(finish+dx,lower),pt(end-dx,y),pt(end,y),stroke(GREEN,2.75))
+        }
+        series_marks(mut c,start,finish,y,shape.local,local,paper,false)
+        series_marks(mut c,split-18.0,finish,lower,shape.incoming,GREEN,paper,false)
+    } else if effect == .Stage {
+        head = if shape.local == 0 { start } else { start+length*0.69 }
+        if shape.local > 0 {
+            c.line(pt(start,y),pt(head,y),stroke(local,2.75))
+            series_marks(mut c,start,head,y,shape.local,local,paper,false)
+        }
+        let dashes = std.num.max(3u64,((end-head)/10.0).to_u64())
+        let gap = (end-head)/dashes.to_f32()
+        for i in 0..dashes {
+            let x = head+i.to_f32()*gap
+            c.line(pt(x,y),pt(x+gap*0.52,y),stroke(GREEN,2.5))
+        }
+        c.arc(pt(end,y),7.0,0.0,6.283185,stroke(GREEN,2.0))
+        dot(mut c,end,y,4.0,paper)
+    } else {
+        let before = if shape.incoming == 0 { start } else if effect == .Replay { start+length*0.44 } else { end }
+        if shape.incoming > 0 {
+            c.line(pt(start,y),pt(before,y),stroke(GREEN,2.75))
+            series_marks(mut c,start,before,y,shape.incoming,GREEN,paper,false)
+        }
+        if effect == .Replay || (shape.incoming == 0 && shape.local > 0) {
+            c.line(pt(before,y),pt(end,y),stroke(local,2.75))
+            series_marks(mut c,before,end,y,kept,local,paper,effect == .Replay)
+        }
+        if effect == .Unchanged && shape.local == 0 { head = start }
+    }
+    dot(mut c,start,y,5.5,palette.dim)
+    let tip = if shape.conflict && effect != .Unchanged { GOLD } else { local }
+    c.arc(pt(head,y),10.0,0.0,6.283185,ui.canvas.StrokeStyle { ink: ui.Color.from_rgb(tip,0.22),width: 5.0 })
+    dot(mut c,head,y,8.0,tip)
+    dot(mut c,head,y,4.5,paper)
+    if effect == .Join || effect == .Advance { dot(mut c,head,y,2.4,GREEN) }
+}
+
+priv fn history_panel(mut v: ui.View<Msg>, width: f32, p: lizard.core.Projection, effect: HistoryEffect, kept: u64, palette: Palette, after: bool) {
+    let key = if after { "after" } else { "before" }
+    let title = if !after { "Current history" } else if p.conflict { "After resolution" } else { "Expected history" }
+    let kind = match effect {
+        .Unchanged => "Up to date"
+        .Advance => "Fast-forward"
+        .Join => "Merge commit"
+        .Stage => "Staged changes"
+        .Replay => if p.edited { "Edited rebase" } else { "Rebase" }
+    }
+    let style = v.style(ui.Style { radius: 12.0, bg: .Some(color(PANEL)),border_w: 1.0,border: .Some(color(LINE)) })
+    v.col(key,ui.Box { w: .Fixed(width),pad: ui.Insets.xy(15.0,12.0),gap: 2.0,style }) { mut v =>
+        v.row("heading",ui.Box { h: .Fixed(22.0),align: .Center }) { mut v =>
+            txt(mut v,"title",title,13.5,INK)
+            v.space()
+            if after { badge(mut v,"effect",kind,if p.conflict { GOLD } else { ACCENT }) }
+        }
+        let span = width-30.0
+        v.canvas_static("paths",ui.Size { w: span,h: 84.0 }) { mut c =>
+            history_path(mut c,span,p,effect,kept,palette)
+        }
+        v.decorative()
+    }
+}
+
+pub fn outcomes(a: App, mut v: ui.View<Msg>, w: f32) {
+    let .Some(plan) = a.plan else { return }
+    let .Some(p) = plan.projection else { return }
+    let .Run(request) = plan.action else { return }
+    let reference = request.reference
+    let other = if reference.starts_with("refs/heads/") { reference[11..reference.len()].clone() }
+        else if reference.starts_with("refs/remotes/") { reference[13..reference.len()].clone() }
+        else { lizard.core.short(request.id) }
+    let effect = history_effect(p)
+    let kept = replay_count(request.steps,p.local)
+    let width = w-40.0
+    let palette = colors(a)
+    v.col("outcomes",ui.Box { w: .Fixed(w),h: .Fill,style: surface(mut v,BG) }) { mut v =>
+        v.scroll("content",ui.Box { h: .Fill,pad: ui.Insets.all(20.0),gap: 16.0 }) { mut v =>
+            v.row("heading",ui.Box { align: .Center }) { mut v =>
+                v.text("title","History preview",font(mut v,18.0,INK,ui.FACE_SEMIBOLD))
+                v.describe_heading()
+                v.space()
+                quiet(mut v,"back",if p.edited { "Edit commits" } else { "Change strategy" },.Cancel)
+            }
+            preview_tip(a,mut v,width,plan.branch,plan.head,p.local,true)
+            preview_tip(a,mut v,width,other,request.id,p.incoming,false)
+            history_panel(mut v,width,p,.Unchanged,p.local,palette,false)
+            history_panel(mut v,width,p,effect,kept,palette,true)
+            let detail = match effect {
+                .Unchanged => "The current branch already contains all incoming commits."
+                .Advance => "Move the branch to the incoming tip. All commit IDs stay the same."
+                .Join => "One new commit joins the two histories. Existing commit IDs stay the same."
+                .Stage => "Stage the combined changes. The current branch stays in place until you commit."
+                .Replay => if p.edited { "The plan turns ${commit_count(p.local)} into ${commit_count(kept)}. Commit IDs may change." }
+                    else { "Replay ${commit_count(p.local)} after the incoming work. Avoid rewriting commits others use." }
+            }
+            v.text_box("detail",detail,.Fixed(width),.Hug,font(mut v,13.0,SOFT,ui.FACE_REGULAR))
+            if !a.studio.directed() && p.incoming > 0 {
+                v.row("compare",ui.Box { gap: 8.0,align: .Center }) { mut v =>
+                    button(mut v,"try",if p.rebase { "Try merge instead" } else { "Try rebase instead" },.Alternative,false)
+                    if !a.studio.future.commits.is_empty() && w>=390.0 { txt(mut v,"key","Space   ·   Now / After",11.5,DIM) }
+                }
+            }
+            if !p.conflict && !p.squash && (p.incoming > 0 || p.edited) && a.studio.future.commits.is_empty() {
+                v.text_box("range","One branch tip is outside the loaded graph. Load more history to compare individual commits.",.Fixed(width),.Hug,font(mut v,12.5,DIM,ui.FACE_MEDIUM))
+            }
+            if !p.conflict {
+                let subject = if request.join_message != "" { "Merge subject   ${request.join_message}" } else { "" }
+                if subject != "" { v.text_box("message",subject,.Fixed(width),.Hug,font(mut v,13.0,INK,ui.FACE_MEDIUM)) }
+                txt(mut v,"recovery","Manual recovery only",12.0,GOLD)
+            }
+            if p.conflict {
+                v.text_box("warning","Conflicts predicted. Resolve and stage affected files in Changes before continuing.",.Fixed(width),.Hug,font(mut v,13.0,GOLD,ui.FACE_MEDIUM))
+            }
+        }
+    }
+}

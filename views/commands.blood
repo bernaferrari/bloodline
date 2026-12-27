@@ -1,0 +1,34 @@
+namespace lizard
+
+priv fn palette(a: App, mut v: ui.View<Msg>, w: f32) {
+    let rows = a.palette_rows()
+    v.col("summary",ui.Box { h: .Fill,gap: 12.0,pad: ui.Insets.all(18.0) }) { mut v =>
+        v.row("heading",ui.Box { align: .Center,gap: 8.0 }) { mut v =>
+            headline(mut v,a.translate("Commands"))
+            if a.repo.session != "" { badge(mut v,"session",a.translate("In progress"),GOLD) }
+            v.space()
+            quiet(mut v,"close",a.translate("Close"),.Cancel)
+        }
+        search_box(mut v,"draft",a.translate("Search actions or type a shortcut"),a.draft,false) { move text => .Edit(move text) }
+        if rows.is_empty() { txt(mut v,"empty",a.translate("No commands match this selection."),13.0,SOFT) }
+        v.scroll("commands",ui.Box { h: .Fill,gap: 2.0 }) { mut v =>
+            let size = std.num.max(3i64,((a.body_height(v.height())-160.0)/37.0).to_i64()).to_u64()
+            let start = a.cursor.saturating_sub(size-1)
+            for i in start..rows.len() {
+                let item = rows[i]
+                v.row_ix(i,ui.Box { h: .Fixed(35.0),pad: ui.Insets.xy(11.0,0.0),align: .Center,gap: 9.0,style: clickable(mut v,i == a.cursor,7.0) }) { mut v =>
+                    v.on_click(.MenuChoice(i))
+                    if w>=400.0 { v.text_box("group",item.group,.Fixed(78.0),.Hug,font(mut v,11.5,DIM,ui.FACE_MEDIUM)) }
+                    let room = if w>=400.0 { w-235.0 } else { w-138.0 }
+                    txt(mut v,"name",fit(mut v,item.label,room,13.0,ui.FACE_MEDIUM),13.0,if i==a.cursor { ACCENT } else { INK })
+                    if item.checked { txt(mut v,"current","✓",12.0,ACCENT) }
+                    v.space()
+                    if item.key != "" { txt(mut v,"key",item.key,12.0,SOFT) }
+                    else if i == a.cursor { txt(mut v,"next","↵",14.0,ACCENT) }
+                }
+                v.describe(if i==a.cursor { ui.SELECTED } else { 0u8 },item.label)
+            }
+        }
+        txt(mut v,"hint",a.translate("↑ ↓   Choose      ↵   Open      Esc   Close"),12.0,DIM)
+    }
+}

@@ -1,0 +1,85 @@
+namespace lizard
+
+priv fn search_bar(a: App, mut v: ui.View<Msg>) {
+    v.row("find", ui.Box { h: .Fixed(46.0), align: .Center, gap: 8.0, pad: ui.Insets.xy(12.0, 0.0), style: surface(mut v, BG) }) { mut v =>
+        input(mut v,"query","Find in selection",a.needle,BG) { move text => .Needle(move text) }
+        let pos = if a.hits.is_empty() { 0u64 } else { a.hit+1 }
+        txt(mut v, "count", "$pos / ${a.hits.len()}", 12.0, SOFT)
+        button(mut v, "previous", "↑", .Hit(false), false)
+        button(mut v, "next", "↓", .Hit(true), false)
+        button(mut v, "close", "Done", .FindPatch, false)
+    }
+}
+
+priv fn cell(a: App, mut v: ui.View<Msg>, w: f32, left: bool, index: Option<u64>, rows: u64, cols: CodeRoom, row: u64, at: ui.ListAt, h: f32) {
+    let key = if left { "before" } else { "after" }
+    let .Some(i) = index else { v.rect(key, ui.Box { w: .Fixed(w), h: .Fill, style: surface(mut v, NAV) }); return }
+    let line = a.patch.lines[i]
+    let bg = if a.matching(i) { DIFF_HIT } else { match line.tone { .Removed => DIFF_DEL, .Added => DIFF_ADD, _ => BG } }
+    let change = a.can_partial() && (line.tone==.Added || line.tone==.Removed)
+    let press: Msg = if change && a.selecting_lines() { .Line(i) } else { .Expand(i) }
+    let text = line.code()
+    let parts = pieces(text,cols)
+    let shape = ui.Box { w: .Fixed(w), h: .Fixed(LINE_H), gap: 5.0, align: .Center, pad: ui.Insets.xy(6.0, 0.0) }
+    if rows == 1 {
+        shape.style = surface(mut v,bg)
+        v.row(key,shape) { mut v =>
+            v.on_click(press.clone())
+            cell_line(a,mut v,i,left,text,parts[0],true,row,at,h)
+        }
+        return
+    }
+    v.col(key,ui.Box { w: .Fixed(w),h: .Fill,style: surface(mut v,bg) }) { mut v =>
+        v.on_click(press.clone())
+        for n in 0..parts.len() { v.row_ix(n,shape) { mut v => cell_line(a,mut v,i,left,text,parts[n],n==0,row,at,h) } }
+    }
+}
+
+priv fn cell_line(a: App, mut v: ui.View<Msg>, i: u64, left: bool, text: str, part: lizard.core.DiffSpan, first: bool, row: u64, at: ui.ListAt, h: f32) {
+    let line = a.patch.lines[i]
+    let n = if left { line.old } else { line.new }
+    if a.can_partial() {
+        let change = first && (line.tone==.Added || line.tone==.Removed)
+        if change && a.selecting_lines() { selected_box(a,mut v,i,row,at,h) }
+        else if change {
+            let reverse = a.target is .Some(.File { side:.Index,.. })
+            v.text_box("part",if reverse { "−" } else { "+" },.Fixed(14.0),.Hug,font(mut v,14.0,diff_action(a),ui.FACE_MEDIUM))
+            v.on_click(.Line(i))
+            v.describe(0,if reverse { "Unstage line $n" } else { "Stage line $n" })
+        } else { v.spacer("space",.Fixed(14.0),.Hug) }
+    }
+    v.text_box("number", if first && n > 0 { "$n" } else { "" }, .Fixed(27.0), .Hug, v.style(ui.Style { color: .Some(color(if a.has_note(i) { GOLD } else { DIM })), font: ui.Font.aligned(10.5,ui.FACE_MONO,.Right) }))
+    let name = if a.file < a.patch.files.len() { a.patch.files[a.file].name.clone() } else { "" }
+    let ink = match line.tone { .Removed | .Added => INK, _ => SOFT }
+    source_runs(mut v,text,name,part,11.5,ink,a.workspace.preferences.syntax && line.tone != .Note,a.patch.changed(i),mark_color(line.tone))
+}
+
+priv fn split_view(a: App, mut v: ui.View<Msg>, w: f32, h: f32) {
+    let rows = a.patch.pairs
+    let side = (w-1.0)/2.0
+    let cols = columns_in(a,mut v,if a.can_partial() { side-62.0 } else { side-43.0 },11.5)
+    let (at,max) = patch_at(a,rows.len(),h,cols)
+    v.list("splitview", ui.Box { h: .Fill, style: surface(mut v, BG) }, at) { mut v =>
+        for i in at.first..at.end {
+            let pair = rows[i]
+            let tall = patch_rows(a,i,cols)
+            v.row_ix(i, ui.Box { h: .Fixed(tall.to_f32()*LINE_H), align: .Center }) { mut v =>
+                if pair.left is .Some(n) && (a.patch.lines[n].tone == .Hunk || a.patch.lines[n].tone == .File) {
+                    v.row("heading", ui.Box { h: .Fill, align: .Center, pad: ui.Insets.xy(9.0, 0.0), style: surface(mut v, if a.matching(n) { DIFF_HIT } else if a.patch.lines[n].tone == .Hunk { HUNK } else { PANEL }) }) { mut v =>
+                        let line = a.patch.lines[n]
+                        let editable = a.can_partial() && line.tone==.Hunk && line.part<a.patch.hunks.len()
+                        if editable { v.on_click(.Hunk(line.part)) }
+                        let value = if line.tone==.Hunk { hunk_title(line.text) } else { line.text.clone() }
+                        txt(mut v,"value",fit(mut v,value,if editable { w-153.0 } else { w-24.0 },11.5,ui.FACE_MEDIUM),11.5,if line.tone==.File { INK } else { DIM })
+                        if editable { v.space(); txt(mut v,"action",hunk_action(a,n),11.5,diff_action(a)) }
+                    }
+                } else {
+                    cell(a, mut v, side, true, pair.left, tall, cols, i, at, h)
+                    rule(mut v, "mid", true)
+                    cell(a, mut v, side, false, pair.right, tall, cols, i, at, h)
+                }
+            }
+        }
+    }
+    patch_wheel(a,mut v,max,at,cols,11.5)
+}

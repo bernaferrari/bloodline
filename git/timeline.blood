@@ -1,0 +1,268 @@
+namespace lizard.git
+
+pub fn valid_oid(value: str) -> bool {
+    if value.len() != 40 && value.len() != 64 { return false }
+    for c in value.chars() {
+        if !(c >= '0' && c <= '9') && !(c >= 'a' && c <= 'f') { return false }
+    }
+    true
+}
+
+priv fn ledger_path(dir: str) -> str { std.path.join(dir, "lizard-blood-v1.json") }
+
+pub fn timeline(dir: str) -> lizard.core.Timeline needs { std.sys.Fs } fails { Problem } {
+    let path = ledger_path(dir)
+    let st = try { std.sys.Fs.lstat(path)? } catch {
+        std.sys.IoError { kind: .NotFound, .. } => return lizard.core.Timeline {}
+        std.sys.IoError { .. } => fail Problem { message: "Cannot read this worktree’s activity." }
+    }
+    if st.kind != .File || st.len > 4 * 1024 * 1024 || st.nlink > 1 {
+        fail Problem { message: "The activity journal is too large or is not a regular file." }
+    }
+    let text = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => fail Problem { message: "Cannot read this worktree’s journal." }
+    }
+    let t = try { std.json.decode<lizard.core.Timeline>(text)? } catch {
+        std.json.Bad { .. } => fail Problem { message: "Cannot decode this worktree’s journal." }
+    }
+    if t.version != 1 || t.cursor > t.entries.len() { fail Problem { message: "Unsupported activity journal." } }
+    t
+}
+
+priv fn persist(dir: str, t: lizard.core.Timeline) needs { std.sys.Fs } fails { Problem } {
+    let text = std.json.encode(t)
+    if text.len() > 4 * 1024 * 1024 { fail Problem { message: "The activity journal has reached its limit." } }
+    try { std.sys.Fs.write_durable(ledger_path(dir), text, .Stable)? }
+    catch { std.sys.IoError { .. } => fail Problem { message: "Could not persist the recovery journal. Refresh before retrying." } }
+}
+
+priv fn fingerprint(root: str, index: str) -> str needs { std.sys.Process, std.sys.Env, Interest } fails { Problem } {
+    // hash-object is used without -w. An empty input needs its own sentinel,
+    // because a closed stdin is different from an empty pipe on some hosts.
+    if index.is_empty() { return "empty" }
+    invoke(root, ["hash-object", "--stdin"], false, index)?.trim()
+}
+
+priv fn pin(root: str, id: str) needs { std.sys.Process, std.sys.Env, Interest } fails { Problem } {
+    if id == "" { return }
+    if !valid_oid(id) { fail Problem { message: "Cannot retain a malformed recovery object." } }
+    let _ = run(root, ["update-ref", "--no-deref", "refs/lizard/safety/$id", id.clone()])?
+}
+
+priv fn target_ref(p: lizard.core.Plan) -> str {
+    match p.action {
+        .Run(r) => if r.op.rewrites() { "refs/heads/${p.branch}" } else { "" }
+        .Record(_) | .CommitAll(_) | .Commit(_) => "refs/heads/${p.branch}"
+        .Tag { name, .. } => "refs/tags/$name"
+        .Branch { name, .. } => "refs/heads/$name"
+        _ => ""
+    }
+}
+
+priv fn resolve_ref(root: str, reference: str) -> str needs { std.sys.Process, std.sys.Env, Interest } fails { Problem } {
+    if !(reference.starts_with("refs/heads/") || reference.starts_with("refs/tags/")) {
+        fail Problem { message: "Invalid recovery reference." }
+    }
+    let _ = run(root, ["check-ref-format", reference.clone()])?
+    line(root, ["rev-parse", "--revs-only", "--end-of-options", reference.clone()])?
+}
+
+priv fn begin(p: lizard.core.Plan, mut t: lizard.core.Timeline) needs { std.sys.Process, std.sys.Env, std.sys.Fs, Interest } fails { Problem } {
+    let reference = target_ref(p)
+    let before = if reference == "" { line(p.root, ["write-tree"])? } else { resolve_ref(p.root, reference)? }
+    if (p.action is .Branch { .. } || p.action is .Tag { .. }) && before != "" {
+        fail Problem { message: "That name already exists. Choose another." }
+    }
+    pin(p.root, before)?
+    let item = lizard.core.Receipt {
+        command: p.command.clone(), branch: p.branch.clone(), head: p.head.clone(),
+        reference, before, before_index: fingerprint(p.root, p.index)?
+    }
+    t.pending = true
+    t.direction = "apply"
+    t.pending_entry = item
+    persist(p.dir, t)?
+}
+
+priv fn complete(p: lizard.core.Plan, mut t: lizard.core.Timeline, success: bool) needs { std.sys.Process, std.sys.Env, std.sys.Fs, Interest } fails { Problem } {
+    let entry = t.pending_entry.clone()
+    entry.after = if entry.reference == "" { line(p.root, ["write-tree"])? } else { resolve_ref(p.root, entry.reference)? }
+    entry.after_index = fingerprint(p.root, run(p.root, ["ls-files", "--stage", "-z"])?)?
+    if success || entry.before != entry.after || entry.before_index != entry.after_index {
+        pin(p.root, entry.after)?
+        if !success { entry.command = "Interrupted   ${entry.command}" }
+        if entry.reference != "" && entry.before_index != entry.after_index { entry.reversible = false }
+        t.record(move entry)
+    } else {
+        t.pending = false
+        t.pending_entry = lizard.core.Receipt {}
+        t.direction = ""
+    }
+    persist(p.dir, t)?
+}
+
+priv fn recovery(root: str, dir: str, index: str, redo: bool) -> (Vec<str>, str) needs { std.sys.Process, std.sys.Env, std.sys.Fs, Interest } fails { Problem } {
+    let t = timeline(dir)?
+    let .Some(item) = t.boundary(redo) else { fail Problem { message: "No matching recovery step. Refresh Activity." } }
+    let (branch, head) = identity(root)?
+    let expected = if redo { item.before.clone() } else { item.after.clone() }
+    let desired = if redo { item.after.clone() } else { item.before.clone() }
+    let source = if redo { item.before_index.clone() } else { item.after_index.clone() }
+    let current_ref = "refs/heads/$branch"
+    let expected_head = if current_ref == item.reference { expected.clone() } else { item.head.clone() }
+    if branch != item.branch || head != expected_head || fingerprint(root, index)? != source {
+        fail Problem { message: "The branch or staged files have changed outside this step. Recovery stopped." }
+    }
+    if (desired != "" && !valid_oid(desired)) || (expected != "" && !valid_oid(expected)) {
+        fail Problem { message: "Invalid recovery object." }
+    }
+    if item.landing is .Some(landing) {
+        return recover_landing(root,dir,item,landing,redo,t.entries.len())?
+    }
+    let args: Vec<str> = []
+    let preview = ""
+    if item.reference == "" {
+        if desired == "" { fail Problem { message: "Missing index snapshot." } }
+        args = ["read-tree", desired.clone()]
+        preview = run(root, ["diff", "--cached", "-R", "--no-ext-diff", "--no-textconv", desired.clone(), "--"])?
+    } else {
+        if resolve_ref(root, item.reference)? != expected { fail Problem { message: "This ref moved. Nothing was changed." } }
+        if item.reference != current_ref && item.reference.starts_with("refs/heads/") {
+            for field in run(root, ["worktree", "list", "--porcelain", "-z"])?.split("\x00") {
+                if field == "branch ${item.reference}" { fail Problem { message: "Another worktree is using this branch." } }
+            }
+        }
+        args = ["update-ref", "--no-deref"]
+        if desired == "" { args.push("-d") }
+        args.push(item.reference.clone())
+        if desired != "" { args.push(desired.clone()) }
+        args.push(expected.clone())
+        let from = if expected == "" { "absent" } else { expected.clone() }
+        let to = if desired == "" { "absent" } else { desired.clone() }
+        preview = "${item.command}\n${item.reference}\nFrom $from\nTo $to\nYour working files and index stay in place."
+    }
+    (move args, move preview)
+}
+
+priv fn restore(p: lizard.core.Plan, mut t: lizard.core.Timeline, redo: bool) needs { std.sys.Process, std.sys.Env, std.sys.Fs, Interest } fails { Problem } {
+    let (args, preview) = recovery(p.root, p.dir, p.index, redo)?
+    if preview != p.preview || explain(args) != p.command { fail Problem { message: "Recovery changed since review." } }
+    let .Some(item) = t.boundary(redo) else { fail Problem { message: "This step is unavailable." } }
+    t.pending = true
+    t.pending_entry = move item
+    t.direction = if redo { "redo" } else { "undo" }
+    persist(p.dir, t)?
+    let _ = run(p.root, args)?
+    if redo { t.cursor += 1 } else { t.cursor -= 1 }
+    t.pending = false
+    t.direction = ""
+    t.pending_entry = lizard.core.Receipt {}
+    persist(p.dir, t)?
+}
+
+// A crash between recording intent and publishing the receipt leaves a
+// checkpoint. Reconciliation never reruns the interrupted command.
+priv fn inspect_pending(root: str, index: str, t: lizard.core.Timeline) -> (str, bool) needs { std.sys.Process, std.sys.Env, Interest } fails { Problem } {
+    if !t.pending { fail Problem { message: "No interrupted operation to review." } }
+    let item = t.pending_entry
+    let state = fingerprint(root, index)?
+    let value = if item.reference == "" { "" } else { resolve_ref(root, item.reference)? }
+    let from = state == item.before_index && (item.reference == "" || value == item.before)
+    let to = state == item.after_index && (item.reference == "" || value == item.after)
+    let known = item.reversible && (from || to)
+    let description = if !item.reversible { "The index alone cannot confirm this operation. Verify the affected branches and working files before continuing." }
+        else if from { "The original state is present." } else if to { "The resulting state is present." }
+        else { "Git changed during this step. The current state will be kept as a new recovery boundary." }
+    let text = "Interrupted operation\n${item.command}\n\n$description\n\nIndex   $state\nRef   $value\nOnly the journal will change. No files will be overwritten."
+    (text, known)
+}
+
+priv fn reconcile(p: lizard.core.Plan, mut t: lizard.core.Timeline) needs { std.sys.Process, std.sys.Env, std.sys.Fs, Interest } fails { Problem } {
+    let (preview, known) = inspect_pending(p.root, p.index, t)?
+    if preview != p.preview { fail Problem { message: "Recovery state changed during review." } }
+    let item = t.pending_entry.clone()
+    if known {
+        let at_start = fingerprint(p.root, p.index)? == item.before_index &&
+            (item.reference == "" || resolve_ref(p.root, item.reference)? == item.before)
+        if t.direction == "undo" && at_start && t.cursor > 0 { t.cursor -= 1 }
+        if t.direction == "redo" && !at_start && t.cursor < t.entries.len() { t.cursor += 1 }
+    } else {
+        t.record(lizard.core.Receipt { command: "Kept after interruption   ${item.command}", reversible: false })
+    }
+    t.pending = false
+    t.direction = ""
+    t.pending_entry = lizard.core.Receipt {}
+    persist(p.dir, t)?
+}
+
+// Multi-path, sequencer and transport commands are explicit recovery
+// boundaries. A failed command may still have modified a checkout or remote.
+priv fn run_boundary(p: lizard.core.Plan, mut t: lizard.core.Timeline, args: Vec<str>) -> str needs { std.sys.Process, std.sys.Env, std.sys.Fs, Interest } fails { Problem } {
+    if !(p.action is .Run(change) && (change.op is .Configure(_) || change.op is .Lfs(_) || change.op.is_hook() || change.op is .Rules(_) || change.op.is_module())) { pin(p.root, p.head)? }
+    if p.action is .Run(r) {
+        if r.op == .Drop || r.op == .Pop { pin(p.root, r.id)? }
+        if r.op == .ForceDeleteBranch {
+            let tip = resolve_ref(p.root, "refs/heads/${r.value}")?
+            pin(p.root, tip)?
+        }
+    }
+    t.pending = true
+    t.direction = "apply"
+    let label = if p.action is .Run(r) && (r.op == .ReplayStack || r.op == .RollbackStack) {
+        "${r.op.title()}   ·   ${p.preview}"
+    } else { p.command.clone() }
+    t.pending_entry = lizard.core.Receipt {
+        command: label, branch: p.branch.clone(), head: p.head.clone(), before: p.head.clone(),
+        reversible: false, before_index: fingerprint(p.root, p.index)?
+    }
+    persist(p.dir, t)?
+    let result = try {
+        if p.action is .ResolveAndStage { path, changed, .. } {
+            let full = std.path.join(p.root, path)
+            regular_or_missing(full)?
+            if (std.sys.Fs.resolve(full) ?? "") != full { fail Problem { message: "Refusing path outside checkout." } }
+            try { std.sys.Fs.write_durable(full, changed, .Stable)? }
+            catch { std.sys.IoError { .. } => fail Problem { message: "Could not write resolved file." } }
+            invoke(p.root, ["add", "--", path.clone()], false, "")?
+        }
+        else if p.action is .Run(r) && r.op == .DiscardAll {
+            let _ = invoke(p.root, ["checkout", "--", "."], false, "")?
+            if r.options is .Stash { untracked: true, .. } { invoke(p.root, ["clean", "-fd"], false, "")? } else { "" }
+        }
+        else if p.action is .Run(r) && r.op == .SetAsideSwitch {
+            let _ = invoke(p.root, ["stash", "push", "--include-untracked", "-m", "Set aside before switching to ${r.value}"], false, "")?
+            let sw = try invoke(p.root, args, false, "")
+            if sw is .Err(err) {
+                try { let _ = invoke(p.root, ["stash", "pop"], false, "")? }
+                catch { Problem { message } => fail Problem { message: "${err.message} (could not restore stash: $message)" } }
+                fail err.clone()
+            }
+            sw?
+        }
+        else if p.action is .Run(r) && r.op is .Lfs(kind) { publish_lfs(p,r,kind)? }
+        else if p.action is .Run(r) && r.op.is_hook() { publish_hook(p,r)? }
+        else if p.action is .Run(r) && r.op.is_module() { publish_module(p,r)? }
+        else if p.action is .Run(r) && (r.op == .ReplayStack || r.op == .RollbackStack) { publish_series(p,r)? }
+        else if p.action is .Run(r) && (r.op == .Rebase || r.op == .EditTodo) && !r.steps.is_empty() { edited_rebase(p.root,args,sequence(p.root,r.steps)?)? }
+        else { invoke(p.root, args, false, if (p.action is .Run(change) && change.op is .Rules(_)) || p.action is .EditFile { .. } || p.action is .Discard { .. } || p.action is .Ignore(_) { p.preview.clone() } else { "" })? }
+    }
+    let entry = t.pending_entry.clone()
+    let (branch, head) = identity(p.root)?
+    entry.after = head.clone()
+    entry.after_index = fingerprint(p.root, run(p.root, ["ls-files", "--stage", "-z"])?)?
+    if result.is_ok() && p.landing is .Some(landing) && p.action is .Run(r) && branch == p.branch && head == r.id &&
+        (try verify_landing(p.root,p.dir,entry,landing)).is_ok() {
+        entry.landing = .Some(landing.clone())
+        entry.reference = "refs/heads/${p.branch}"
+        entry.reversible = true
+    }
+    if result.is_err() { entry.command = "Stopped   ${p.command}" }
+    t.record(move entry)
+    persist(p.dir, t)?
+    if result is .Err(problem) { fail problem.clone() }
+    if p.action is .Run(r) && r.op is .Lfs(kind) && kind.report() && result is .Ok(data) { return data.clone() }
+    if args[0] == "bisect" && result is .Ok(output) {
+        for line in output.lines() { if line.contains("first bad commit") { return line.clone() } }
+    }
+    p.command.clone()
+}

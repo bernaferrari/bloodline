@@ -1,0 +1,124 @@
+namespace lizard
+
+priv fn review_input(mut v: ui.View<Msg>, hint: str, value: str, filter: bool) {
+    let st = input_style(mut v, value == "", BG)
+    v.field(if filter { "filter" } else { "title" },hint,value,ui.FieldSpec { w: .Fill,h: .Fixed(32.0),style: st }) { move value =>
+        if filter { .ReviewFilter(move value) } else { .ReviewTitle(move value) }
+    }
+}
+
+priv fn review_composer(a: App, mut v: ui.View<Msg>, w: f32) {
+    let d = lizard.core.destination(a.repo.project)
+    let c = a.composer
+    v.col("composer",ui.Box { h: .Fill,gap: 12.0,pad: ui.Insets.all(18.0) }) { mut v =>
+        v.row("top",ui.Box { gap: 8.0,align: .Center }) { mut v =>
+            headline(mut v,if d.host == "gitlab.com" { "New merge request" } else { "New pull request" })
+            v.space()
+            quiet(mut v,"back",if a.busy { "Cancel" } else { "Back" },.Cancel)
+        }
+        txt(mut v,"project",fit(mut v,"${d.host}/${d.path}",w-42.0,13.0,ui.FACE_MEDIUM),13.0,SOFT)
+        rule(mut v,"sep",false)
+        if a.repo.branch != "" {
+            v.row("from",ui.Box { align: .Center,gap: 9.0 }) { mut v =>
+                txt(mut v,"label","From",12.0,DIM)
+                branch_name(mut v,"source",a.repo.branch,ACCENT,w-194.0)
+                v.space()
+                mono(mut v,"id",lizard.core.short(a.repo.head),12.0,SOFT)
+            }
+        }
+        let .Some(p) = c.proposal(a.repo) else {
+            txt(mut v,"problem",c.problem,12.5,GOLD)
+            for i in 0..a.repo.remotes.len() {
+                if a.repo.remotes[i] == "origin" { button(mut v,"sync","Open Sync",.Sync(i),false); break }
+            }
+            return
+        }
+        v.row("into",ui.Box { align: .Center,gap: 9.0 }) { mut v =>
+            txt(mut v,"label","Into",12.0,DIM)
+            branch_name(mut v,"dest",p.target,GREEN,w-255.0)
+            v.space()
+            if c.targets.len()>1 { quiet(mut v,"choose",if c.choosing { "Done" } else { "Change…" },.ChooseTarget) }
+            mono(mut v,"id",lizard.core.short(p.base),12.0,SOFT)
+        }
+        review_input(mut v,"Title for direct creation",c.title,false)
+        rule(mut v,"line",false)
+        if c.choosing {
+            txt(mut v,"choose","Destination on origin",12.5,SOFT)
+            if c.targets.len() > 7 { review_input(mut v,"Find a branch",c.filter,true) }
+            let q = std.text.lower(c.filter.trim())
+            v.scroll("branches",ui.Box { gap: 3.0,h: .Fill }) { mut v =>
+                let count = 0u64
+                for i in 0..c.targets.len() {
+                    let r = c.targets[i]
+                    if q != "" && !std.text.lower(r.name).contains(q) { continue }
+                    count += 1
+                    v.row_ix(i,ui.Box { align: .Center,pad: ui.Insets.xy(9.0,8.0),gap: 8.0,style: clickable(mut v,c.selected == i,7.0) }) { mut v =>
+                        v.on_click(.ReviewTarget(i))
+                        branch_name(mut v,"ref",r.name,if c.selected == i { GREEN } else { INK },w-178.0)
+                        v.space()
+                        mono(mut v,"id",lizard.core.short(r.id),11.5,SOFT)
+                    }
+                }
+                if count == 0 { txt(mut v,"none","No matching branches",12.5,DIM) }
+            }
+            return
+        }
+        let .Some(changes) = c.changes else {
+            if a.busy { txt(mut v,"reading","Comparing commits and files…",13.0,SOFT) }
+            else { button(mut v,"retry","Compare again",.ReviewTarget(c.selected),false) }
+            return
+        }
+        if changes.count == 0 { txt(mut v,"empty","The destination already includes these commits.",13.0,SOFT); return }
+        review_contents(mut v,changes,w)
+        rule(mut v,"footer",false)
+        if p.url() == "" { txt(mut v,"limit","Use a single line of up to 256 bytes.",12.5,GOLD) }
+        else if a.busy { txt(mut v,"waiting","Checking origin and branch tips…",13.0,SOFT) }
+        else {
+            txt(mut v,"share",if p.title != "" && d.prefill() { "Browser links include branches and title." } else { "Branch names appear in the URL." },12.0,SOFT)
+            v.row("buttons",ui.Box { align: .Center }) { mut v =>
+                if p.title!="" { button(mut v,"direct","Create here…",.Publish(.Create),false) }
+                else { txt(mut v,"scope","Submit in browser",12.0,DIM) }
+                v.space()
+                button(mut v,"continue","Continue on ${d.label}",.ContinueReview,true)
+            }
+        }
+    }
+}
+
+priv fn review_contents(mut v: ui.View<Msg>, r: lizard.core.ReviewRange, w: f32) {
+    v.row("summary",ui.Box { align: .Center,gap: 8.0 }) { mut v =>
+        txt(mut v,"commits",if r.count == 1 { "1 commit" } else { "${r.count} commits" },13.0,INK)
+        txt(mut v,"count",if r.total == 1 { "1 file" } else { "${r.total} files" },13.0,SOFT)
+        v.space()
+        mono(mut v,"plus","+${r.added}",12.0,GREEN)
+        mono(mut v,"minus","−${r.removed}",12.0,RED)
+    }
+    v.scroll("proposed",ui.Box { h: .Fill,gap: 7.0 }) { mut v =>
+        for i in 0..r.commits.len() {
+            let c = r.commits[i]
+            v.col("commit$i",ui.Box { gap: 5.0,pad: ui.Insets.xy(11.0,9.0),style: surface(mut v,PANEL) }) { mut v =>
+                txt(mut v,"title",fit(mut v,c.subject,w-76.0,13.0,ui.FACE_MEDIUM),13.0,INK)
+                v.row("by",ui.Box { align: .Center,gap: 8.0 }) { mut v =>
+                    txt(mut v,"author",fit(mut v,c.author,w-161.0,12.0,ui.FACE_MEDIUM),12.0,SOFT)
+                    v.space()
+                    mono(mut v,"id",lizard.core.short(c.id),11.5,ACCENT)
+                }
+            }
+        }
+        if r.count > r.commits.len() { txt(mut v,"limited","Showing the newest 60 commits",12.0,DIM) }
+        if r.total > 0 { txt(mut v,"title","Changed files",12.5,SOFT) }
+        for i in 0..r.files.len() {
+            let f = r.files[i]
+            v.row("file$i",ui.Box { align: .Center,gap: 9.0,pad: ui.Insets.xy(6.0,3.0) }) { mut v =>
+                mono(mut v,"path",fit(mut v,f.name,w-199.0,12.0,ui.FACE_MONO),12.0,INK)
+                v.space()
+                if !f.readable { txt(mut v,"binary","Binary",12.0,DIM) }
+                else {
+                    mono(mut v,"new","+${f.added}",12.0,GREEN)
+                    mono(mut v,"old","−${f.removed}",12.0,RED)
+                }
+            }
+        }
+        if r.total > r.files.len() { txt(mut v,"truncated","Showing the first 100 files",12.0,DIM) }
+    }
+}

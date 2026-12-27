@@ -1,0 +1,395 @@
+namespace lizard
+
+// Single ticket gate for asynchronous results. A late reply must never
+// move selection, replace a draft or authorize a write on another checkout.
+pub fn App.accept(mut a: App, move reply: Reply) {
+    // It has its own clock and never answers something a person asked for.
+    if reply.outcome is .Arrived(_) { return }
+    if reply.ticket != a.ticket { return }
+    if reply.outcome is .Impact { first,sizes } {
+        if a.sky.open && a.sky.first == first { a.sizes = sizes.clone() }
+        else { a.sky.measured = std.u64.MAX }
+        return
+    }
+    if reply.outcome is .Observed(value) {
+        if value != "" && value != a.repo.observed {
+            a.marks = []
+            a.stale = true
+            if a.form == .Integration && !a.busy && !a.picker.open {
+                a.plan = .None
+                a.detail = ""
+                a.queue(.Live(a.repo.root.clone()))
+            }
+        }
+        return
+    }
+    if reply.outcome is .Appearance(dark) { a.system_light = !dark; return }
+    if a.code.open { a.accept_code(move reply.outcome); return }
+    if reply.outcome is .DeviceCode(code) { a.login_code = code.clone(); return }
+    let interrupted = std.mem.replace(mut a.navigation.interrupted,false)
+    a.navigation.request = .None
+    a.login_code = ""
+    a.locked = false
+    a.busy = false
+    a.diff_read = .Idle
+    a.transport = false
+    a.stopping = false
+    let wrote = std.mem.replace(mut a.writing, false)
+    if wrote && a.form==.Submodule { a.module_patch = lizard.core.Patch {}; a.module_info = .None; a.module_input = .None }
+    let deciding = std.mem.replace(mut a.recording_decision,false)
+    // A patch can finish in the same frame as its history load. Keep
+    // decoded portraits queued until the window has uploaded them.
+    if reply.outcome is .Loaded { .. } {
+        a.media.reset = true
+        a.media.portraits = move reply.portraits
+    } else if reply.outcome is .Slice { .. } || reply.outcome is .Scoped { .. } {
+        for photo in move reply.portraits {
+            if a.media.portraits.len() >= 64 { break }
+            a.media.portraits.push(move photo)
+        }
+    }
+    // A sheet shows its own problems and keeps what was typed.
+    if a.sheet != .None && reply.outcome is .Failed(message) { a.sheet_problem = message.clone(); a.issues.searching = false; a.assist.asking = false; return }
+    match move reply.outcome {
+        .Ran(run) => a.accept_run(move run)
+        .Issues(hits) => a.accept_issues(move hits)
+        .Briefed(b) => a.accept_brief(move b)
+        .KeyKept(p) => a.keep_provider(move p)
+        .KeyForgotten => a.forget_provider_key()
+        .Advised(advice) => a.accept_advice(move advice)
+        .Counted(data) => a.accept_stats(move data)
+        .Browsed(entries) => a.accept_browse(move entries)
+        .Appearance(_) | .Code(_) | .Arrived(_) => {}
+        .Origins(page) => if a.form == .Origins { a.accept_origins(move page) }
+        .Analysis { head,other,rebase,facts } => if a.form == .Integration && eligible(a,a.studio.peer) {
+            let (dest,source) = a.pair(rebase)
+            if dest.id == head && source.id == other {
+                if rebase { a.studio.trees.replay_facts = .Some(move facts) }
+                else { a.studio.trees.join_facts = .Some(move facts) }
+            }
+        }
+        .Branches { data,left: x,right: y,directed } => if a.form == .Integration && eligible(a,a.studio.peer) && directed == a.studio.directed() {
+            let (left,right) = a.pair(false)
+            if data.left == left.id && data.right == right.id && x == full_ref(left) && y == full_ref(right) { a.studio.trees = move data }
+        }
+        .Live(snapshot) => if a.form == .Integration { a.refresh_join(move snapshot) }
+        .Remaining(todo) => if a.repo.paused && a.repo.session == "rebase-merge" {
+            a.form = .Integration
+            a.studio = Studio { editing: true,choice: 1,todo_stamp: move todo.stamp,todo_branch: move todo.branch,
+                original: todo.steps.clone(),steps: move todo.steps }
+            a.notice = ""
+            a.draft = ""
+        }
+        .Replay(steps) => if a.form == .Integration {
+            a.studio.history = DraftHistory {}
+            a.studio.folds = .None
+            a.studio.original = steps.clone()
+            a.studio.steps = move steps
+            a.studio.cursor = 0
+            a.studio.editing = true
+        }
+        .Submodule(info) => if a.repo.root == info.root {
+            if a.form != .Submodule { a.module_back = a.form }
+            a.form = .Submodule
+            a.module_input = .None
+            a.module_info = .Some(move info)
+        }
+        .Flow(config) => a.open_flow(move config)
+        .HookFile(file) => if a.form==.Settings && file.root==a.repo.root { a.hook = .Some(move file) }
+        .RuleBook(book) => if a.form==.Settings && book.root==a.repo.root { a.rules = .Some(move book) }
+        .Lfs(inventory) => if a.form == .Settings && a.repo.root == inventory.root {
+            a.lfs.inventory = .Some(move inventory)
+            a.lfs.selected = .None
+            a.lfs.filter()
+        }
+        .LfsReport(report) => if a.form==.Settings && a.lfs.sync && report.remote==a.lfs.remote {
+            a.patch = std.mem.replace(mut a.module_patch,lizard.core.Patch {})
+            a.lfs.report = .Some(move report)
+            a.detail = ""
+            a.wide = false
+        }
+        .LfsSaved => a.notice = "Exported a verified copy. The checkout is unchanged."
+        .Configuration(info) => a.config = .Some(move info)
+        .External(tool) => a.handoff = .Some(move tool)
+        .Group(plans) => { a.group = move plans; a.group_trust = false }
+        .Inbox(items) => { a.requests = move items; a.reviewing = .None; if wrote { a.notice = "Decision recorded" } }
+        .DeviceCode(_) => {}
+        .SignedIn(name) => { a.account = move name; a.removing = false }
+        .SignedOut => { a.account = ""; a.removing = false; a.notice = "Removed the saved GitHub sign-in." }
+        .ReviewRange(changes) => if a.form == .Reviews && a.composing { a.composer.changes = .Some(move changes) }
+        .Discussion(info) => if a.form==.Reviews && info.project==a.repo.project && info.root==a.repo.root && a.pull is .Some(i) {
+            if a.pulls is .Some(items) && i<items.len() && items[i].number==info.review.number {
+                if info.cursor.page>1 {
+                    if std.mem.replace(mut a.discussion,.None) is .Some(old) {
+                        old.append(move info)
+                        a.discussion=.Some(move old)
+                    }
+                    return
+                }
+                let .Some(updated) = std.mem.replace(mut a.pulls,.None) else { return }
+                if updated[i].head==info.review.head && updated[i].base==info.review.base {
+                    info.review.checks = updated[i].checks.clone()
+                    info.review.failures = updated[i].failures
+                    info.review.waiting = updated[i].waiting
+                    info.review.decision = updated[i].decision.clone()
+                }
+                updated[i] = info.review.clone()
+                a.pulls = .Some(move updated)
+                a.discussion = .Some(move info)
+            }
+        }
+        .Published(message) => {
+            a.composing = false
+            a.discussion = .None
+            a.publishing = .None
+            a.pulls = .None
+            a.pull = .None
+            a.form = .Reviews
+            a.notice = move message
+        }
+        .ComposerLink(url) => if a.form == .Reviews && a.composing && !a.read_only { a.browser = move url }
+        .Reviews(list) => a.pulls = .Some(move list)
+        .Picture(photo) => a.media.incoming = .Some(move photo)
+        .Observed(_) | .Impact { .. } => {}
+        .Containing(refs) => {
+            a.notice = "${refs.len()} branches contain ${lizard.core.short(a.oid())}. Press Escape to return."
+            a.containing = .Some(move refs)
+            a.find_ref = true
+            a.ref_query = ""
+            a.nav_offset = 0
+            a.rebuild_nav()
+        }
+        .Server(s) => if a.exchange is .Some(x) && x.remote == s.remote && x.head == s.head && x.branch == s.branch && x.route == s.route {
+            a.server = .Some(move s)
+        } else { a.error = "Tracking branch changed. Reopen Sync." }
+        .Exchange(x) => {
+            let current = x.checked_out && x.head == a.repo.head && x.branch == a.repo.branch
+            let inspected = !x.checked_out && a.page == .History && a.focused(lizard.core.Ref { kind:.Local,name:x.branch.clone(),id:x.head.clone() })
+            if current || inspected { a.exchange = .Some(move x) }
+            else { a.error = "Checkout changed. Refresh before syncing." }
+        }
+        .Failed(message) => {
+            if interrupted { a.select(a.selected) }
+            a.resume_module = ""
+            if wrote && a.form==.Settings && a.lfs.sync {
+                a.patch = std.mem.replace(mut a.module_patch,lizard.core.Patch {})
+                a.lfs.report = .None
+                a.detail = ""
+                a.wide = false
+            }
+            a.studio.inspect_files = false
+            a.resume = .None
+            a.resume_pick = .None
+            // A name Git refused stays in the dialog to be corrected.
+            let naming = a.form == .Branch || a.form == .Tag
+            if wrote && !(a.form == .Settings && a.lfs.inventory.is_some()) && a.form != .Account && a.form != .Reviews && !naming && !deciding {
+                a.patch = lizard.core.Patch {}
+                a.target = .None
+                a.form = .None
+                a.detail = ""
+                a.open(a.repo.root.clone())
+                a.notice = message.clone()
+                return
+            }
+            if !(message.contains("overwritten") || message.contains("Please commit your changes or stash them")) {
+                a.pending_switch_branch = ""
+            }
+            a.error = message.clone()
+            a.notice = ""
+        }
+        .Prepared { plan, patch } => {
+            if a.asks(plan) { a.preview = move patch; a.plan = .Some(move plan); return }
+            if plan.action is .Lines { .. } {
+                a.partial.previous = std.mem.replace(mut a.patch,lizard.core.Patch {})
+                a.partial.offset = a.patch_offset
+            } else { a.partial = Partial {} }
+            if a.form==.Submodule || (a.form==.Settings && (a.rules.is_some() || a.hook.is_some() || a.lfs.sync)) { a.module_patch = std.mem.replace(mut a.patch,lizard.core.Patch {}) }
+            if a.form == .Integration {
+                a.studio.future = lizard.core.forecast(a.repo,plan)
+                a.studio.after = !a.studio.future.commits.is_empty()
+                if a.studio.after { a.studio.offset = 0 }
+            }
+            a.files = false
+            let show_files = a.form == .Integration && a.studio.inspect_files && patch.files.len()>1 && plan.projection is .Some(shape) && !shape.conflict
+            a.studio.inspect_files = false
+            a.detail = ""
+            a.file = 0
+            a.patch_offset = 0
+            a.patch = move patch
+            a.finding = false
+            a.plan = .Some(move plan)
+            if show_files { a.toggle_files() }
+        }
+        .Editing(editor) => a.editor = .Some(move editor)
+        .Template(text) => a.import_message(text)
+        .Tree { location,items } => a.accept_tree(move location,move items)
+        .Scoped { branch,batch } => a.install_branch(move branch,move batch)
+        .Slice { batch, reset } => {
+            if reset { a.marks = [] }
+            a.repo.extend(move batch, reset)
+            a.limit = a.repo.commits.len()
+            if reset { a.query = ""; a.offset = 0 }
+            a.rows = lizard.core.filter(a.repo.commits, a.query)
+            if reset { a.select(0) }
+        }
+        .Compared { facts,patch } => if a.target is .Some(.Pair { .. }) {
+            a.comparison.facts = .Some(move facts)
+            a.patch = move patch
+        }
+        .Reviewed(patch) => {
+            a.patch = move patch
+            a.remember_diff()
+            a.land()
+        }
+        .MissingIdentity { name, email, action } => {
+            a.identity_prompt = .Some(IdentityPrompt { name, email, action })
+            a.error = "Set your Git author name and email to commit."
+        }
+        .Applied(command) => {
+            a.editor = .None
+            a.activity.push(command.clone())
+            a.notice = "Completed   $command"
+            if command.starts_with("git reset --soft HEAD~1") {
+                for c in a.repo.commits {
+                    if c.id == a.repo.head {
+                        a.message.subject = c.subject.clone()
+                        a.message.body = c.body.clone()
+                        break
+                    }
+                }
+                a.page = .Changes
+                a.notice = "Uncommitted HEAD. Changes are staged."
+            } else if command.starts_with("git commit") || a.form == .Commit {
+                a.message = lizard.core.Draft {}
+                a.description_open = false
+                a.drafts.remove(a.draft_key())
+                a.dirty = true
+            }
+            if !command.starts_with("git stash drop") { a.dropped_stash_id = ""; a.dropped_stash_msg = "" }
+            if command.starts_with("git fetch") { a.fetcher.refused = false }
+            if command.starts_with("git switch") { a.pending_switch_branch = "" }
+            a.form = .None
+            a.draft = ""
+            a.plan = .None
+            a.partial = Partial {}
+            a.open(a.repo.root.clone())
+        }
+        .Loaded { snapshot, id, label, limit } => {
+            a.navigation = Navigation {}
+            a.recent_diffs.clear()
+            a.hook = .None
+            a.rules = .None
+            a.lfs = LfsPanel {}
+            a.wide = false
+            a.group = []
+            a.group_trust = false
+            a.requests = []
+            a.reviewing = .None
+            a.server = .None
+            a.discussion = .None
+            a.publishing = .None
+            a.pulls = .None
+            a.pull = .None
+            a.home = false
+            a.destination = ""
+            a.source = ""
+            a.start = .Open
+            let same = snapshot.root == a.repo.root
+            let keep = same && id == a.scope_id
+            let prev = a.oid()
+            if !same { a.checkpoint(); a.places = Places {}; a.landing = .None } else { a.remember_page() }
+            let tab = a.workspace.visit(snapshot.root)
+            a.dirty = true
+            if !same {
+                a.trusted_dir = if a.read_only { "" } else { snapshot.git_dir.clone() }
+                a.activity = []
+                a.message = lizard.core.Draft {}
+                a.notice = ""
+                a.section = .Local
+                a.page = .History
+            } else if !a.read_only && snapshot.git_dir != "" {
+                a.trusted_dir = snapshot.git_dir.clone()
+            }
+            if !keep {
+                a.inspecting = false
+                a.filter_open = false
+                a.query = ""
+                a.offset = 0
+                if !same { a.base = "" }
+                a.page = .History
+            }
+            if !same {
+                a.message = tab.draft.clone()
+                a.query = tab.query.clone()
+                prev = tab.id.clone()
+                if tab.changes { a.page = .Changes }
+            }
+            a.scope_id = move id
+            a.label = move label
+            a.limit = limit
+            a.requested_root = ""
+            a.activity = []
+            for entry in snapshot.timeline.entries { a.activity.push(entry.command.clone()) }
+            if snapshot.stack_error != "" { a.notice = snapshot.stack_error.clone() }
+            if snapshot.journal_error != "" { a.notice = snapshot.journal_error.clone() }
+            if snapshot.timeline.pending { a.notice = "Interrupted operation. Open Activity to inspect." }
+            a.stale = false
+            a.marks = []
+            a.repo = move snapshot
+            a.follow_head()
+            a.set_aside_stash_id = ""
+            if a.repo.branch != "" {
+                for r in a.repo.refs {
+                    if r.kind == .Stash && r.name.contains("Set aside before switching") {
+                        a.set_aside_stash_id = r.id.clone()
+                        break
+                    }
+                }
+            }
+            if a.repo.paused { a.notice = "Rebase paused at ${lizard.core.short(a.repo.head)}" }
+            if !same { a.paths = ""; a.nav_offset = 0; a.folded = lizard.core.quiet_folders() }
+            a.rebuild_nav()
+            a.filter_paths()
+            a.rows = lizard.core.filter(a.repo.commits, a.query)
+            let pos: u64 = 0
+            if (keep || !same) && a.page == .History {
+                for i in 0..a.rows.len() { if a.repo.commits[a.rows[i]].id == prev { pos = i; break } }
+            } else if keep && a.page==.Changes {
+                pos = a.restore_file()
+            } else if keep && a.selected < a.count() { pos = a.selected }
+            if a.repo.commits.is_empty() && a.repo.changes.len() > 0 { a.page = .Changes }
+            if a.repo.session == "MERGE_HEAD" || a.repo.session == "rebase-merge" || a.repo.session == "CHERRY_PICK_HEAD" {
+                a.page = .Changes
+                a.paths = ""
+                a.offset = 0
+                a.filter_paths()
+                pos = 0
+            }
+            let origin = a.form == .Origins && same && a.origins.opening != "" && a.origins.opening == a.scope_id
+            a.select(pos)
+            if a.page==.Changes || a.page==.History { a.keep_visible() }
+            let module_path=std.mem.replace(mut a.resume_module,"")
+            if same && module_path!="" && a.repo.session=="" {
+                a.form=.Settings
+                a.config=.None
+                a.queue(.Submodule {root:a.repo.root.clone(),path:module_path,selected:""})
+                return
+            }
+            let visiting = std.mem.replace(mut a.visiting,"")
+            if a.page == .History && a.oid() == a.scope_id && (origin || (visiting != "" && visiting == a.scope_id)) { a.inspecting = true }
+            if std.mem.replace(mut a.resume_pick,.None) is .Some(pick) { a.restore_pick(pick) }
+            if std.mem.replace(mut a.resume,.None) is .Some(next) { a.resume_join(next) }
+            if a.resync != "" {
+                for i in 0..a.repo.remotes.len() {
+                    if a.repo.remotes[i] == a.resync {
+                        a.resync = ""
+                        a.act(.Sync(i))
+                        break
+                    }
+                }
+                a.resync = ""
+            }
+        }
+    }
+}
+

@@ -1,0 +1,26 @@
+namespace lizard.git
+
+// Read only repository Gitflow names when Sync requests the helper.
+pub fn flow_config(root: str) -> lizard.core.FlowConfig needs { std.sys.Env,Interest,std.sys.Process } fails { Problem } {
+    let config = lizard.core.FlowConfig {}
+    let raw = invoke(root,["config","--local","--no-includes","--null","--get-regexp","^gitflow\\.(branch\\.(master|develop)|prefix\\.(feature|release|hotfix))$"],true,"")?
+    for pair in raw.split("\x00") {
+        if pair == "" { continue }
+        let split = pair.find("\n") ?? pair.len()
+        let key = pair[0..split]
+        let value = if split < pair.len() { pair[split+1..pair.len()].clone() } else { "" }
+        let candidate = if key.starts_with("gitflow.prefix.") { "${value}topic" } else { value.clone() }
+        if value == "" || value.len() > 240 || !lizard.core.flow_name(candidate) {
+            fail Problem { message: "Check the local $key setting before using Gitflow." }
+        }
+        match key {
+            "gitflow.branch.master" => config.main = value.clone()
+            "gitflow.branch.develop" => config.develop = value.clone()
+            "gitflow.prefix.feature" => config.feature = value.clone()
+            "gitflow.prefix.release" => config.release = value.clone()
+            "gitflow.prefix.hotfix" => config.hotfix = value.clone()
+            _ => {}
+        }
+    }
+    move config
+}

@@ -1,0 +1,52 @@
+namespace lizard
+
+pub fn App.checkpoint(mut a: App) {
+    if a.repo.root == "" { return }
+    let tab = lizard.core.Tab { root: a.repo.root.clone(), draft: a.message.clone(), id: a.oid(), query: a.query.clone(), changes: a.page == .Changes }
+    a.workspace.save(move tab)
+}
+
+pub fn App.close_tab(mut a: App, index: u64) {
+    if index >= a.workspace.tabs.len() { return }
+    a.checkpoint()
+    let t = a.workspace.tabs[index].clone()
+    if t.draft.subject != "" || t.draft.body != "" {
+        a.error = "This tab has a draft. Clear or commit it before closing."
+        return
+    }
+    let tabs: Vec<lizard.core.Tab> = []
+    for i in 0..a.workspace.tabs.len() { if i != index { tabs.push(a.workspace.tabs[i].clone()) } }
+    a.workspace.tabs = move tabs
+    a.dirty = true
+    if t.root == a.repo.root {
+        let ws = std.mem.replace(mut a.workspace, lizard.core.Workspace {})
+        let next = App { split: ws.preferences.split, workspace: ws, ticket: a.ticket+1, read_only: a.read_only, dirty: true }
+        next.media = std.mem.replace(mut a.media, Media {})
+        next.media.reset = true
+        if !next.workspace.tabs.is_empty() { next.open(next.workspace.tabs[0].root.clone()) }
+        a = move next
+    }
+}
+
+pub fn App.tab_height(a: App) -> f32 { if a.workspace.tabs.len() > 1 { 37.0 } else { 0.0 } }
+
+pub fn App.active_tab(a: App) -> u64 {
+    for i in 0..a.workspace.tabs.len() { if a.workspace.tabs[i].root == a.repo.root { return i } }
+    0
+}
+
+pub fn App.adjacent(a: App, next: bool) -> u64 {
+    let n = a.workspace.tabs.len()
+    if n < 2 { return 0 }
+    let active = a.active_tab()
+    if next { (active+1)%n } else { (active+n-1)%n }
+}
+
+test "cycling the tab strip wraps without losing the active checkout" {
+    let a = App {}
+    for i in 0..24u64 { let _ = a.workspace.visit("/project/$i") }
+    a.repo.root = "/project/0"
+    assert a.adjacent(false) == 23
+    a.repo.root = "/project/23"
+    assert a.adjacent(true) == 0 && a.adjacent(false) == 22
+}

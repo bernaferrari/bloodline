@@ -1,0 +1,59 @@
+namespace lizard
+
+priv fn commit_fields(a: App, mut v: ui.View<Msg>) {
+    let lines = a.message.body.split("\n")
+    let height = if lines.len() > 1 { 76.0f32 } else { 34.0f32 }
+    v.scroll("description", ui.Box { h: .Fixed(height), gap: 5.0 }) { mut v =>
+        for i in 0..lines.len() {
+            v.row_ix(i, ui.Box { h: .Fixed(33.0), gap: 6.0, align: .Center }) { mut v =>
+                input(mut v,"body", if i == 0 { "Description (optional)" } else { "Continue description" }, lines[i], BG) { move text => .Body(i, .Some(move text)) }
+                if lines.len() > 1 { button(mut v, "remove", "−", .Body(i, .None), false) }
+            }
+        }
+    }
+    input(mut v,"author", "Author override · Name <email>", a.message.author, BG) { move text => .Author(move text) }
+    v.row("options", ui.Box { gap: 6.0 }) { mut v =>
+        if a.repo.head != "" { toggle(mut v, "amend", if a.message.amend { "✓ Amend" } else { "Amend" }, .Amend, a.message.amend) }
+        toggle(mut v, "sign", if a.message.sign { "✓ Sign" } else { "Sign" }, .Sign, a.message.sign)
+        toggle(mut v, "signoff", if a.message.signoff { "✓ Sign off" } else { "Sign off" }, .Signoff, a.message.signoff)
+    }
+}
+
+priv fn tab_bar(a: App, mut v: ui.View<Msg>) {
+    let n = a.workspace.tabs.len()
+    if n < 2 || a.repo.root == "" { return }
+    v.row("tabs", ui.Box { h: .Fixed(37.0), gap: 6.0, align: .Center, pad: ui.Insets.xy(12.0, 0.0), style: surface(mut v, NAV) }) { mut v =>
+        let count = std.num.min(n, ((v.width()-124.0)/145.0).to_u64())
+        let start = std.num.min(n-count, a.active_tab().saturating_sub(count/2))
+        let w = std.num.min(200.0f32, (v.width()-124.0)/count.to_f32()-6.0)
+        if count < n { button(mut v, "previous", "‹", .Tab(a.adjacent(false)), false) }
+        for i in start..start+count {
+            let t = a.workspace.tabs[i]
+            let active = t.root == a.repo.root
+            v.row_ix(i, ui.Box { w: .Fixed(w), h: .Fixed(30.0), align: .Center, style: clickable(mut v, active, 7.0), pad: ui.Insets.xy(10.0, 0.0) }) { mut v =>
+                v.on_click(.Tab(i))
+                txt(mut v, "name", fit(mut v, leaf(t.root), w-45.0, 12.0, ui.FACE_MEDIUM), 12.0, if active { ACCENT } else { SOFT })
+                v.space()
+                txt(mut v, "close", "×", 15.0, DIM)
+                v.on_click(.CloseTab(i))
+            }
+        }
+        if count < n { button(mut v, "next", "›", .Tab(a.adjacent(true)), false) }
+    }
+}
+
+priv fn identity_dialog(prompt: IdentityPrompt, mut v: ui.View<Msg>) {
+    dialog_frame(mut v,"identity",440.0,.None,.CancelIdentity) { mut v =>
+        v.key(.Escape,ui.Mods {},.Cancel)
+        v.key(.Enter,ui.Mods {},.SaveIdentity)
+        v.col("ask",ui.Box { h: .Hug,pad: ui.Insets.all(22.0),gap: 14.0 }) { mut v =>
+            dialog_head(mut v,"person",ACCENT,"Who is making this commit?","Git needs a name and email. They are saved for this repository only.",440.0)
+            input(mut v,"name","Full name",prompt.name,BG) { move text => .IdentityName(move text) }
+            input(mut v,"email","name@example.com",prompt.email,BG) { move text => .IdentityEmail(move text) }
+            v.row("actions",ui.Box { gap: 8.0,justify: .End }) { mut v =>
+                button(mut v,"cancel","Cancel",.CancelIdentity,false)
+                button(mut v,"save","Save and commit",.SaveIdentity,true)
+            }
+        }
+    }
+}

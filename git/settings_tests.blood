@@ -1,0 +1,66 @@
+namespace lizard.git
+
+test "settings show gitlinks and signing state without key material or URLs" {
+    provide { std.sys.Host, Always } {
+        std.r#test.with_temp_dir("settings") { root =>
+            let head = seed(root)?
+            let _ = run(root,["config","user.signingkey","private-key-path"])?
+            let _ = run(root,["config","remote.origin.url","https://example.invalid/hidden"])?
+            let _ = run(root,["update-index","--add","--cacheinfo","160000,$head,modules/a b"])?
+            let config = repository_settings(root)?
+            assert config.modules.len() == 1 && config.modules[0].key == "modules/a b" && config.modules[0].value == lizard.core.short(head)
+            let configured = false
+            for item in config.options {
+                if item.key == "user.signingkey" { configured = item.value == "Configured" }
+                assert !item.value.contains("private-key-path") && !item.value.contains("hidden")
+            }
+            assert configured
+        }?
+    }
+}
+
+test "local settings require review preserve other keys and reject stale or repeated entries" {
+    provide { std.sys.Host, Always } {
+        std.r#test.with_temp_dir("config-review") { root =>
+            let head = seed(root)?
+            let (branch,_) = identity(root)?
+            let refs = run(root,["show-ref"])?
+            let address = lizard.core.Request { op: .Configure(.Email),value: "me@company.invalid" }
+            let prepared = plan(root,head,branch,.Run(address.clone()))?
+            assert prepared.preview.contains(address.value) && !prepared.command.contains(address.value)
+            assert (try execute(prepared,true)).is_err()
+            let _ = run(root,["config","--local","user.email","other@example.invalid"])?
+            assert (try execute(prepared,false)).is_err()
+            let reviewed = plan(root,head,branch,.Run(address.clone()))?
+            let _ = execute(reviewed,false)?
+            assert line(root,["config","--local","--get","user.email"])? == address.value
+            assert refs == run(root,["show-ref"])?
+            assert (try plan(root,head,branch,.Run(address))).is_err()
+            for request in [lizard.core.Request { op: .Configure(.Email),value: "not an email" },
+                lizard.core.Request { op: .Configure(.Name),value: "ok\n[hooks]" },
+                lizard.core.Request { op: .Configure(.Pull),value: "other" },
+                lizard.core.Request { op: .Configure(.Signing),value: "yes;" },
+                lizard.core.Request { op: .Configure(.Push),value: "matching" }] {
+                assert (try plan(root,head,branch,.Run(request.clone()))).is_err()
+            }
+            let _ = run(root,["config","--local","--add","user.email","twice@example.invalid"])?
+            assert (try plan(root,head,branch,.Run(lizard.core.Request { op: .Configure(.Email),value: "third@example.invalid" }))).is_err()
+        }?
+    }
+}
+
+test "local settings are shared with a linked worktree and missing overrides can be set" {
+    provide { std.sys.Host, Always } {
+        std.r#test.with_temp_dir("local-setting") { root =>
+            let head = seed(root)?
+            let checkout = "$root/worktree"
+            let _ = run(root,["worktree","add","-b","other",checkout.clone(),head.clone()])?
+            let setting = lizard.core.Request { op: .Configure(.Pull),value: "merges" }
+            let reviewed = plan(checkout,head,"other",.Run(setting))?
+            assert reviewed.preview.contains("No local override")
+            let _ = execute(reviewed,false)?
+            assert line(root,["config","--local","--get","pull.rebase"])? == "merges"
+            assert line(checkout,["status","--porcelain"])? == ""
+        }?
+    }
+}

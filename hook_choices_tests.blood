@@ -1,0 +1,26 @@
+namespace lizard
+
+test "hook samples open as ordinary read-only inspections and only queue reviews" {
+    let a = orbit_demo()
+    a.form = .Settings
+    a.config = .Some(lizard.core.RepositorySettings {})
+    a.act(.HookChoices)
+    assert a.hook_choices && a.pending.is_none()
+    for source in [lizard.core.HookSource.Sample,.Template] {
+        a.read_only = true
+        a.act(.ReadHook("post-commit"))
+        assert a.pending is .Some(inspect) && inspect.task is .HookFile { event:"post-commit",.. }
+        a.pending = .None
+        let file = lizard.core.HookFile { source,root:a.repo.root.clone(),event:"post-commit",text:"#!/bin/sh\nexit 0\n",stamp:"test",parked:false,toggle:true }
+        a.accept(Reply { ticket:a.ticket,outcome:.HookFile(file.clone()) })
+        a.act(.ToggleHook)
+        assert a.pending.is_none() && !a.writing
+        a.read_only = false
+        a.act(.ToggleHook)
+        let op: lizard.core.Operation = if source==.Sample { .EnableSample } else { .CreateSample }
+        assert !a.writing && a.pending is .Some(review) && review.task is .Prepare { action:.Run(r),.. } && r.op==op && r.value=="post-commit"
+        a.act(.Cancel)
+        a.act(.Cancel)
+        assert a.hook.is_none() && a.form==.Settings
+    }
+}

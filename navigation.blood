@@ -1,0 +1,128 @@
+namespace lizard
+
+pub fn App.reference(a: App, i: u64) -> Option<lizard.core.Ref> {
+    if a.containing is .Some(refs) {
+        if i < refs.len() { return .Some(refs[i].clone()) }
+    } else if i < a.repo.refs.len() { return .Some(a.repo.refs[i].clone()) }
+    .None
+}
+
+pub const STATUS_H: f32 = 28.0
+pub const FRAME_TOP: f32 = 8.0
+pub const FRAME_RIGHT: f32 = 9.0
+pub const COMMIT_H: f32 = 124.0
+pub fn App.commit_height(a: App) -> f32 {
+    if a.description_open { 202.0 } else { COMMIT_H }
+}
+
+pub fn App.has_footer(a: App) -> bool {
+    a.repo.root != "" && !a.home || a.error != "" || a.writing || a.notice != "" || a.stale
+}
+// History, Changes and details share one inset card beside the sidebar.
+// Integration uses the whole window for its own set of panels.
+pub fn App.framed(a: App) -> bool {
+    a.repo.root != "" && !a.home && a.form != .Integration && !(a.plan is .Some(p) && p.pick.is_some() && a.form == .Operation && !a.wide)
+}
+pub fn App.body_height(a: App, h: f32) -> f32 {
+    h - 47.0 - a.tab_height() - (if a.has_footer() { STATUS_H } else { 0.0f32 }) - (if a.framed() { FRAME_TOP } else { 0.0f32 }) - a.terminal_height(h)
+}
+pub fn App.overview(a: App) -> bool {
+    a.page == .History && !a.inspecting && !a.wide && (a.form == .None || a.form == .Palette || a.modal()) && !a.browsing && !a.finding && !a.files &&
+        a.detail == "" && a.editor.is_none() && (a.plan.is_none() || a.modal()) && (a.target.is_none() || a.target is .Some(.Commit(_)))
+}
+pub fn App.table_search(a: App) -> bool { a.filter_open || a.query != "" || a.repo.search != "" }
+pub fn App.working_row(a: App) -> bool {
+    !a.repo.changes.is_empty() && a.query == "" && a.repo.search == "" && (a.scope_id == "" || a.scope_id == a.repo.head)
+}
+// Where HEAD sits in the loaded rows.
+pub fn App.head_row(a: App) -> u64 {
+    for i in 0..a.rows.len() { if a.repo.commits[a.rows[i]].id == a.repo.head { return i } }
+    std.u64.MAX
+}
+// The rail that can carry a line from the uncommitted changes to HEAD. None
+// when HEAD is far away or another branch already runs along it above HEAD.
+pub fn App.working_lane(a: App) -> Option<u64> {
+    if !a.working_row() || a.repo.columns == 0 { return .None }
+    let last = a.head_row()
+    if last > 60 || a.rows.len() != a.repo.lanes.len() { return .None }
+    let lane = a.repo.lanes[last].lane
+    for i in 0..last {
+        let row = a.repo.lanes[i]
+        if row.lane == lane { return .None }
+        for e in row.edges { if e.from == lane || (e.to == lane && i+1 < last) { return .None } }
+    }
+    .Some(lane)
+}
+pub fn App.resuming(a: App) -> bool {
+    a.page == .Changes && (a.repo.session == "MERGE_HEAD" || a.repo.session == "rebase-merge" || a.repo.session == "CHERRY_PICK_HEAD")
+}
+
+pub fn App.quick_commit(a: App) -> bool {
+    a.page == .Changes && a.repo.session == "" && !a.read_only && (a.form == .None || a.form == .Palette || a.modal()) && (a.plan.is_none() || a.modal()) && a.editor.is_none() && !a.wide
+}
+pub fn App.recovery_height(a: App) -> f32 {
+    if a.repo.rebase_progress.is_some() { 118.0f32 } else { 90.0f32 }
+}
+
+pub fn App.list_height(a: App, h: f32) -> f32 {
+    if a.overview() {
+        return a.body_height(h) - 32.0 - (if a.table_search() { 46.0f32 } else { 0.0f32 }) - (if a.working_row() { 44.0f32 } else { 0.0f32 })
+    }
+    a.body_height(h) - 83.0 - (if a.resuming() { a.recovery_height()+1.0 } else if a.quick_commit() { a.commit_height()+1.0 } else { 0.0f32 })
+}
+
+pub fn App.rebuild_nav(mut a: App) {
+    if a.containing is .Some(refs) {
+        let subset = lizard.core.Snapshot { refs: refs.clone() }
+        a.nav = subset.navigation(a.section, [], true, a.ref_query)
+    } else { a.nav = a.repo.navigation_multi(a.expanded_sections, a.folded, a.find_ref, a.ref_query) }
+    if !a.find_ref && !a.workspace.bookmarks.is_empty() { a.add_bookmark_rows() }
+    a.nav_cursor = 0
+}
+
+pub fn App.finish_finder(mut a: App) {
+    if a.containing.is_some() { a.notice = "" }
+    a.containing = .None
+    a.find_ref = false
+    a.ref_query = ""
+    a.nav_offset = 0
+    a.rebuild_nav()
+}
+
+// The theme on screen. Following the system keeps the chosen dark theme for
+// dark appearance and uses Light for light appearance.
+pub fn App.theme(a: App) -> lizard.core.Theme {
+    let p = a.workspace.preferences
+    if !p.system { return p.theme }
+    if a.system_light { .Light } else if p.theme == .Light { .Violet } else { p.theme }
+}
+
+pub fn App.crimson_art(a: App) -> bool {
+    a.theme() == .Crimson && !a.workspace.preferences.contrast && !a.workspace.preferences.reduce_motion
+}
+pub const RUBY_HEIGHT: f32 = 170.0
+
+pub fn App.nav_height(a: App, height: f32, w: f32) -> f32 {
+    let calendar = if !a.workspace.preferences.shows_calendar() || a.repo.calendar.peak == 0 || height < 690.0 { 0.0f32 }
+        else if a.crimson_art() { RUBY_HEIGHT } else { 84.0 + (w-77.0)*7.0/16.0 }
+    std.num.max(60.0f32, a.body_height(height) - 70.0 - calendar)
+}
+
+pub fn App.navigate_refs(mut a: App, down: bool) {
+    let last = a.nav.len().saturating_sub(1)
+    a.nav_cursor = if down { std.num.min(last, a.nav_cursor+1) } else { a.nav_cursor.saturating_sub(1) }
+    let y = a.nav_cursor.to_i64()*31
+    let h = a.nav_height(a.height, 216.0).to_i64()
+    a.nav_offset = std.num.clamp(a.nav_offset, std.num.max(0i64, y+31-h), y)
+}
+
+test "ref search navigates folded branches without moving commit selection" {
+    let a = App { selected: 6, folded: ["Branches/team"] }
+    for i in 0..150u64 { a.repo.refs.push(lizard.core.Ref { name: "team/$i", id: "id$i", kind: .Local }) }
+    a.act(.FindRef)
+    for i in 0..110u64 { a.act(.Step(true)) }
+    assert a.nav_offset > 0 && a.selected == 6
+    a.act(.FilterRef("team/145"))
+    a.act(.OpenRef)
+    assert !a.find_ref && a.pending is .Some(job) && job.task is .Load { id, .. } && id == "id145"
+}

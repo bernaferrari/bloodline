@@ -1,0 +1,177 @@
+namespace lizard
+
+// Views name dark tokens from kit.blood. A theme is a table that swaps those
+// tokens once per frame, after layout, so no view needs to know the theme.
+// Canvases record their own inks and take the same Palette at draw time.
+@derive(Copy) priv struct Palette {
+    accent: u32 = ACCENT, bg: u32 = BG, nav: u32 = NAV, panel: u32 = PANEL
+    selected: u32 = SELECTED, dim: u32 = DIM, soft: u32 = SOFT
+    added: u32 = GREEN, removed: u32 = RED, light: bool = false
+}
+priv fn crimson() -> Palette {
+    Palette { accent: 0xff6576, bg: 0x130f11, nav: 0x0b0809, panel: 0x1a1416,
+        selected: 0x471821, dim: 0xa99597, soft: 0xd2c1be }
+}
+priv fn daylight() -> Palette {
+    Palette { accent: 0x5a4fd0, bg: 0xfbfbfd, nav: 0xf3f4f7, panel: 0xffffff,
+        selected: 0xe7e5fb, dim: 0x656879, soft: 0x474a5a
+        added: 0x2c8a4b, removed: 0xc8413b, light: true }
+}
+
+priv fn colors(a: App) -> Palette {
+    let theme = a.theme()
+    // Orbit is a night scene in every theme.
+    if theme == .Light && !a.sky.open {
+        let p = daylight()
+        if a.workspace.preferences.contrast { p.nav = 0xffffff; p.bg = 0xffffff; p.dim = 0x000000; p.soft = 0x000000; p.accent = 0x32279e }
+        return p
+    }
+    let p = if theme == .Crimson { crimson() } else { Palette {} }
+    if a.workspace.preferences.contrast {
+        p.nav = 0x000000
+        p.bg = 0x000000
+        p.panel = 0x000000
+        p.selected = 0x00584b
+        p.dim = 0xffffff
+        p.soft = 0xffffff
+    }
+    p
+}
+
+// Resolve only interface tokens, preserving opacity, author identity,
+// branch colors, diagnostics, source highlighting and diff semantics.
+priv fn crimson_color(c: ui.Color, p: Palette) -> ui.Color {
+    let rgb = if same_color(c,ACCENT) { p.accent }
+        else if same_color(c,INK) { 0xf4eae4u32 }
+        else if same_color(c,NAV) { p.nav }
+        else if same_color(c,BG) { p.bg }
+        else if same_color(c,PANEL) { p.panel }
+        else if same_color(c,SOFT) { p.soft }
+        else if same_color(c,DIM) { p.dim }
+        else if same_color(c,SELECTED) { p.selected }
+        else if same_color(c,LINE) { 0x382c30u32 }
+        else if same_color(c,HAIR) { 0x271e21u32 }
+        else if same_color(c,HUNK) { 0x231b1eu32 }
+        else if same_color(c,HOVER) { 0x2a2123u32 }
+        else if same_color(c,SELECTED_HOVER) { 0x57232bu32 }
+        else if same_color(c,BUTTON) { 0x302628u32 }
+        else if same_color(c,BUTTON_HOVER) { 0x403136u32 }
+        else if same_color(c,PRIMARY) { 0xd8152du32 }
+        else if same_color(c,PRIMARY_HOVER) { 0xe51e39u32 }
+        else if same_color(c,ON_PRIMARY) { 0xfffaf7u32 }
+        else if same_color(c,ON_ACCENT) { 0x28050bu32 }
+        else { return c }
+    color(rgb)
+}
+
+// Light also restates status, diff and syntax inks, which are tuned to sit
+// on dark paper. Every pair keeps at least 4.5:1 for text on its surface.
+priv fn light_color(c: ui.Color, p: Palette) -> ui.Color {
+    let rgb = if same_color(c,ACCENT) { p.accent }
+        else if same_color(c,INK) { 0x1a1b24u32 }
+        else if same_color(c,NAV) { p.nav }
+        else if same_color(c,BG) { p.bg }
+        else if same_color(c,PANEL) { p.panel }
+        else if same_color(c,SOFT) { p.soft }
+        else if same_color(c,DIM) { p.dim }
+        else if same_color(c,SELECTED) { p.selected }
+        else if same_color(c,LINE) { if p.dim == 0 { 0x6b6e7cu32 } else { 0xdfe1e8u32 } }
+        else if same_color(c,HAIR) { 0xeeeff3u32 }
+        else if same_color(c,HUNK) { 0xf1f1f8u32 }
+        else if same_color(c,HOVER) { 0xe9eaefu32 }
+        else if same_color(c,SELECTED_HOVER) { 0xdcd8f8u32 }
+        else if same_color(c,BUTTON) { 0xf1f2f6u32 }
+        else if same_color(c,BUTTON_HOVER) { 0xe3e5ecu32 }
+        else if same_color(c,PRIMARY) { 0x5a4fd0u32 }
+        else if same_color(c,PRIMARY_HOVER) { 0x483dbbu32 }
+        else if same_color(c,ON_PRIMARY) || same_color(c,ON_ACCENT) { 0xffffffu32 }
+        else if same_color(c,GREEN) { 0x1c7a3cu32 }
+        else if same_color(c,RED) { 0xbd322du32 }
+        else if same_color(c,GOLD) { 0x8f5a08u32 }
+        else if same_color(c,DIFF_ADD) { 0xe2f5e7u32 }
+        else if same_color(c,DIFF_DEL) { 0xfde9e8u32 }
+        else if same_color(c,DIFF_ADD_MARK) { 0xbaeac4u32 }
+        else if same_color(c,DIFF_DEL_MARK) { 0xf8c9c6u32 }
+        else if same_color(c,DIFF_HIT) { 0xffe8a3u32 }
+        else if same_color(c,0xcab3ff) { 0x6d3fc0u32 }
+        else if same_color(c,0xe8cc8c) { 0x855400u32 }
+        else if same_color(c,0x91a6bc) { 0x5d6b7bu32 }
+        else if same_color(c,0x96ccff) { 0x0a58a8u32 }
+        else if same_color(c,0xf2ac8c) { 0xa3430cu32 }
+        else if same_color(c,0x61cfc4) || same_color(c,0x62d5b8) { 0x0d766cu32 }
+        else if same_color(c,0x9bbfff) || same_color(c,0x64b2ff) { 0x1f5fb8u32 }
+        else if same_color(c,0xeb807d) { 0xbd322du32 }
+        else if same_color(c,0xffb3aa) { 0xa12a25u32 }
+        else if same_color(c,0x39272a) { 0xfde9e8u32 }
+        else { return c }
+    color(rgb)
+}
+
+priv fn role(value: Option<ui.Color>, p: Palette) -> Option<ui.Color> {
+    let .Some(c) = value else { return .None }
+    if c.a == 0.0 { return value }
+    let solid = c.with_alpha(1.0)
+    if !p.light { return .Some(crimson_color(solid,p).with_alpha(c.a)) }
+    // A faint white rim lifts a dark control. On light paper the rim is ink.
+    if c.a < 1.0 && same_color(solid,0xffffff) { return .Some(color(0x1a1b24).with_alpha(std.num.min(1.0f32,c.a*2.0))) }
+    .Some(light_color(solid,p).with_alpha(c.a))
+}
+
+priv fn apply_palette(mut v: ui.View<Msg>, p: Palette) {
+    for style in mut v.decl.styles {
+        style.bg = role(style.bg,p)
+        style.hover_bg = role(style.hover_bg,p)
+        style.pressed_bg = role(style.pressed_bg,p)
+        style.color = role(style.color,p)
+        style.hover_color = role(style.hover_color,p)
+        style.pressed_color = role(style.pressed_color,p)
+        style.border = role(style.border,p)
+        style.hover_border = role(style.hover_border,p)
+        style.pressed_border = role(style.pressed_border,p)
+        style.caret_ink = role(style.caret_ink,p)
+    }
+}
+
+priv fn apply_theme(a: App, mut v: ui.View<Msg>) {
+    let light = a.theme() == .Light && !a.sky.open
+    if a.workspace.preferences.contrast && !light { boost_contrast(mut v) }
+    if light || a.theme() == .Crimson { apply_palette(mut v,colors(a)) }
+}
+
+// Reserve red in the diff for removals and unresolved conflicts.
+priv fn diff_action(a: App) -> u32 {
+    if a.theme() == .Crimson { 0x9ecbff } else { ACCENT }
+}
+
+test "Crimson is local to the workspace and leaves diff and author colors intact" {
+    let a = App {}
+    a.act(.Theme(.Crimson))
+    let p = colors(a)
+    assert a.dirty && p.accent != ACCENT && colors(App {}).accent == ACCENT
+    assert same_color(crimson_color(color(ACCENT),p),p.accent)
+    for ink in [RED,GREEN,GOLD,0x057d82u32,0x301b1du32,0x10271du32] {
+        assert same_color(crimson_color(color(ink),p),ink)
+    }
+    let .Some(tint) = role(.Some(ui.Color.from_rgb(ACCENT,0.12)),p) else { assert false; return }
+    assert tint.a == 0.12 && same_color(tint.with_alpha(1.0),p.accent)
+    a.act(.Option(5))
+    assert colors(a).bg == 0 && colors(a).accent == p.accent
+    a.act(.Theme(.Violet))
+    assert colors(a).accent == ACCENT && a.workspace.preferences.contrast
+}
+
+test "Light restates every dark surface and text ink, and Orbit keeps its night palette" {
+    let a = App {}
+    a.act(.Theme(.Light))
+    let p = colors(a)
+    assert p.light && p.panel == 0xffffff
+    for ink in [INK,SOFT,DIM,ACCENT,GREEN,RED,GOLD,BG,NAV,PANEL,LINE,HAIR,HUNK,HOVER,SELECTED,BUTTON,DIFF_ADD,DIFF_DEL,DIFF_ADD_MARK,DIFF_DEL_MARK,DIFF_HIT] {
+        assert !same_color(light_color(color(ink),p),ink)
+    }
+    let .Some(rim) = role(.Some(ui.Color.from_rgb(0xffffff,0.08)),p) else { assert false; return }
+    assert rim.r < 0.1 && rim.a > 0.08
+    let .Some(initials) = role(.Some(color(0xffffff)),p) else { assert false; return }
+    assert same_color(initials,0xffffff)
+    a.sky.open = true
+    assert !colors(a).light
+}

@@ -1,0 +1,100 @@
+namespace lizard.git
+
+priv fn add_step(root: str, name: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process, Interest } fails { Problem,std.sys.IoError } {
+    std.sys.write_text("$root/$name",name)?
+    let _ = run(root,["add",name.clone()])?
+    let _ = run(root,["commit","-m",name.clone()])?
+    line(root,["rev-parse","HEAD"])?
+}
+
+test "atomic restack preserves both layers and can undo after a fresh load" {
+    provide { std.sys.Host, Always } {
+        std.r#test.with_temp_dir("series") { root =>
+            let base = seed(root)?
+            let _ = run(root,["switch","-c","first"])?
+            let one = add_step(root,"one")?
+            let _ = run(root,["switch","-c","second"])?
+            let two = add_step(root,"two")?
+            let _ = run(root,["switch","main"])?
+            let tip = add_step(root,"advance")?
+            let folder = "$root/.git/git-lizard"
+            std.sys.Fs.create_dir(folder)?
+            let doc = "{\"version\":1,\"branches\":[{\"id\":\"b\",\"name\":\"second\",\"parentId\":\"a\",\"parentTip\":\"$one\",\"commitHash\":\"$two\"},{\"id\":\"a\",\"name\":\"first\",\"baseBranch\":\"main\",\"baseTip\":\"$base\",\"commitHash\":\"$one\"}]}"
+            std.sys.write_text("$folder/stacks.json",doc)?
+            let action = lizard.core.Action.Run(lizard.core.Request { op: .ReplayStack, value: "a", id: one.clone() })
+            let p = plan(root,tip,"main",action)?
+            assert p.preview.contains("second") && line(root,["rev-parse","second"])? == two
+            let _ = run(root,["update-ref","refs/heads/second",one.clone(),two.clone()])?
+            assert (try execute(p,false)).is_err()
+            assert line(root,["rev-parse","first"])? == one
+            let _ = run(root,["update-ref","refs/heads/second",two.clone(),one.clone()])?
+            let _ = execute(p,false)?
+            let stack = load(root,"",10)?.stack
+            assert stack[1].rollback && stack[0].parent == stack[1].tip && stack[0].status == "Restacked"
+            assert line(root,["rev-parse","second~2"])? == tip
+            assert line(root,["show","second:one"])? == "one"
+            assert line(root,["show","second:two"])? == "two"
+            assert line(root,["show","second:advance"])? == "advance"
+            act_on(root,.RollbackStack,"a",stack[1].tip)?
+            assert line(root,["rev-parse","first"])? == one && line(root,["rev-parse","second"])? == two
+            assert load(root,"",5)?.stack[1].status == "Parent moved"
+            assert std.sys.Fs.read_text("$folder/stacks.json")? == doc
+        }?
+    }
+}
+
+test "group order, lock contention and later ref failure roll back earlier repositories" {
+    provide { std.sys.Host, Always } {
+        std.r#test.with_temp_dir("group") { tmp =>
+            let roots: Vec<str> = ["$tmp/b","$tmp/a"]
+            let tips: Vec<str> = []
+            for root in roots {
+                std.sys.Fs.create_dir(root)?
+                let base = seed(root)?
+                let _ = run(root,["switch","-c","feature"])?
+                let one = add_step(root,"feature")?
+                tips.push(one.clone())
+                let _ = run(root,["switch","main"])?
+                let _ = add_step(root,"main")?
+                let folder = "$root/.git/git-lizard"
+                std.sys.Fs.create_dir(folder)?
+                std.sys.write_text("$folder/stacks.json","{\"version\":1,\"branches\":[{\"id\":\"layer\",\"name\":\"feature\",\"baseBranch\":\"main\",\"baseTip\":\"$base\",\"commitHash\":\"$one\"}]}")?
+            }
+            let plans = group_preview(roots)?
+            assert plans[0].root == roots[1]
+            assert (try apply_group(plans,true)).is_err()
+            assert (try group_preview([roots[0].clone(),roots[0].clone()])).is_err()
+            {
+                let guard = acquire(plans[1].common)?
+                defer (move guard).release()
+                assert (try apply_group(plans,false)).is_err()
+            }
+            let lockfile = "${roots[0]}/.git/refs/heads/feature.lock"
+            std.sys.write_text(lockfile,"occupied")?
+            let .Err(err) = (try apply_group(plans,false)) else { assert false; return }
+            assert err.message.contains("restored")
+            for i in 0..2u64 { assert line(roots[i],["rev-parse","feature"])? == tips[i] }
+            std.sys.Fs.remove(lockfile)?
+            // Simulate process loss after the first ref transaction but before
+            // its final journal write. Recovery must never replay the second.
+            let first = plans[0]
+            let .Run(request) = first.action else { assert false; return }
+            let interrupted = timeline(first.dir)?
+            interrupted.pending = true
+            interrupted.direction = "apply"
+            interrupted.pending_entry = lizard.core.Receipt { command: first.command.clone(), reversible: false,
+                before_index: fingerprint(first.root,first.index)? }
+            persist(first.dir,interrupted)?
+            let _ = publish_series(first,request)?
+            assert (try group_preview(roots)).is_err()
+            let recovered = load(first.root,"",5)?
+            assert recovered.timeline.pending && recovered.stack[0].rollback
+            assert line(roots[0],["rev-parse","feature"])? == tips[0]
+            apply_to(first.root,.Reconcile)?
+            act_on(first.root,.RollbackStack,"layer",recovered.stack[0].tip)?
+            assert line(first.root,["rev-parse","feature"])? == tips[1]
+            let _ = apply_group(plans,false)?
+            for root in roots { assert line(root,["rev-parse","feature^"])? == line(root,["rev-parse","main"])? }
+        }?
+    }
+}

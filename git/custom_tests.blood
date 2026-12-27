@@ -1,0 +1,42 @@
+namespace lizard.git
+
+test "a saved command runs its exact arguments without a shell, reports failure and needs a writable session" {
+    provide { std.sys.Host,Always } {
+        std.r#test.with_temp_dir("custom") { root =>
+            let _ = seed(root)?
+            let ok = run_custom(root,["log","--oneline","-1"],false)?
+            assert ok.code == 0 && ok.output.trim() != "" && !ok.cut && !ok.stopped
+            let odd = run_custom(root,["log","-1","--format=tformat:; touch $root/ran | $$HOME"],false)?
+            assert odd.output.trim() == "; touch $root/ran | $$HOME" && !(std.sys.Fs.exists("$root/ran")?)
+            let bad = run_custom(root,["log","no-such-ref"],false)?
+            assert bad.code > 0 && bad.output.contains("no-such-ref")
+            // Ordinary pathspec rules apply, as they do in a terminal.
+            std.sys.write_text("$root/new-a.txt","a\n")?
+            assert run_custom(root,["ls-files","--others","--","*.txt"],false)?.output.contains("new-a.txt")
+            // An editor would wait forever. It fails instead.
+            assert run_custom(root,["commit","--allow-empty"],false)?.code != 0
+            assert (try run_custom(root,["tag","x"],true)).is_err() && (try run_custom(root,["log","a\x00b"],false)).is_err()
+            let (common,_) = locations(root)?
+            let guard = acquire(common)?
+            assert (try run_custom(root,["status"],false)).is_err()
+            (move guard).release()
+        }?
+    }
+}
+
+priv fn stopped_run(epoch: std.sync.Atomic<u64>, root: str) needs { std.sys.Env,std.sys.Process,std.sys.Fs } fails { Problem } {
+    provide { Writing(epoch,1) } {
+        let run = run_custom(root,["log"],false)?
+        assert run.stopped && run.code != 0
+    }
+}
+
+test "a stopped command says so" {
+    provide { std.sys.Host } {
+        std.r#test.with_temp_dir("custom-stop") { root =>
+            provide { Always } { let _ = seed(root)? }
+            let epoch = std.sync.Atomic.new(2u64)
+            stopped_run(epoch,root)?
+        }?
+    }
+}

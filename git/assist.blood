@@ -1,0 +1,70 @@
+namespace lizard.git
+
+priv const KEEPER_NAME: str = "bloodline-ai"
+
+priv fn context_range(root: str, purpose: lizard.core.Purpose) -> Vec<str> needs { std.sys.Env,std.sys.Process,Interest } fails { Problem } {
+    match purpose {
+        .Message { amend } => {
+            let staged = run(root,["diff","--cached","--name-only","--"])? != ""
+            if amend && (try line(root,["rev-parse","--verify","--quiet","HEAD^"])).is_ok() { return ["--cached","HEAD^"] }
+            if staged || amend || (try line(root,["rev-parse","--verify","--quiet","HEAD"])).is_err() { ["--cached"] } else { ["HEAD"] }
+        }
+        .Changes => if (try line(root,["rev-parse","--verify","--quiet","HEAD"])).is_ok() { ["HEAD"] } else { ["--cached"] }
+        .Commit(id) => {
+            if !valid_oid(id) { fail Problem { message: "Choose a commit first." } }
+            let parents = line(root,["show","-s","--format=%P",id.clone(),"--"])?
+            if parents == "" { [line(root,["hash-object","-t","tree","--stdin"])?,id.clone()] } else { [parents.split(" ")[0].clone(),id.clone()] }
+        }
+        .Pair { base,tip } => {
+            if !valid_oid(base) || !valid_oid(tip) { fail Problem { message: "Choose a commit first." } }
+            let shared = try { line(root,["merge-base",base.clone(),tip.clone()])? } catch { Problem { .. } => base.clone() }
+            [move shared,tip.clone()]
+        }
+    }
+}
+
+// Reads the change here. Nothing is sent. Files that usually hold secrets are
+// left out by name before the diff is read.
+pub fn assist_brief(root: str, purpose: lizard.core.Purpose) -> lizard.core.Brief needs { std.sys.Env,std.sys.Process,Interest } fails { Problem } {
+    let range = context_range(root,purpose)?
+    let list: Vec<str> = ["diff","--name-only","-z","--no-ext-diff","--no-textconv"]
+    let args: Vec<str> = ["diff","--no-ext-diff","--no-textconv","--no-color"]
+    for r in range { args.push(r.clone()); list.push(r.clone()) }
+    args.push("--"); list.push("--")
+    let files: Vec<str> = []
+    let held: u64 = 0
+    for name in run(root,list)?.split("\x00") {
+        if name == "" { continue }
+        if lizard.core.held_back(name) { held += 1; continue }
+        // The text limit is reached long before this many files.
+        if files.len() < 300 { args.push(name.clone()) }
+        files.push(lizard.core.display(name))
+    }
+    if files.is_empty() { fail Problem { message: if held > 0 { "Only files that may hold secrets changed. Nothing to send." } else { "There are no changes to describe." } } }
+    let (diff,_) = capture_some(root,args,20)?
+    let subject = match purpose { .Commit(id) => run(root,["show","-s","--format=%B",id.clone(),"--"])?.trim(), _ => "" }
+    lizard.core.brief(purpose,subject,files,held,diff)
+}
+
+pub fn keep_assist_key(host: str, key: str) needs { std.sys.Process,std.sys.Env,Interest } fails { Problem } {
+    if !lizard.core.usable_key(key) || host == "" || host.contains("\n") { fail Problem { message: "Paste the whole API key." } }
+    let keeper = helper(host)?
+    let _ = credential(host,keeper,.Save,"username=$KEEPER_NAME\npassword=$key\n")?
+    if assist_key(host)? != key { fail Problem { message: "The system credential store did not keep the key." } }
+}
+pub fn forget_assist_key(host: str) needs { std.sys.Process,std.sys.Env,Interest } fails { Problem } {
+    let _ = credential(host,helper(host)?,.Erase,"username=$KEEPER_NAME\n")?
+}
+priv fn assist_key(host: str) -> str needs { std.sys.Process,std.sys.Env,Interest } fails { Problem } {
+    for field in credential(host,helper(host)?,.Load,"username=$KEEPER_NAME\n")?.lines() { if field.starts_with("password=") { return field[9..field.len()].clone() } }
+    fail Problem { message: "No API key is saved for this provider." }
+}
+
+pub fn assist_ask(p: lizard.core.Provider, prompt: str, message: bool) -> lizard.core.Advice needs { std.sys.Process,std.sys.Env,Interest } fails { Problem } {
+    if !p.ready() { fail Problem { message: "Set up the AI provider first." } }
+    if prompt.len() > lizard.core.BRIEF_BYTES+4000 { fail Problem { message: "The change is too large to send." } }
+    let key = if p.local { "" } else { assist_key(p.host())? }
+    let raw = assist_post(p.endpoint(),key,lizard.core.request_body(p,prompt))?
+    let text = lizard.core.answer_text(p,raw) ?? fail Problem { message: "The provider sent an answer that could not be read." }
+    lizard.core.advice(text,message) ?? fail Problem { message: "The model did not answer in the expected form. Try again." }
+}

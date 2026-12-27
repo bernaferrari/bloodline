@@ -1,0 +1,106 @@
+namespace lizard
+
+@derive(Eq) pub enum BranchChoice { Flow(FlowRole), Open, Query(str), Move(bool), Jump(Jump), Select(u64,str,str) }
+pub struct BranchPicker {
+    flow: Option<FlowRole> = .None
+    open: bool = false, cherry: bool = false, root: str = "", head: str = "", selected: str = ""
+    query: str = "", rows: Vec<u64> = [], cursor: u64 = 0, offset: i64 = 0
+}
+
+priv fn App.branch_rows(mut a: App, query: str) {
+    let q = std.text.lower(query.trim())
+    let first: Vec<u64> = []
+    let rest: Vec<u64> = []
+    for i in 0..a.repo.refs.len() {
+        let r = a.repo.refs[i]
+        if a.picker.flow is .Some(role) {
+            if !a.flow.accepts(role,r) { continue }
+        } else if a.picker.cherry {
+            if r.kind != .Local { continue }
+        } else {
+            if !eligible(a,i) { continue }
+            if a.studio.directed() {
+                let fixed = if a.studio.source == a.studio.peer { a.studio.target } else { a.studio.source }
+                if r.kind != .Local || i == fixed { continue }
+            }
+        }
+        let name = std.text.lower(r.name)
+        if q == "" && full_ref(r) == a.picker.selected { first.push(i) }
+        else if q != "" && (name.starts_with(q) || r.id.starts_with(q)) { first.push(i) }
+        else if name.contains(q) { rest.push(i) }
+    }
+    for i in rest { first.push(i) }
+    a.picker.rows = move first
+    a.picker.query = query.clone()
+    a.picker.cursor = 0
+    a.picker.offset = 0
+}
+
+pub fn BranchPicker.room(p: BranchPicker) -> f32 { std.num.clamp(p.rows.len(),2u64,6u64).to_f32()*48.0 }
+
+pub fn App.branch_choice(mut a: App, move choice: BranchChoice) {
+    if choice is .Flow(role) {
+        if a.picker.open || a.plan.is_some() || a.locked || a.form != .Flow || a.stale { return }
+        a.picker = BranchPicker { open: true,flow: .Some(role),root: a.repo.root.clone(),head: a.repo.head.clone(),selected: "refs/heads/${a.flow.selected(role)}" }
+        a.branch_rows("")
+        return
+    }
+    if choice == .Open {
+        if a.picker.open || a.plan.is_some() || a.locked { return }
+        let cherry = a.choosing_pick()
+        if !cherry && (a.form != .Integration || a.studio.editing || !eligible(a,a.studio.peer)) { return }
+        let selected = if cherry { full_ref(a.pick_destination()) } else { full_ref(a.repo.refs[a.studio.peer]) }
+        a.picker = BranchPicker { open: true,cherry,root: a.repo.root.clone(),head: a.repo.head.clone(),selected }
+        a.branch_rows("")
+        return
+    }
+    if !a.picker.open { return }
+    if a.picker.root != a.repo.root || a.picker.head != a.repo.head || a.plan.is_some() ||
+        (if a.picker.flow.is_some() { a.form != .Flow || a.stale } else if a.picker.cherry { !a.choosing_pick() } else { a.form != .Integration || a.studio.editing }) {
+        a.picker = BranchPicker {}
+        return
+    }
+    let count = a.picker.rows.len()
+    match choice {
+        .Flow(_) | .Open => {}
+        .Query(text) => a.branch_rows(text)
+        .Move(_) | .Jump(_) => if count>0 {
+            let current = a.picker.cursor
+            let page = (a.picker.room()/48.0).to_u64()
+            let i = match choice {
+                .Move(down) => (current+(if down { 1u64 } else { count-1 }))%count
+                .Jump(.First) => 0u64
+                .Jump(.Last) => count-1
+                .Jump(.Prior) => current.saturating_sub(page)
+                .Jump(.Next) => std.num.min(count-1,current+page)
+                _ => return
+            }
+            a.picker.cursor = i
+            let y = i.to_i64()*48
+            a.picker.offset = std.num.clamp(a.picker.offset,std.num.max(0i64,y+48-a.picker.room().to_i64()),y)
+        }
+        .Select(pos,reference,id) => {
+            if pos>=count { return }
+            let i = a.picker.rows[pos]
+            if a.stale || i>=a.repo.refs.len() || full_ref(a.repo.refs[i]) != reference || a.repo.refs[i].id != id {
+                a.picker = BranchPicker {}
+                a.error = "That branch changed. Choose it again."
+                return
+            }
+            let old = std.mem.replace(mut a.picker,BranchPicker {})
+            if old.flow is .Some(role) { a.flow_select(role,a.repo.refs[i].clone()); return }
+            if old.cherry { a.destination_branch(a.repo.refs[i].clone()); return }
+            if i == a.studio.peer || !eligible(a,i) { return }
+            let mode = a.studio.choice
+            let from = a.studio.source
+            let to = a.studio.target
+            let peer = a.studio.peer
+            a.join_action(.Branch(i))
+            a.studio.choice = mode
+            if from != std.u64.MAX {
+                a.studio.source = if peer==from { i } else { from }
+                a.studio.target = if peer==to { i } else { to }
+            }
+        }
+    }
+}

@@ -1,0 +1,208 @@
+namespace lizard.git
+
+// The stacks.json document stays byte-for-byte intact. Each local transaction
+// describes both sides of one atomic Git ref update. If interrupted, the
+// refs themselves tell us which side of the transaction is visible.
+@derive(std.Json, Eq) priv struct Shift {
+    id: str, name: str, before: str, after: str, old_parent: str, new_parent: str
+}
+@derive(std.Json, Eq) priv struct Series {
+    base: str, onto: str, moves: Vec<Shift> = []
+}
+@derive(std.Json) priv struct Ledger { source: str, records: Vec<Series> = [] }
+
+priv fn series_path(common: str) -> str { std.path.join(common,"lizard-blood-stacks-v1.json") }
+
+priv fn ledger(common: str, source: str) -> Ledger needs { std.sys.Fs } fails { Problem } {
+    let path = series_path(common)
+    let invalid = Problem { message: "Cannot verify stack recovery metadata." }
+    let info = try { std.sys.Fs.lstat(path)? } catch {
+        std.sys.IoError { kind: .NotFound, .. } => return Ledger { source: source.clone() }
+        std.sys.IoError { .. } => fail invalid
+    }
+    if info.kind != .File || info.len > 1048576 || info.nlink != 1 { fail invalid }
+    let content = std.sys.Fs.read_text(path) ?? fail invalid
+    let history = std.json.decode<Ledger>(content) ?? fail invalid
+    if history.source != source { return Ledger { source: source.clone() } }
+    history
+}
+
+priv fn active_ledger(common: str, source: str, layers: Vec<lizard.core.Layer>) -> Ledger needs { std.sys.Fs } fails { Problem } {
+    let book = ledger(common,source)?
+    while !book.records.is_empty() {
+        let last = book.records[book.records.len()-1]
+        let prior = 0u64
+        for m in last.moves {
+            for l in layers { if l.name == m.name && l.id == m.id && l.tip == m.before { prior += 1 } }
+        }
+        if prior != last.moves.len() { break }
+        let _ = book.records.try_pop()
+    }
+    book
+}
+
+priv fn overlay(common: str, source: str, mut stack: lizard.core.Stack) needs { std.sys.Fs } fails { Problem } {
+    if stack.active.is_some() || stack.truncated { return }
+    let history = active_ledger(common,source,stack.layers)?
+    for i in 0..history.records.len() {
+        let group = history.records[i]
+        for j in 0..group.moves.len() {
+            let m = group.moves[j]
+            for l in mut stack.layers {
+                if l.name != m.name || l.id != m.id || l.recorded != m.before || l.expected_base != m.old_parent { continue }
+                l.recorded = m.after.clone()
+                l.expected_base = m.new_parent.clone()
+                l.rollback = i+1 == history.records.len() && j == 0
+                l.status = if l.tip != l.recorded { "Branch moved" } else if l.parent != l.expected_base { "Parent moved" } else { "Restacked" }
+            }
+        }
+    }
+}
+
+priv fn replay_layer(root: str, layer: lizard.core.Layer, onto: str, scratch: Option<Scratch>) -> str needs { std.sys.Process, std.sys.Env, Interest } fails { Problem } {
+    let current = layer.tip.clone()
+    let commits: Vec<Original> = []
+    while current != layer.expected_base {
+        if commits.len() >= 60 { fail Problem { message: "Choose a linear layer of at most 60 commits." } }
+        let c = original(root,current)?
+        current = c.parent.clone()
+        commits.push(move c)
+    }
+    if commits.is_empty() { fail Problem { message: "Cannot replay an empty layer." } }
+    let first = commits[commits.len()-1].id
+    if line(root,["for-each-ref","--contains=$first","--count=1","--format=%(refname)","refs/tags","refs/remotes"])? != "" {
+        fail Problem { message: "Restack stops at published or tagged history." }
+    }
+    let parent = onto.clone()
+    while commits.try_pop() is .Some(c) {
+        let args: Vec<str> = ["merge-tree","--write-tree","--merge-base=${c.parent}",parent.clone(),c.id.clone()]
+        let tree = execute_git(root,args,false,"",scratch)?.trim()
+        if !valid_oid(tree) { fail Problem { message: "The stack cannot be replayed cleanly." } }
+        let start = c.raw.find("author ") ?? fail Problem { message: "Missing commit author." }
+        let raw = "tree $tree\nparent $parent\n${c.raw[start..c.raw.len()]}"
+        parent = execute_git(root,["hash-object","-t","commit","-w","--stdin"],false,raw,scratch)?.trim()
+        if !valid_oid(parent) { fail Problem { message: "Invalid replay result." } }
+    }
+    parent
+}
+
+priv fn writable_layer(root: str, name: str, tip: str, worktrees: Vec<str>) needs { std.sys.Env, std.sys.Process, Interest } fails { Problem } {
+    let ref = "refs/heads/$name"
+    let _ = run(root,["check-ref-format",ref.clone()])?
+    if !valid_oid(tip) || worktrees.contains("branch $ref") || resolve_ref(root,ref)? != tip ||
+        line(root,["for-each-ref","--format=%(symref)",ref.clone()])? != "" {
+        fail Problem { message: "$name moved, is symbolic or is checked out. Refresh and switch to the base first." }
+    }
+}
+
+priv fn series_steps(root: str, r: lizard.core.Request, stack: lizard.core.Stack, book: Ledger, scratch: Option<Scratch>) -> Series needs { std.sys.Env, std.sys.Process, Interest } fails { Problem } {
+    let invalid = Problem { message: "Stack changed or has invalid ancestry. Verify the saved branch tips." }
+    if stack.active.is_some() || stack.truncated || r.value == "" || !valid_oid(r.id) { fail invalid }
+    let worktrees = run(root,["worktree","list","--porcelain","-z"])?.split("\x00")
+    let ids: Vec<str> = []
+    let names: Vec<str> = []
+    let chosen = stack.layers.len()
+    for i in 0..stack.layers.len() {
+        let l = stack.layers[i]
+        if ids.contains(l.id) || names.contains(l.name) || l.id == "" { fail invalid }
+        ids.push(l.id.clone())
+        names.push(l.name.clone())
+        if l.id == r.value && l.tip == r.id { chosen = i }
+    }
+    if chosen == stack.layers.len() { fail invalid }
+    let first = stack.layers[chosen]
+    if !valid_oid(first.parent) || first.recorded != first.tip { fail invalid }
+    let _ = run(root,["check-ref-format","refs/heads/${first.base}"])?
+    let series = Series { base: first.base.clone(), onto: first.parent.clone() }
+    if r.op == .RollbackStack {
+        if book.records.is_empty() { fail invalid }
+        let group = book.records[book.records.len()-1]
+        if group.moves.is_empty() || group.moves[0].id != first.id || group.base != first.base { fail invalid }
+        let restored: Vec<str> = []
+        for m in group.moves {
+            if restored.contains(m.name) || m.name == group.base { fail invalid }
+            let found = false
+            for layer in stack.layers {
+                if layer.name == m.name && layer.id == m.id && layer.recorded == m.after && layer.expected_base == m.new_parent &&
+                    (layer.id == first.id || restored.contains(layer.base)) { found = true }
+            }
+            if !found { fail invalid }
+            restored.push(m.name.clone())
+            writable_layer(root,m.name,m.after,worktrees)?
+            if !valid_oid(m.before) || !valid_oid(m.old_parent) { fail invalid }
+            let _ = run(root,["cat-file","-e","${m.before}^{commit}"])?
+            series.moves.push(Shift { id: m.id.clone(), name: m.name.clone(), before: m.after.clone(), after: m.before.clone(),
+                old_parent: m.new_parent.clone(), new_parent: m.old_parent.clone() })
+        }
+        return series
+    }
+    if first.parent == first.expected_base { fail invalid }
+    let queue: Vec<u64> = [chosen]
+    let parents: Vec<str> = [first.parent.clone()]
+    let index = 0u64
+    while index < queue.len() {
+        let l = stack.layers[queue[index]]
+        if l.name == first.base || l.interrupted || !valid_oid(l.expected_base) || l.recorded != l.tip || queue.len() > 24 { fail invalid }
+        writable_layer(root,l.name,l.tip,worktrees)?
+        let after = replay_layer(root,l,parents[index],scratch)?
+        if after == l.tip { fail invalid }
+        for j in 0..stack.layers.len() {
+            let child = stack.layers[j]
+            if child.base != l.name { continue }
+            if queue.contains(j) || child.expected_base != l.tip { fail invalid }
+            queue.push(j)
+            parents.push(after.clone())
+        }
+        series.moves.push(Shift { id: l.id.clone(), name: l.name.clone(), before: l.tip.clone(), after,
+            old_parent: l.expected_base.clone(), new_parent: parents[index].clone() })
+        index += 1
+    }
+    series
+}
+
+priv fn plan_series(root: str, r: lizard.core.Request, write: bool) -> (Series,Ledger) needs { std.sys.Fs, std.sys.Env, std.sys.Process, Interest } fails { Problem } {
+    let (common,_) = locations(root)?
+    let snapshot = lizard.core.Snapshot { root: root.clone() }
+    references(mut snapshot)?
+    let stack = read_stack(common,snapshot.refs)?
+    if stack.source == "" { fail Problem { message: "Missing stack metadata." } }
+    let book = active_ledger(common,stack.source,stack.layers)?
+    let objects = checked_source(root)?
+    if write || r.op == .RollbackStack { return (series_steps(root,r,stack,book,.None)?,book) }
+    let result = try {
+        std.r#test.with_temp_dir("lizard-stack") { tmp =>
+            series_steps(root,r,stack,book,.Some(Scratch { objects: tmp.clone(), source: objects.clone() }))?
+        }?
+    } catch {
+        std.sys.IoError { .. } => fail Problem { message: "Cannot isolate the stack preview." }
+        _ => ?
+    }
+    (result,book)
+}
+
+priv fn series_preview(series: Series) -> Invocation {
+    let evidence = "Base   ${series.base}  ${series.onto}\n\n"
+    for m in series.moves {
+        evidence.push("${m.name}\n  ${m.before}\n  → ${m.after}\n  Parent   ${m.new_parent}\n\n")
+    }
+    evidence.push("All local tips move together. Working files, remote branches and the saved stacks.json stay unchanged.")
+    Invocation { args: ["update-ref","--no-deref","--stdin"], evidence }
+}
+
+priv fn publish_series(p: lizard.core.Plan, r: lizard.core.Request) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process, Interest } fails { Problem } {
+    let (group,book) = plan_series(p.root,r,true)?
+    if p.preview != series_preview(group).evidence { fail Problem { message: "The replay differs from the preview." } }
+    let commands = "start\nverify refs/heads/${group.base} ${group.onto}\n"
+    for m in group.moves {
+        pin(p.root,m.before)?
+        commands.push("update refs/heads/${m.name} ${m.after} ${m.before}\n")
+    }
+    if r.op == .ReplayStack {
+        book.records.push(group.clone())
+        let data = std.json.encode(book)
+        if data.len() > 1048576 || (try std.sys.Fs.write_durable(series_path(p.common),data,.Stable)).is_err() {
+            fail Problem { message: "Could not persist stack recovery information." }
+        }
+    }
+    invoke(p.root,p.arguments,false,"${commands}prepare\ncommit\n")?
+}

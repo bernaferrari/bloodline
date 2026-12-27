@@ -1,0 +1,24 @@
+namespace lizard.git
+
+test "statistics follow every branch, the mailmap and the chosen span" {
+    provide { std.sys.Host,Always } {
+        std.r#test.with_temp_dir("insights") { root =>
+            fixture(root)?
+            assert insights(root,.All)?.commits == 0
+            let _ = seed(root)?
+            let _ = run(root,["switch","-c","side"])?
+            std.sys.write_text("$root/b","one\ntwo\n")?
+            let _ = run(root,["add","b"])?
+            let _ = run(root,["-c","user.name=Other","-c","user.email=other@example.com","commit","-m","Side","--date=2020-01-01T00:00:00Z"])?
+            let _ = run(root,["switch","main"])?
+            std.sys.write_text("$root/.mailmap","Ana <test@example.com> <other@example.com>\n")?
+            std.sys.write_text("$root/a","dirty\n")?
+            let _ = run(root,["stash","push","-m","later","--","a"])?
+            let s = insights(root,.All)?
+            assert s.commits == 2 && s.added == 3 && s.files.len() == 2 && !s.cut
+            let named = false
+            for p in s.people { if p.name == "Ana" { named = true } }
+            assert named
+        }?
+    }
+}

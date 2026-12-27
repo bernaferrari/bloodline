@@ -1,0 +1,84 @@
+namespace lizard.core
+
+pub const DISCUSSION_MAX: u64 = 4096
+pub const DISCUSSION_ROWS: u64 = 20
+@derive(Eq) pub struct DiscussionCursor {
+    page: u64 = 1, primary: bool = true, general: bool = true, token: str = ""
+}
+pub struct DiscussionBatch { posts: Vec<ReviewPost>, records: u64, next: str }
+pub struct DiscussionChunk {
+    posts: Vec<ReviewPost> = [], next: Option<DiscussionCursor> = .None, limited: bool = false
+}
+
+// The provider controls the continuation token, never the destination.
+// Accept only an opaque query value for this exact repository and request.
+priv fn continuation(value: str) -> bool {
+    if value=="" || value.len()>512 { return false }
+    for c in value.chars() {
+        if (c>='a' && c<='z') || (c>='A' && c<='Z') || (c>='0' && c<='9') { continue }
+        if c!='_' && c!='-' && c!='.' && c!='~' && c!='%' && c!='=' && c!='+' { return false }
+    }
+    true
+}
+
+pub fn Destination.next_token(d: Destination,n: u64,url: str) -> str {
+    let prefix="${d.requests()}/$n/comments?"
+    if d.host!="bitbucket.org" || !url.starts_with(prefix) { return "" }
+    let page=""
+    let query=url[prefix.len()..url.len()].clone()
+    for entry in query.split("&") {
+        if entry=="pagelen=100" { continue }
+        if page!="" || !entry.starts_with("page=") { return "" }
+        page=entry[5..entry.len()].clone()
+        if !continuation(page) { return "" }
+    }
+    move page
+}
+
+pub fn Destination.post_url(d: Destination,n: u64,c: DiscussionCursor,general: bool) -> str {
+    if n==0 || c.page==0 || c.page>10000 { return "" }
+    if general && d.host!="github.com" { return "" }
+    let url=if general { "https://api.github.com/repos/${d.path}/issues/$n/comments?per_page=100" } else { d.discussion_url(n) }
+    if c.page==1 { return if c.token=="" { move url } else { "" } }
+    if d.host=="bitbucket.org" { return if continuation(c.token) { "$url&page=${c.token}" } else { "" } }
+    if (d.host=="github.com" || d.host=="gitlab.com") && c.token=="" { "$url&page=${c.page}" } else { "" }
+}
+
+pub fn Discussion.same_review(a: Discussion,b: Discussion) -> bool {
+    let left=a.review
+    let right=b.review
+    a.root==b.root && a.project==b.project && left.number==right.number &&
+        left.head==right.head && left.base==right.base && left.start==right.start &&
+        left.source==right.source && left.destination==right.destination
+}
+
+priv fn post_key(p: ReviewPost) -> str { "${p.general}/${p.thread}/${p.id}" }
+priv fn post_size(p: ReviewPost) -> u64 { p.body.len()+p.author.len()+p.thread.len()+p.path.len()+p.token.len() }
+
+// Page numbers can shift as comments are added and deleted. Keep the
+// original review snapshot in place until an explicit refresh.
+pub fn Discussion.append(mut d: Discussion,move chunk: Discussion) {
+    let .Some(expected)=d.next else { return }
+    if chunk.cursor!=expected { return }
+    if !d.same_review(chunk) { d.stale=true; return }
+    let seen:Set<str>=Set.new()
+    let size=0u64
+    for post in d.posts {
+        seen.insert(post_key(post))
+        size+=post_size(post)
+    }
+    let before=d.posts.len()
+    d.limited=chunk.limited
+    for post in move chunk.posts {
+        let key=post_key(post)
+        if seen.contains(key) { continue }
+        size+=post_size(post)
+        if d.posts.len()>=DISCUSSION_MAX || size>12582912 { d.limited=true; break }
+        seen.insert(move key)
+        d.posts.push(move post)
+    }
+    if d.posts.len()>before { d.offset=before/DISCUSSION_ROWS*DISCUSSION_ROWS }
+    d.next=if d.limited { .None } else { move chunk.next }
+}
+
+pub fn Discussion.end(d: Discussion) -> u64 { std.num.min(d.offset+DISCUSSION_ROWS,d.posts.len()) }

@@ -1,0 +1,24 @@
+namespace lizard.git
+
+priv fn segment(root: str, range: str, limit: u64) -> Vec<lizard.core.Commit> needs { std.sys.Process,std.sys.Env,Interest } fails { Problem } {
+    history(run(root,["log","--no-ext-diff","--no-textconv","--topo-order","-z","--format=%H%x00%P%x00%an%x00%as%x00%s%x00%x00%ae","--max-count=$limit",range.clone(),"--"])?,true)?
+}
+
+pub fn branch_comparison(root: str, left: lizard.core.Ref, right: lizard.core.Ref, directed: bool) -> lizard.core.Branches needs { std.sys.Process,std.sys.Env,Interest } fails { Problem } {
+    let x = left.id
+    let y = right.id
+    if !valid_oid(x) || !valid_oid(y) { fail Problem { message: "Select two branch tips." } }
+    let common = line(root,["merge-base",x.clone(),y.clone()])?
+    if !valid_oid(common) { fail Problem { message: "No common commit found." } }
+    let shared = segment(root,common,1)?
+    if shared.is_empty() { fail Problem { message: "Cannot read the common commit." } }
+    let base = shared[0].clone()
+    base.parents = []
+    let counts = line(root,["rev-list","--left-right","--count","$x...$y","--"])?.split("\t")
+    if counts.len() != 2 { fail Problem { message: "Cannot read branch counts." } }
+    let n = std.num.parse_u64(counts[0]) ?? 0
+    let m = std.num.parse_u64(counts[1]) ?? 0
+    let a = segment(root,"$y..$x",61)?
+    let b = segment(root,"$x..$y",61)?
+    lizard.core.branches(left,right,a,b,base,directed,[n,m])
+}

@@ -1,0 +1,64 @@
+namespace lizard.git
+
+// Accept pasted browser URLs (github.com/org/repo/tree/main), bare host/repo
+// shorthand, or full `git clone ...` / `git remote add ...` commands.
+pub fn normalize_endpoint(raw: str) -> str {
+    let s = raw.trim()
+    if s == "" || s.contains("\n") || s.contains("\r") || s.contains("\x00") { return s }
+    if s.starts_with("git clone ") {
+        let parts = s.split(" ")
+        for i in 2..parts.len() {
+            let p = parts[i].trim()
+            if p != "" && !p.starts_with("-") { s = p; break }
+        }
+    } else if s.starts_with("git remote add ") {
+        let parts = s.split(" ")
+        if parts.len() >= 5 { s = parts[4].trim() }
+    }
+    if s.starts_with("/") || s.starts_with("git@") || s.starts_with("ssh://") { return s }
+    if !s.starts_with("https://") && !s.starts_with("http://") {
+        if (s.starts_with("github.com/") || s.starts_with("gitlab.com/") || s.starts_with("bitbucket.org/")) && !s.contains(" ") {
+            s = "https://$s"
+        }
+    }
+    if s.starts_with("https://") {
+        let trimmed = s[8..s.len()].clone()
+        if (try trimmed.find("?")) is .Ok(q) { trimmed = trimmed[0..q].clone() }
+        if (try trimmed.find("#")) is .Ok(h) { trimmed = trimmed[0..h].clone() }
+        let parts = trimmed.split("/")
+        if (parts[0] == "github.com" || parts[0] == "bitbucket.org") && parts.len() >= 3 {
+            let repo = parts[2].clone()
+            return "https://${parts[0]}/${parts[1]}/$repo"
+        }
+        if parts[0] == "gitlab.com" && parts.len() >= 3 {
+            if (try trimmed.find("/-/")) is .Ok(marker) {
+                return "https://${trimmed[0..marker]}"
+            }
+        }
+        return "https://$trimmed"
+    }
+    s
+}
+
+priv fn endpoint(url: str) -> bool {
+    if url == "" || url.contains("\n") || url.contains("\r") || url.contains("\x00") || url.contains("?") || url.contains("#") || url.contains("::") { return false }
+    if url.starts_with("/") { return true }
+    if url.starts_with("https://") { return !url.contains("@") && !url.contains(" ") }
+    if url.starts_with("git@") { return url.contains(":") && !url.contains(" ") && url.split("@").len() == 2 }
+    if url.starts_with("ssh://") {
+        let pieces = url.split("@")
+        return !url.contains(" ") && (pieces.len() == 1 || (pieces.len() == 2 && pieces[0].split(":").len() == 2))
+    }
+    false
+}
+
+pub fn create(dest: str, source: str, read_only: bool) needs { std.sys.Process, std.sys.Fs, std.sys.Env, Interest } fails { Problem } {
+    if read_only { fail Problem { message: "This session is read-only." } }
+    canonical_new(dest)?
+    let parent = std.path.parent(dest) ?? ""
+    let clean_src = if source == "" { "" } else { normalize_endpoint(source) }
+    if clean_src != "" && !endpoint(clean_src) { fail Problem { message: "Enter a local path or a credential-free HTTPS or SSH URL." } }
+    if clean_src == "" { let _ = run(parent, ["init", "--template=", "-b", "main", "--", dest.clone()])? }
+    else { let _ = run(parent, ["clone", "--template=", "--no-local", "--no-recurse-submodules", "--", clean_src, dest.clone()])? }
+}
+

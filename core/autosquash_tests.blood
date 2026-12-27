@@ -1,0 +1,47 @@
+namespace lizard.core
+
+test "autosquash proposes stable siblings by exact subject prefix or id while preserving a manual fold" {
+    let steps: Vec<ReplayStep> = [
+        ReplayStep { id: "abcdef123",parent: "base",subject: "Parser",verb: .Reword,message: "Better parser" },
+        ReplayStep { id: "b",parent: "a",subject: "Manual",verb: .Fixup },
+        ReplayStep { id: "c",parent: "b",subject: "Parser tests" },
+        ReplayStep { id: "d",parent: "c",subject: "fixup! Parser" },
+        ReplayStep { id: "e",parent: "d",subject: "squash! abcdef1" },
+        ReplayStep { id: "f",parent: "e",subject: "fixup! Parser te" }
+    ]
+    let review = autosquash(steps)
+    assert review.selected==3 && review.skipped==0 && review.proposed.len()==6
+    assert review.proposed[0]==steps[0] && review.proposed[1]==steps[1]
+    assert review.proposed[2].id=="d" && review.proposed[2].verb==.Fixup
+    assert review.proposed[3].id=="e" && review.proposed[3].verb==.Squash
+    assert fold_parent(review.proposed,5)==.Some(4) && review.proposed[4].id=="c"
+    assert replay_rows(review.proposed).len()==2
+    review.folds[0].selected=false
+    review.project(steps)
+    assert review.selected==2 && review.proposed[2].id=="e" && review.proposed[5]==steps[3]
+    assert steps[3].verb==.Pick && steps[4].verb==.Pick
+}
+
+test "autosquash refuses ambiguous missing stopped or manually grouped targets" {
+    let steps: Vec<ReplayStep> = [
+        ReplayStep { id: "a",parent: "base",subject: "Same" },
+        ReplayStep { id: "b",parent: "a",subject: "Same" },
+        ReplayStep { id: "c",parent: "b",subject: "fixup! Same" },
+        ReplayStep { id: "d",parent: "c",subject: "squash! Absent" },
+        ReplayStep { id: "e",parent: "d",subject: "Target" },
+        ReplayStep { id: "f",parent: "e",subject: "Stop",pause_after: true },
+        ReplayStep { id: "g",parent: "f",subject: "fixup! Target" }
+    ]
+    let review = autosquash(steps)
+    assert review.selected==0 && review.skipped==3 && review.proposed==steps
+    steps[5].pause_after=false
+    steps[5].verb=.Edit
+    assert autosquash(steps).proposed==steps
+    steps[5].verb=.Pick
+    steps[4].verb=.Drop
+    assert autosquash(steps).proposed==steps
+    steps[4].verb=.Pick
+    steps.push(ReplayStep { id: "h",parent: "g",subject: "Omit",verb: .Drop })
+    steps.push(ReplayStep { id: "i",parent: "h",subject: "Child",verb: .Squash })
+    assert autosquash(steps).proposed==steps
+}

@@ -1,0 +1,62 @@
+namespace lizard
+
+test "background fetch waits for a quiet moment and gives way to everything else" {
+    let a = sample()
+    a.repo.remotes = ["origin"]
+    a.repo.git_dir = "/orchard/.git"
+    a.trusted_dir = "/orchard/.git"
+    a.pending = .None
+    a.busy = false
+    a.locked = false
+    let s = 1_000_000_000u64
+    assert !a.fetch_due(1000*s) && !a.fetch_due(1100*s)
+    a.form = .Settings
+    a.act(.FetchEvery(7))
+    assert a.workspace.preferences.fetch_every == 0
+    a.act(.FetchEvery(15))
+    assert a.workspace.preferences.fetch_every == 15 && a.dirty
+    a.form = .None
+    assert !a.fetch_due(1200*s) && a.fetch_due(1230*s) && !a.fetch_due(1231*s)
+    a.form = .Commit
+    assert !a.fetch_due(1400*s)
+    a.form = .None
+    a.ticket += 1
+    assert !a.fetch_due(1400*s) && !a.fetch_due(1404*s)
+    a.repo.session = "MERGE_HEAD"
+    assert !a.fetch_due(1500*s)
+    a.repo.session = ""
+    a.arrived(lizard.core.Arrival { root: a.repo.root.clone(),failed: true },2000*s)
+    assert a.error == "" && a.notice == "" && !a.fetch_due(3000*s) && a.fetcher.due == 3800*s
+    a.arrived(lizard.core.Arrival { root: a.repo.root.clone(),refused: true },4000*s)
+    assert a.error == "" && !a.fetch_due(90000*s)
+}
+
+test "arriving commits refresh a quiet overview and never pull a reader away" {
+    let a = sample()
+    let _ = a.fetch_due(1)
+    a.pending = .None
+    a.busy = false
+    a.inspecting = true
+    a.arrived(lizard.core.Arrival { root: a.repo.root.clone(),changed: true },5)
+    assert a.stale && a.pending.is_none()
+    a.stale = false
+    a.inspecting = false
+    a.arrived(lizard.core.Arrival { root: a.repo.root.clone(),changed: true },6)
+    assert !a.stale && a.pending is .Some(job) && job.task is .Load { .. }
+}
+
+test "the fetch interval is chosen in Settings" {
+    let a = sample()
+    a.pending = .None
+    a.busy = false
+    a.locked = false
+    a.act(.Settings)
+    let scene = ui.Scene.open<Msg>(4096,1440.0,1500.0)
+    let sh = ui.FakeShell {}
+    let _ = scene.step_with(a,mut sh,ui.OutlineText {},draw)
+    let spot = dialog_key().child("settings").child("prefs").child("fetch").child("minutes").child("m15")
+    let .Some(r) = scene.rect_of(spot) else { assert false; return }
+    scene.input_with(mut a,.Down { x: r.x+r.w*0.5,y: r.y+r.h*0.5 },draw,update)
+    scene.input_with(mut a,.Up { x: r.x+r.w*0.5,y: r.y+r.h*0.5 },draw,update)
+    assert a.workspace.preferences.fetch_every == 15
+}

@@ -1,0 +1,44 @@
+namespace lizard
+
+// Template import is explicit so an untrusted repository cannot cause the
+// desktop to read a file named in local Git configuration.
+pub fn App.import_message(mut a: App, text: str) {
+    if a.form != .Commit || a.read_only { return }
+    let lines = text.replace("\r\n", "\n").split("\n")
+    let subject = ""
+    let body = ""
+    for line in lines {
+        if line.starts_with("#") { continue }
+        if subject == "" { subject = line.trim() }
+        else { body.push("$line\n") }
+    }
+    a.draft = subject.clone()
+    a.message.subject = subject
+    a.message.body = body.trim()
+    a.dirty = true
+}
+pub fn App.edit_line(mut a: App, index: u64, move changed: Option<str>) {
+    let lines = a.message.body.split("\n")
+    if index >= lines.len() { return }
+    let kept: Vec<str> = []
+    for i in 0..lines.len() {
+        if i != index { kept.push(lines[i].clone()) }
+        else if changed is .Some(text) { kept.push(text.clone()) }
+    }
+    let body = ""
+    for i in 0..kept.len() {
+        if i != 0 { body.push("\n") }
+        body.push(kept[i])
+    }
+    a.message.body = body
+    a.dirty = true
+}
+
+test "editable template keeps paragraphs, strips comment lines and survives cancellation" {
+    let a = App { form: .Commit }
+    a.import_message("# template\r\nSubject\r\n\r\nFirst\r\n\r\nLast\r\n")
+    assert a.message.message() == "Subject\n\nFirst\n\nLast"
+    a.edit_line(2, .Some("Final"))
+    a.act(.Cancel)
+    assert a.message.message() == "Subject\n\nFirst\n\nFinal"
+}

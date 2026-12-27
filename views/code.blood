@@ -1,0 +1,139 @@
+namespace lizard
+
+priv fn code_field_key() -> ui.Id {
+    ui.key("root").child("code-veil").child("code-card").child("ask").child("box").child("text")
+}
+
+priv fn code_dialog(a: App, mut v: ui.View<Msg>) {
+    let c = a.code
+    let w = std.num.min(900.0f32,v.width()-80.0)
+    let h = c.room+136.0
+    backdrop(mut v)
+    let veil = v.style(ui.Style { bg: .Some(ui.Color.clear()),overlay: true,blocks_input: true })
+    v.row("code-veil",ui.Box { w: .Fill,h: .Fill,align: .Start,justify: .Center,pad: ui.Insets { top: 70.0,specified: true },style: veil }) { mut v =>
+        v.on_click(.Cancel)
+        let card = v.style(ui.Style { bg: .Some(color(PANEL)),border: .Some(color(LINE)),border_w: 1.0,radius: 14.0,clip_children: true,blocks_input: true,shadow_blur: 48.0,shadow_dy: 18.0,shadow_alpha: 0.42,fade_enter: true,enter_dy: 8.0,fade_exit: true,transition: .Curve(ui.motion.Spring { duration: 0.18,bounce: 0.0 }) })
+        v.col("code-card",ui.Box { w: .Fixed(w),h: .Fixed(h),style: card }) { mut v =>
+            v.describe_dialog()
+            v.key(.Escape,ui.Mods {},.Cancel)
+            v.key(.Down,ui.Mods {},.Code(.Move(true)))
+            v.key(.Up,ui.Mods {},.Code(.Move(false)))
+            v.key(.PageDown,ui.Mods {},.Code(.Jump(.Next)))
+            v.key(.PageUp,ui.Mods {},.Code(.Jump(.Prior)))
+            if !c.busy && !c.rows.is_empty() { v.key(.Enter,ui.Mods {},.Code(.Pick(c.cursor))) }
+            v.row("scope",ui.Box { h: .Fixed(48.0),align: .Center,gap: 6.0,pad: ui.Insets { left: 16.0,right: 12.0,top: 8.0 } }) { mut v =>
+                toggle(mut v,"files",a.translate("In files"),.Code(.History(false)),!c.query.history)
+                toggle(mut v,"history",a.translate("In past changes"),.Code(.History(true)),c.query.history)
+                v.space()
+                toggle(mut v,"case","Aa",.Code(.Case),c.query.exact_case)
+                v.describe(if c.query.exact_case { ui.SELECTED } else { 0u8 },a.translate("Match case"))
+                toggle(mut v,"word",a.translate("Whole word"),.Code(.Word),c.query.word)
+                quiet(mut v,"close",a.translate("Close"),.Cancel)
+            }
+            v.row("ask",ui.Box { h: .Fixed(46.0),align: .Center,pad: ui.Insets.xy(16.0,0.0) }) { mut v =>
+                search_box(mut v,"text",a.translate(if c.query.history { "Text added or removed in any commit" } else { "Text in any file" }),c.query.text,false) { move text => .Code(.Query(move text)) }
+                list_keys(mut v,.Code(.Move(false)),.Code(.Move(true)))
+            }
+            rule(mut v,"line",false)
+            code_results(a,mut v,w)
+            rule(mut v,"base",false)
+            v.row("foot",ui.Box { h: .Fill,align: .Center,gap: 10.0,pad: ui.Insets.xy(16.0,0.0) }) { mut v =>
+                txt(mut v,"count",a.code_status(),12.0,if c.results.cut || c.problem != "" { GOLD } else { DIM })
+                v.space()
+                txt(mut v,"keys",a.translate("↑ ↓   Choose      ↵   Open      Esc   Close"),12.0,DIM)
+            }
+        }
+    }
+}
+
+pub fn App.code_status(a: App) -> str {
+    let c = a.code
+    let pt = a.workspace.preferences.portuguese
+    if c.problem != "" { return c.problem.clone() }
+    if c.busy { return a.translate("Searching…") }
+    if !c.query.ready() { return a.translate("Type at least two characters.") }
+    let n = c.results.total
+    let g = c.results.groups.len()
+    if n == 0 { return a.translate(if c.results.cut { "Stopped early without a match. Try a longer text." } else { "No matches" }) }
+    let lines = if pt { if n == 1 { "1 linha" } else { "$n linhas" } } else if n == 1 { "1 line" } else { "$n lines" }
+    let place = if c.query.history { if g == 1 { "1 commit" } else { "$g commits" } }
+        else if pt { if g == 1 { "1 arquivo" } else { "$g arquivos" } } else if g == 1 { "1 file" } else { "$g files" }
+    let all = "$lines ${if pt { "em" } else { "in" }} $place"
+    if c.results.cut { "$all. ${a.translate("Showing the first matches only.")}" } else { all }
+}
+
+priv fn code_results(a: App, mut v: ui.View<Msg>, w: f32) {
+    let c = a.code
+    if c.rows.is_empty() {
+        v.col("empty",ui.Box { h: .Fixed(c.room),align: .Center,justify: .Center,gap: 6.0 }) { mut v =>
+            if c.busy || c.problem != "" { return }
+            let ready = c.query.ready()
+            txt(mut v,"title",a.translate(if ready { "No matches" } else { "Search code" }),14.0,SOFT)
+            let hint = if ready && c.query.word { "Try without Whole word." } else if ready && c.query.exact_case { "Try without Match case." }
+                else if ready && !c.query.history { "Deleted code may still be in past changes." } else if ready { "" }
+                else if c.query.history { "Finds the commits that added or removed a piece of code." } else { "Finds text in tracked and new files. Ignored files are left out." }
+            if hint != "" { txt(mut v,"hint",a.translate(hint),12.5,DIM) }
+        }
+        return
+    }
+    let at = visible(c.rows.len(),c.offset,c.room,CODE_H)
+    let travel = Travel { list: .Code,offset: c.offset,max: c.rows.len().to_f32()*CODE_H-c.room }
+    v.list("rows",ui.Box { h: .Fixed(c.room),style: surface(mut v,BG) },at) { mut v =>
+        for i in at.first..at.end {
+            match c.rows[i] {
+                .Group(g) => code_group(a,mut v,i,c.results.groups[g],w)
+                .Hit(g,h) => code_hit(a,mut v,i,c.results.groups[g].hits[h],c.results.groups[g].id != "",w)
+            }
+            v.on_input() { move e => scrolled(travel,e) }
+        }
+    }
+    v.on_input() { move e => scrolled(travel,e) }
+}
+
+priv fn code_group(a: App, mut v: ui.View<Msg>, i: u64, g: lizard.core.CodeGroup, w: f32) {
+    v.row_ix(i,ui.Box { h: .Fixed(CODE_H),align: .Center,gap: 8.0,pad: ui.Insets.xy(16.0,0.0),style: surface(mut v,PANEL) }) { mut v =>
+        v.on_click(.Code(.Pick(i)))
+        let count = "${g.total}"
+        if g.id != "" {
+            mono(mut v,"id",lizard.core.short(g.id),11.5,ACCENT)
+            v.text("name",fit(mut v,g.subject,w-370.0,12.5,ui.FACE_SEMIBOLD),font(mut v,12.5,INK,ui.FACE_SEMIBOLD))
+            v.space()
+            txt(mut v,"who",fit(mut v,g.author,130.0,12.0,ui.FACE_MEDIUM),12.0,SOFT)
+            txt(mut v,"date",lizard.core.short_date(g.date,a.repo.year,a.workspace.preferences.portuguese),12.0,DIM)
+        } else {
+            icon(mut v,"doc","doc.text",12.0,DIM)
+            let name = leaf(g.path)
+            v.text("name",fit(mut v,name,w*0.5,12.5,ui.FACE_SEMIBOLD),font(mut v,12.5,INK,ui.FACE_SEMIBOLD))
+            let folder = std.path.parent(g.path) ?? ""
+            let room = w-110.0-v.measure_text(name,ui.Font.sized(12.5,ui.FACE_SEMIBOLD))
+            if folder != "" && room > 60.0 { txt(mut v,"folder",fit(mut v,folder,room,12.0,ui.FACE_MEDIUM),12.0,DIM) }
+            v.space()
+        }
+        txt(mut v,"count",count,11.5,DIM)
+    }
+    v.describe(0,if g.id != "" { "${lizard.core.short(g.id)}  ${g.subject}" } else { g.path.clone() })
+}
+
+priv fn code_hit(a: App, mut v: ui.View<Msg>, i: u64, hit: lizard.core.CodeHit, past: bool, w: f32) {
+    let on = i == a.code.cursor
+    v.row_ix(i,ui.Box { h: .Fixed(CODE_H),align: .Center,gap: 10.0,pad: ui.Insets.xy(16.0,0.0),style: clickable(mut v,on,0.0) }) { mut v =>
+        v.on_click(.Code(.Pick(i)))
+        let number = v.style(ui.Style { color: .Some(color(DIM)),font: ui.Font.aligned(11.0,ui.FACE_MONO,.Right) })
+        v.text_box("line","${hit.line}",.Fixed(40.0),.Hug,number)
+        let room = w-96.0
+        if past {
+            mono(mut v,"sign",if hit.removed { "−" } else { "+" },12.0,if hit.removed { RED } else { GREEN })
+            let name = fit(mut v,leaf(hit.path),170.0,12.0,ui.FACE_MEDIUM)
+            txt(mut v,"file",name,12.0,SOFT)
+            room -= 40.0+v.measure_text(name,ui.Font.sized(12.0,ui.FACE_MEDIUM))
+        }
+        // Start late enough that the match itself is always on screen.
+        let cell = std.num.max(1.0f32,v.measure_text("0000000000",ui.Font.sized(12.0,ui.FACE_MONO))/10.0)
+        let fits = std.num.max(12u64,(room/cell).to_u64())
+        let from = if hit.end > fits { hit.text.floor_char_boundary(hit.start.saturating_sub(fits/3)) } else { 0u64 }
+        let to = hit.text.floor_char_boundary(std.num.min(hit.text.len(),from+fits))
+        let mark = lizard.core.DiffSpan { start: hit.start,end: hit.end }
+        source_runs(mut v,hit.text,hit.path,lizard.core.DiffSpan { start: from,end: to },12.0,INK,a.workspace.preferences.syntax,.Some(mark),DIFF_HIT)
+    }
+    v.describe(if on { ui.SELECTED } else { 0u8 },"${hit.path}, ${a.translate("line")} ${hit.line}. ${hit.text}")
+}

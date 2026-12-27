@@ -1,0 +1,76 @@
+namespace lizard.git
+
+priv fn fixture(root: str) needs { std.sys.Env, Interest, std.sys.Process } fails { Problem } {
+    let _ = run(root, ["init", "-b", "main"])?
+    let _ = run(root, ["config", "core.hooksPath", "/dev/null"])?
+    let _ = run(root, ["config", "user.email", "fixture@example.invalid"])?
+    let _ = run(root, ["config", "user.name", "Git Lizard"])?
+    let _ = run(root, ["config", "commit.gpgSign", "false"])?
+}
+
+priv fn apply_to(root: str, action: lizard.core.Action) needs { std.sys.Env, Interest, std.sys.Process, std.sys.Fs } fails { Problem } {
+    let (branch, head) = identity(root)?
+    let _ = execute(plan(root, head, branch, action)?, false)?
+}
+
+test "restart and walk through staging and first commit, preserving later edits" {
+    provide { std.sys.Host, Always } {
+        std.r#test.with_temp_dir("recover") { root =>
+            fixture(root)?
+            std.sys.write_text("$root/a", "one\n")?
+            apply_to(root, .Stage("a"))?
+            apply_to(root, .Commit("one"))?
+            let head = load(root, "", 1)?.head
+            std.sys.write_text("$root/a", "unrelated\n")?
+            apply_to(root, .Recover(false))?
+            let a = load(root, "", 1)?
+            assert a.head == "" && a.timeline.cursor == 1 && a.count(.Index) == 1
+            apply_to(root, .Recover(false))?
+            assert load(root, "", 1)?.count(.New) == 1
+            apply_to(root, .Recover(true))?
+            apply_to(root, .Recover(true))?
+            assert load(root, "", 1)?.head == head
+            assert std.sys.Fs.read_text("$root/a")? == "unrelated\n"
+            apply_to(root, .Branch { name: "try", id: head.clone() })?
+            apply_to(root, .Recover(false))?
+            assert resolve_ref(root, "refs/heads/try")? == ""
+            apply_to(root, .Recover(true))?
+            assert resolve_ref(root, "refs/heads/try")? == head
+            let _ = run(root, ["add", "--", "a"])?
+            assert (try apply_to(root, .Recover(false))).is_err()
+        }?
+    }
+}
+
+test "journal failure cannot run a reviewed write" {
+    provide { std.sys.Host, Always } {
+        std.r#test.with_temp_dir("broken-ledger") { root =>
+            fixture(root)?
+            std.sys.write_text("$root/a", "hi")?
+            let p = plan(root, "", "main", .Stage("a"))?
+            std.sys.write_text(ledger_path(p.dir), "broken")?
+            assert (try execute(p, false)).is_err()
+            assert run(root, ["ls-files", "--stage"])?.is_empty()
+        }?
+    }
+}
+
+test "interruptions are reconciled without replay or overwriting external changes" {
+    provide { std.sys.Host, Always } {
+        std.r#test.with_temp_dir("interrupt") { root =>
+            fixture(root)?
+            std.sys.write_text("$root/a", "one")?
+            let p = plan(root, "", "main", .Stage("a"))?
+            let t = lizard.core.Timeline {}
+            begin(p, mut t)?
+            assert (try execute(p, false)).is_err()
+            let _ = run(root, ["add", "--", "a"])?
+            std.sys.write_text("$root/a", "two")?
+            apply_to(root, .Reconcile)?
+            let loaded = load(root, "", 2)?
+            assert !loaded.timeline.pending && loaded.timeline.boundary(false).is_none()
+            assert loaded.count(.Index) == 1 && loaded.count(.Work) == 1
+            assert std.sys.Fs.read_text("$root/a")? == "two"
+        }?
+    }
+}

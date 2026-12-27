@@ -1,0 +1,87 @@
+namespace lizard
+
+@derive(Eq) pub enum ModuleAction { Add,Url(str),Path(str),Branch(str),Preview,Clone,Fetch,UseTip,Remove,Sync(bool),Inspect(str),Copy(str),Review(lizard.core.Side),Maintain }
+
+pub fn App.module_action(mut a: App, move action: ModuleAction) {
+    if action is .Add && a.form==.Settings && a.config.is_some() && !a.read_only {
+        a.module_back=.Settings
+        a.module_info=.None
+        a.module_input=.Some(lizard.core.ModuleInput {})
+        a.form=.Submodule
+        return
+    }
+    if a.form==.Submodule && a.module_input.is_some() && !a.read_only {
+        let .Some(input)=std.mem.replace(mut a.module_input,.None) else { return }
+        match move action {
+            .Url(value) => input.url=move value
+            .Path(value) => input.path=move value
+            .Branch(value) => input.branch=move value
+            .Preview => if input.url!="" && input.path!="" {
+                a.prepare(.Run(lizard.core.Request {op:.AddModule,value:input.path.clone(),module:.Some(input.clone())}))
+            }
+            _ => {}
+        }
+        a.module_input=.Some(move input)
+        return
+    }
+    if action is .Inspect(path) {
+        let selected = ""
+        if a.form == .Settings && a.config is .Some(info) {
+            let ok = for row in info.modules { if row.key==path { break true } } else { false }
+            if !ok { return }
+        } else if a.form == .None && a.target is .Some(.Blob(item)) && item.mode=="160000" && item.path==path {
+            selected = item.oid.clone()
+        } else if a.form == .Submodule && a.module_info is .Some(m) && m.path==path && m.root==a.repo.root {
+            selected = m.selected.clone()
+        } else if !(a.form==.Actions && a.patch.gitlink && a.target is .Some(.File { path: file,.. }) && file==path) { return }
+        a.queue(.Submodule { root:a.repo.root.clone(),path:path.clone(),selected })
+        return
+    }
+    let .Some(m) = a.module_info else { return }
+    if a.form!=.Submodule || m.root!=a.repo.root { return }
+    if !a.read_only && m.indexed!="" {
+        let op: Option<lizard.core.Operation>=match action {
+            .Clone => if m.status==.Missing && m.registered && !m.sync_parent { .Some(.CloneModule) } else { .None }
+            .Fetch => if m.topic!="" { .Some(.FetchModule) } else { .None }
+            .UseTip => if m.remote_tip!="" && m.remote_tip!=m.checkout && m.files.is_empty() { .Some(.TipModule) } else { .None }
+            .Remove => if m.can_remove { .Some(.RemoveModule) } else { .None }
+            _ => .None
+        }
+        if op is .Some(kind) {
+            let id=if kind==.TipModule {m.remote_tip.clone()} else {m.indexed.clone()}
+            a.prepare(.Run(lizard.core.Request {op:kind,value:m.path.clone(),id}))
+            return
+        }
+    }
+    if action is .Sync(child) && !a.read_only && m.indexed!="" && (if child { m.sync_origin } else { m.sync_parent }) {
+        a.prepare(.Run(lizard.core.Request { op:.SyncModule(child),value:m.path.clone(),id:m.indexed.clone() }))
+        return
+    }
+    if action is .Maintain && !a.read_only && m.indexed!="" {
+        let op: lizard.core.Operation = if m.can_init && m.status==.Missing { .InitModule }
+            else if m.status==.Ready && m.checkout!=m.indexed && m.files.is_empty() { .UpdateModule }
+            else { return }
+        let request = lizard.core.Request { op,value:m.path.clone(),id:m.indexed.clone() }
+        a.prepare(.Run(move request))
+        return
+    }
+    if action is .Copy(id) && id!="" && (id==m.recorded || id==m.indexed || id==m.checkout || id==m.selected || id==m.remote_tip) {
+        a.copy=id.clone()
+        a.notice="Copied commit ID"
+    }
+    if action is .Review(side) {
+        for i in 0..a.repo.changes.len() {
+            let c=a.repo.changes[i]
+            if c.path==m.path && c.side==side {
+                a.page=.Changes
+                a.paths=""
+                a.filter_paths()
+                a.inspecting=false
+                a.offset=i.to_i64()*36
+                a.module_info=.None
+                a.select(i)
+                return
+            }
+        }
+    }
+}

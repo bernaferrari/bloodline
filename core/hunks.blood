@@ -1,0 +1,67 @@
+namespace lizard.core
+
+// Slice the original Git output, never reconstruct a patch from display
+// rows. In particular, line endings and "No newline" records are significant.
+pub fn hunks(raw: str) -> Vec<str> {
+    let pieces: Vec<str> = []
+    if !raw.starts_with("diff --git ") || raw.contains("\ndiff --git ") { return pieces }
+    let .Ok(first) = (try raw.find("\n@@ ")) else { return pieces }
+    let header = raw[0..first+1]
+    if !header.contains("\n--- a/") || !header.contains("\n+++ b/") ||
+        header.contains("\nold mode ") || header.contains(" 160000\n") || header.contains(" 120000\n") { return pieces }
+    let at = first+1
+    loop {
+        let next = raw.find_from("\n@@ ", at) ?? raw.len()
+        let end = if next == raw.len() { next } else { next+1 }
+        pieces.push("$header${raw[at..end]}")
+        if next == raw.len() { break }
+        at = end
+    }
+    pieces
+}
+
+test "each hunk retains original bytes and only its own source coordinates" {
+    let header = "diff --git a/f b/f\nindex 123..234 100644\n--- a/f\n+++ b/f\n"
+    let one = "@@ -1 +1 @@\n-a\r\n+b\r\n"
+    let two = "@@ -20 +20 @@\n-foo\n+bar\n\\ No newline at end of file\n"
+    let hs = hunks("${header}${one}${two}")
+    assert hs.len() == 2 && hs[0] == "${header}${one}" && hs[1] == "${header}${two}"
+    assert hunks("diff --git a/f b/f\n--- /dev/null\n+++ b/f\n$one").is_empty()
+}
+
+// Derive a one-edit patch from the reviewed bytes. For forward staging
+// an unselected deletion becomes context and an unselected addition vanishes.
+// Reversing swaps that rule. Git --recount recalculates the hunk counts.
+pub fn isolate(part: str, reverse: bool, selected_old: u64, selected_new: u64) -> str {
+    let at = part.find("\n@@ ") ?? part.len()
+    if at >= part.len() { return "" }
+    let end = part.find_from("\n", at+1) ?? part.len()
+    if end >= part.len() { return "" }
+    let coords = part[at+1..end].clone().split(" ")
+    if coords.len() < 3 { return "" }
+    let old = coordinate(coords[1])
+    let new = coordinate(coords[2])
+    let result = part[0..end+1].clone()
+    let found = false
+    let retain = false
+    let rows = part[end+1..part.len()].clone().split("\n")
+    for raw in rows {
+        if raw == "" { continue }
+        if raw.starts_with("\\") {
+            if retain { result.push("$raw\n") }
+            continue
+        }
+        let add = raw.starts_with("+")
+        let del = raw.starts_with("-")
+        let chosen = (add && selected_new == new && selected_old == 0) || (del && selected_old == old && selected_new == 0)
+        if chosen { found = true }
+        retain = chosen || (!add && !del) || (reverse && add) || (!reverse && del)
+        if retain {
+            if !chosen && (add || del) { result.push(" ${raw[1..raw.len()]}\n") }
+            else { result.push("$raw\n") }
+        }
+        if !add { old += 1 }
+        if !del { new += 1 }
+    }
+    if found { result } else { "" }
+}

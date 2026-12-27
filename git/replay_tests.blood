@@ -1,0 +1,405 @@
+namespace lizard.git
+
+priv fn diverge(root: str) -> (str,str) needs { std.sys.Process,std.sys.Fs,std.sys.Env,Interest } fails { Problem,std.sys.IoError } {
+    let first = seed(root)?
+    let _ = run(root,["switch","-c","incoming",first])?
+    std.sys.write_text("$root/peer","peer\n")?
+    let _ = run(root,["add","peer"])?
+    let _ = run(root,["commit","-m","Incoming"])?
+    let onto = line(root,["rev-parse","HEAD"])?
+    let _ = run(root,["switch","main"])?
+    for i in 0..4u64 {
+        std.sys.write_text("$root/work$i","work $i\n")?
+        let _ = run(root,["add","work$i"])?
+        let _ = run(root,["commit","-m","Local $i"])?
+    }
+    (line(root,["rev-parse","HEAD"])?,onto)
+}
+
+test "edited rebase simulates and executes exact ordered pick fixup and drop steps" {
+    provide { std.sys.Host, Always } {
+        std.r#test.with_temp_dir("interactive") { root =>
+            let (head,onto) = diverge(root)?
+            let reference = "refs/heads/incoming"
+            let steps = replay_steps(root,head,lizard.core.Request { op: .Rebase,id: onto.clone(),reference: reference.clone() })?
+            assert steps.len() == 4
+            steps.swap(0,1)
+            steps[1].verb = .Fixup
+            steps[2].verb = .Drop
+            let before = run(root,["show-ref"])?
+            let objects = run(root,["count-objects","-v"])?
+            let p = plan(root,head,"main",.Run(lizard.core.Request { op: .Rebase,id: onto.clone(),reference: reference.clone(),steps }))?
+            assert p.preview.contains("fixup") && p.preview.contains("drop") && p.arguments.contains("--interactive")
+            assert before == run(root,["show-ref"])? && objects == run(root,["count-objects","-v"])?
+            assert !std.sys.Fs.exists("$root/peer")?
+            assert (try execute(p,true)).is_err()
+            let _ = execute(p,false)?
+            assert std.sys.Fs.exists("$root/peer")? && !std.sys.Fs.exists("$root/work2")?
+            assert std.sys.Fs.exists("$root/work0")? && std.sys.Fs.exists("$root/work1")?
+            assert line(root,["log","--format=%s","--reverse","$onto..HEAD"])? == "Local 1\nLocal 3"
+            assert line(root,["status","--porcelain"])? == ""
+        }?
+    }
+}
+
+test "branch integration rejects moved peer and edited todo mismatches without writes" {
+    provide { std.sys.Host, Always } {
+        std.r#test.with_temp_dir("pinned") { root =>
+            let (head,onto) = diverge(root)?
+            let reference = "refs/heads/incoming"
+            let steps = replay_steps(root,head,lizard.core.Request { op: .Rebase,id: onto.clone(),reference: reference.clone() })?
+            let p = plan(root,head,"main",.Run(lizard.core.Request { op: .Rebase,id: onto.clone(),reference: reference.clone(),steps: steps.clone() }))?
+            let m = plan(root,head,"main",.Run(lizard.core.Request { op: .Merge,id: onto.clone(),reference: reference.clone() }))?
+            steps[0].verb = .Squash
+            assert (try checked_order(replay_steps(root,head,lizard.core.Request { op: .Rebase,id: onto.clone(),reference: reference.clone() })?,steps)).is_err()
+            steps[0] = steps[1].clone()
+            assert (try plan(root,head,"main",.Run(lizard.core.Request { op: .Rebase,id: onto.clone(),reference: reference.clone(),steps }))).is_err()
+            let _ = run(root,["update-ref",reference,head.clone(),onto.clone()])?
+            assert (try execute(m,false)).is_err() && (try execute(p,false)).is_err()
+            assert line(root,["rev-parse","HEAD"])? == head && !std.sys.Fs.exists("$root/peer")?
+        }?
+    }
+}
+
+
+test "impact measures the root and merge against first parent in one read" {
+    provide { std.sys.Host, Always } {
+        std.r#test.with_temp_dir("impact") { root =>
+            let first = seed(root)?
+            let _ = run(root,["switch","-c","topic"])?
+            std.sys.write_text("$root/b","one\ntwo\n")?
+            let _ = run(root,["add","b"])?
+            let _ = run(root,["commit","-m","topic"])?
+            let _ = run(root,["switch","main"])?
+            let _ = run(root,["merge","--no-ff","--no-edit","topic"])?
+            let head = line(root,["rev-parse","HEAD"])?
+            let stats = impact(root,[head.clone(),first.clone()])?
+            assert stats.len() == 2 && stats[0].id == head && stats[0].added == 2
+            assert stats[1].id == first && stats[1].added == 1
+        }?
+    }
+}
+
+
+test "edited rebase survives conflict restart and revalidates remaining work" {
+    provide { std.sys.Host, Always } {
+        std.r#test.with_temp_dir("resume") { root =>
+            let base = seed(root)?
+            act_on(root,.CreateSwitch,"peer",base)?
+            std.sys.write_text("$root/a","theirs\n")?
+            let _ = run(root,["commit","-am","peer"])?
+            let tip = line(root,["rev-parse","HEAD"])?
+            act_on(root,.Switch,"main")?
+            std.sys.write_text("$root/a","mine\n")?
+            let _ = run(root,["commit","-am","local"])?
+            std.sys.write_text("$root/b","second\n")?
+            let _ = run(root,["add","b"])?
+            let _ = run(root,["commit","-m","later"])?
+            let (branch,head) = identity(root)?
+            for replay in [false,true] {
+                let trial = trial_facts(root,head,tip,replay)?
+                assert trial.tree == "" && trial.conflicts == ["a"]
+            }
+            let squash = lizard.core.Request { op: .Merge,id: tip.clone(),options: .Merge { no_ff: false,squash: true,no_commit: false } }
+            assert (try plan(root,head,branch,.Run(squash))).is_err()
+            let req = lizard.core.Request { op: .Rebase,id: tip.clone(),reference: "refs/heads/peer" }
+            req.steps = replay_steps(root,head,req)?
+            req.steps[1].verb = .Reword
+            req.steps[1].message = "Replay this after restart"
+            let p = plan(root,head,branch,.Run(req))?
+            assert p.preview.contains("Stopped at step 1") && p.preview.contains("later")
+            assert line(root,["rev-parse","HEAD"])? == head
+            assert (try execute(p,false)).is_err()
+            let s = load(root,"",12)?
+            assert s.session == "rebase-merge" && s.count(.Conflict) == 1
+            assert s.rebase_progress is .Some(c) && c.step == 1 && c.total == 2 && c.subject == "local"
+            assert conflict(root,"a")?.contains("Commit being replayed")
+            std.sys.write_text("$root/spare","unrelated")?
+            std.sys.write_text("$root/a","merged\n")?
+            act_on(root,.Resolved,"a")?
+            let next = load(root,"",12)?
+            let resume = plan(root,next.head,next.branch,.Run(lizard.core.Request { op: .ContinueRebase }))?
+            let todo = "$root/.git/rebase-merge/git-rebase-todo"
+            let saved = std.sys.Fs.read_text(todo)?
+            std.sys.write_text(todo,"# changed\n$saved")?
+            assert (try execute(resume,false)).is_err()
+            std.sys.write_text(todo,"exec true\n$saved")?
+            assert (try act_on(root,.ContinueRebase)).is_err()
+            std.sys.write_text(todo,saved)?
+            act_on(root,.ContinueRebase)?
+            assert load(root,"",12)?.session == "" && line(root,["branch","--show-current"])? == "main"
+            assert std.sys.Fs.read_text("$root/b")? == "second\n" && std.sys.Fs.read_text("$root/a")? == "merged\n"
+            assert std.sys.Fs.read_text("$root/spare")? == "unrelated"
+            assert line(root,["show","--format=%s","-s","HEAD"])? == "Replay this after restart"
+        }?
+    }
+}
+
+test "integration modes produce fast forward two parents or staged changes" {
+    provide { std.sys.Host, Always } {
+        std.r#test.with_temp_dir("modes") { root =>
+            let base = seed(root)?
+            act_on(root,.CreateSwitch,"topic",base)?
+            std.sys.write_text("$root/a","new\n")?
+            let _ = run(root,["commit","-am","improve"])?
+            let tip = line(root,["rev-parse","HEAD"])?
+            for mode in ["automatic","fast","forced","squashed"] {
+                act_on(root,.CreateSwitch,mode,base)?
+                let r = lizard.core.Request { op: .Merge,id: tip.clone(),reference: "refs/heads/topic" }
+                if mode == "fast" { r.op = .FastForward }
+                if mode == "forced" || mode == "squashed" {
+                    r.options = .Merge { no_ff: mode == "forced",squash: mode == "squashed",no_commit: false }
+                }
+                let p = plan(root,base,mode,.Run(r))?
+                assert line(root,["rev-parse","HEAD"])? == base && line(root,["status","--porcelain"])? == ""
+                let _ = execute(p,false)?
+                if mode == "forced" {
+                    assert line(root,["show","-s","--format=%s","HEAD"])? == "Merge branch 'topic' into forced"
+                    assert line(root,["show","-s","--format=%P","HEAD"])? == "$base $tip"
+                } else if mode == "squashed" {
+                    assert line(root,["rev-parse","HEAD"])? == base
+                    assert line(root,["diff","--cached","--name-only"])? == "a"
+                } else { assert line(root,["rev-parse","HEAD"])? == tip }
+            }
+        }?
+    }
+}
+
+test "inline reword preserves body and treats subjects as data" {
+    provide { std.sys.Host, Always } {
+        std.r#test.with_temp_dir("reword") { root =>
+            let (_,onto) = diverge(root)?
+            let _ = run(root,["commit","--amend","-m","Before","-m","Body line\n\nToken: keep"])?
+            let (branch,head) = identity(root)?
+            let req = lizard.core.Request { op: .Rebase,id: onto.clone(),reference: "refs/heads/incoming" }
+            req.steps = replay_steps(root,head,req)?
+            req.steps[3].verb = .Reword
+            let refs = run(root,["show-ref"])?
+            let objects = run(root,["count-objects","-v"])?
+            assert (try plan(root,head,branch,.Run(req.clone()))).is_err()
+            req.steps[3].message = "Bad\nexec true"
+            assert (try plan(root,head,branch,.Run(req.clone()))).is_err()
+            let title = "Literal $$(touch unexpected) and 'quotes' — 新"
+            req.steps[3].message = title.clone()
+            let p = plan(root,head,branch,.Run(req.clone()))?
+            assert p.preview.contains(title) && p.preview.contains("reword")
+            assert refs == run(root,["show-ref"])? && objects == run(root,["count-objects","-v"])?
+            let _ = execute(p,false)?
+            assert line(root,["show","--format=%B","-s","HEAD"])? == "$title\n\nBody line\n\nToken: keep\n"
+            assert !std.sys.Fs.exists("$root/unexpected")?
+        }?
+    }
+}
+
+test "branch trials with local work stay inspectable and cannot be applied" {
+    provide { std.sys.Host, Always } {
+        std.r#test.with_temp_dir("compare") { root =>
+            let (head,other) = diverge(root)?
+            std.sys.write_text("$root/a","unsaved\n")?
+            let before = run(root,["show-ref"])?
+            for op in [lizard.core.Operation.Merge,.Rebase] {
+                let request = lizard.core.Request { op,id: other.clone(),reference: "refs/heads/incoming" }
+                let p = plan(root,head,"main",.Run(request))?
+                assert p.projection is .Some(shape) && shape.dirty && shape.local == 4
+                if op == .Rebase { assert p.exclusive.len() == 4 && p.exclusive[0] == head }
+                assert (try execute(p,false)).is_err()
+            }
+            assert std.sys.Fs.read_text("$root/a")? == "unsaved\n" && run(root,["show-ref"])? == before
+        }?
+    }
+}
+
+test "branch comparison projects both directions without writing refs or objects" {
+    provide { std.sys.Host, Always } {
+        std.r#test.with_temp_dir("compare-tips") { root =>
+            let (head,onto) = diverge(root)?
+            let left = lizard.core.Ref { kind: .Local,id: head.clone(),name: "main" }
+            let right = lizard.core.Ref { kind: .Local,id: onto.clone(),name: "incoming" }
+            let before = run(root,["show-ref"])?
+            let objects = run(root,["count-objects","-v"])?
+            let pair = branch_comparison(root,left,right,false)?
+            assert pair.counts == [4,1] && pair.blocked == ""
+            assert pair.merge.commits.len() == 7 && pair.merge.commits[0].parents == [head.clone(),onto.clone()]
+            assert pair.merge.commits[0].subject == "Merge branch 'incoming' into main"
+            assert pair.replay.commits.len() == 6 && pair.replay.commits[3].parents == [onto.clone()]
+            assert pair.staged.commits.len() == 5 && pair.staged.head == head
+            let reverse = branch_comparison(root,left,right,true)?
+            assert reverse.replay.commits[0].subject == "Incoming" && reverse.replay.commits[0].parents == [head.clone()]
+            let mut_base = left.clone()
+            mut_base.id = pair.merge.commits[6].id.clone()
+            let ff = branch_comparison(root,mut_base,right,false)?
+            assert ff.merge.head == onto && ff.replay.head == onto && ff.forced.commits[0].parents.len() == 2
+            assert ff.merge.commits[0].label == "main  ·  incoming"
+            let same = branch_comparison(root,left,left,false)?
+            assert same.merge.head == head && same.merge.commits.len() == 1
+            assert before == run(root,["show-ref"])? && objects == run(root,["count-objects","-v"])?
+        }?
+    }
+}
+
+test "interactive breaks resume after a restart protect local changes and abort cleanly" {
+    provide { std.sys.Host, Always } {
+        std.r#test.with_temp_dir("pause-replay") { root =>
+            let (head,onto) = diverge(root)?
+            let req = lizard.core.Request { op: .Rebase,id: onto.clone(),reference: "refs/heads/incoming" }
+            req.steps = replay_steps(root,head,req)?
+            req.steps[0].pause_after = true
+            req.steps[2].pause_after = true
+            req.steps[2].verb = .Reword
+            req.steps[2].message = "Review checkpoint"
+            let p = plan(root,head,"main",.Run(req.clone()))?
+            assert p.preview.contains("Pause after this commit.") && !std.sys.Fs.exists("$root/peer")?
+            assert (try execute(p,true)).is_err()
+            let _ = execute(p,false)?
+            let first = load(root,"",15)?
+            assert first.paused && first.session == "rebase-merge" && first.branch == "" && first.changes.is_empty()
+            assert first.rebase_progress is .Some(c) && c.step == 2 && c.total == 6 && c.branch == "main" && c.onto == "incoming" && c.subject == "Local 0"
+            assert first.rebase_progress is .Some(status) && status.upcoming.len() == 3 && status.upcoming[1].pause_after && status.upcoming[2].subject == "Local 3"
+            assert std.sys.Fs.exists("$root/work0")? && !std.sys.Fs.exists("$root/work1")?
+            let resume = plan(root,first.head,first.branch,.Run(lizard.core.Request { op: .ContinueRebase }))?
+            assert resume.preview.contains("Paused at") && resume.preview.contains("break")
+            let todo = "$root/.git/rebase-merge/git-rebase-todo"
+            let saved = std.sys.Fs.read_text(todo)?
+            std.sys.write_text(todo,"exec false\n$saved")?
+            assert (try execute(resume,false)).is_err() && (try act_on(root,.ContinueRebase)).is_err()
+            assert std.sys.Fs.read_text(todo)? == "exec false\n$saved"
+            std.sys.write_text(todo,saved)?
+            std.sys.write_text("$root/work0","preserve\n")?
+            assert (try act_on(root,.AbortRebase)).is_err() && (try execute(resume,false)).is_err()
+            assert std.sys.Fs.read_text("$root/work0")? == "preserve\n"
+            std.sys.write_text("$root/work0","work 0\n")?
+            act_on(root,.ContinueRebase)?
+            assert load(root,"",15)?.paused && line(root,["show","--format=%s","-s","HEAD"])? == "Review checkpoint"
+            act_on(root,.AbortRebase)?
+            assert identity(root)? == ("main",head.clone()) && !std.sys.Fs.exists("$root/peer")?
+            req.steps[0].pause_after = false
+            req.steps[2].pause_after = false
+            req.steps[3].pause_after = true
+            let _ = execute(plan(root,head,"main",.Run(req))?,false)?
+            assert load(root,"",15)?.paused
+            act_on(root,.ContinueRebase)?
+            let finished = load(root,"",15)?
+            assert finished.branch == "main" && finished.session == "" && !finished.paused && finished.changes.is_empty()
+            assert finished.rebase_progress.is_none()
+            assert line(root,["rev-list","--count","$onto..HEAD"])? == "4"
+        }?
+    }
+}
+
+test "background trial uses tree identity and explicit merge subject reaches Git literally" {
+    provide { std.sys.Host, Always } {
+        std.r#test.with_temp_dir("merge-subject") { root =>
+            let (head,tip) = diverge(root)?
+            let objects = run(root,["count-objects","-v"])?
+            let merge = trial_facts(root,head,tip,false)?
+            let replay = trial_facts(root,head,tip,true)?
+            assert valid_oid(merge.tree) && merge.tree == replay.tree && merge.conflicts.is_empty()
+            assert merge.files == 1 && merge.added == 1 && merge.removed == 0
+            let first = line(root,["merge-base",head.clone(),tip.clone()])?
+            let fast = trial_facts(root,first,tip,true)?
+            assert fast.tree == line(root,["rev-parse","$tip^{tree}"])?
+            let title = "Merge 'forecast' and $$(touch surprise)"
+            let request = lizard.core.Request { op: .Merge,id: tip.clone(),reference: "refs/heads/incoming",join_message: "line\nsecond" }
+            assert (try plan(root,head,"main",.Run(request.clone()))).is_err()
+            request.join_message = title.clone()
+            let plan = plan(root,head,"main",.Run(request))?
+            assert plan.arguments.contains(title) && objects == run(root,["count-objects","-v"])?
+            let _ = execute(plan,false)?
+            assert line(root,["log","-1","--format=%s"])? == title
+            assert !std.sys.Fs.exists("$root/surprise")?
+            assert line(root,["rev-parse","HEAD^{tree}"])? == merge.tree
+        }?
+    }
+}
+
+test "paused todo previews then saves through Git without continuing and detects stale plans" {
+    provide { std.sys.Host, Always } {
+        std.r#test.with_temp_dir("edit-todo") { root =>
+            let (head,onto) = diverge(root)?
+            let req = lizard.core.Request { op: .Rebase,id: onto.clone(),reference: "refs/heads/incoming" }
+            req.steps = replay_steps(root,head,req)?
+            req.steps[0].pause_after = true
+            req.steps[1].pause_after = true
+            let _ = execute(plan(root,head,"main",.Run(req))?,false)?
+            let (_,at) = identity(root)?
+            let before = remaining(root,at)?
+            assert before.branch == "main" && before.steps.len() == 3
+            assert before.steps[0].pause_after && before.steps[2].subject == "Local 3"
+            let edit = lizard.core.Request { op: .EditTodo,todo_stamp: before.stamp.clone(),steps: before.steps.clone() }
+            assert (try plan(root,at,"",.Run(edit.clone()))).is_err()
+            edit.steps.swap(0,2)
+            edit.steps[2].pause_after = false
+            edit.steps[1].verb = .Fixup
+            edit.steps[1].pause_after = true
+            edit.steps[2].verb = .Reword
+            edit.steps[2].message = "New last subject"
+            let todo = "$root/.git/rebase-merge/git-rebase-todo"
+            let original = std.sys.Fs.read_text(todo)?
+            let p = plan(root,at,"",.Run(edit.clone()))?
+            assert p.arguments == ["rebase","--edit-todo"] && p.preview.contains("The rebase stays paused")
+            assert (try execute(p,true)).is_err() && std.sys.Fs.read_text(todo)? == original
+            let unsafe = "exec false\n$original"
+            std.sys.write_text(todo,unsafe)?
+            assert (try remaining(root,at)).is_err() && (try execute(p,false)).is_err()
+            assert load(root,"",10)?.rebase_progress is .Some(unsupported) && unsupported.upcoming.is_empty() && unsupported.total > unsupported.step
+            assert std.sys.Fs.read_text(todo)? == unsafe
+            std.sys.write_text(todo,"$original\nbreak\n")?
+            assert (try plan(root,at,"",.Run(edit.clone()))).is_err()
+            assert (try execute(p,false)).is_err()
+            std.sys.write_text(todo,original)?
+            let _ = execute(p,false)?
+            assert line(root,["rev-parse","HEAD"])? == at && load(root,"",10)?.paused
+            let again = remaining(root,at)?
+            assert again.steps.len() == 3 && again.steps[0].subject == "Local 3"
+            assert again.steps[1].verb == .Fixup && again.steps[1].pause_after
+            assert again.steps[2].subject == "New last subject" && !again.steps[2].pause_after
+            assert load(root,"",10)?.rebase_progress is .Some(progress) && progress.upcoming == again.steps
+            assert (try execute(p,false)).is_err()
+            let next = lizard.core.Request { op: .EditTodo,todo_stamp: again.stamp.clone(),steps: again.steps.clone() }
+            next.steps[1].verb = .Squash
+            next.steps[1].pause_after = false
+            next.steps[2].verb = .Drop
+            let _ = execute(plan(root,at,"",.Run(next))?,false)?
+            act_on(root,.ContinueRebase)?
+            assert line(root,["branch","--show-current"])? == "main"
+            assert line(root,["rev-list","--count","$onto..HEAD"])? == "2"
+            assert std.sys.Fs.exists("$root/work3")? && std.sys.Fs.exists("$root/work2")? && !std.sys.Fs.exists("$root/work1")?
+        }?
+    }
+}
+
+test "interactive edit stop verifies detached state stages a file and amends exactly once before restart" {
+    provide { std.sys.Host,Always } {
+        std.r#test.with_temp_dir("edit-stop") { root =>
+            let (head,onto) = diverge(root)?
+            let req = lizard.core.Request { op: .Rebase,id: onto.clone(),reference: "refs/heads/incoming" }
+            req.steps = replay_steps(root,head,req)?
+            req.steps[0].verb = .Edit
+            let p = plan(root,head,"main",.Run(req))?
+            assert p.preview.contains("Stop to amend")
+            let _ = execute(p,false)?
+            let first = load(root,"",15)?
+            assert first.paused && first.editing_step && first.branch == ""
+            std.sys.write_text("$root/work0","changed\n")?
+            let edit = lizard.core.Action.Run(lizard.core.Request { op: .AmendStep,value: "Reviewed step" })
+            assert (try plan(root,first.head,"",edit)).is_err()
+            let staged = plan(root,first.head,"",.Stage("work0"))?
+            let _ = execute(staged,false)?
+            let amend = plan(root,first.head,"",edit)?
+            assert amend.preview.contains("+changed") && (try execute(amend,true)).is_err()
+            let todo = "$root/.git/rebase-merge/git-rebase-todo"
+            let saved = std.sys.Fs.read_text(todo)?
+            std.sys.write_text(todo,"exec false\n$saved")?
+            assert (try execute(amend,false)).is_err() && (try act_on(root,.ContinueRebase)).is_err()
+            std.sys.write_text(todo,saved)?
+            let _ = execute(amend,false)?
+            let after = load(root,"",15)?
+            assert after.paused && !after.editing_step && after.head != first.head
+            assert (try execute(amend,false)).is_err() && (try plan(root,after.head,"",edit)).is_err()
+            act_on(root,.ContinueRebase)?
+            assert identity(root)? == ("main",line(root,["rev-parse","HEAD"])?)
+            assert line(root,["show","-s","--format=%s","HEAD~3"])? == "Reviewed step"
+            assert line(root,["show","HEAD:work0"])? == "changed"
+        }?
+    }
+}

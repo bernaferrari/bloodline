@@ -1,0 +1,7 @@
+namespace lizard.core
+
+// Counts are relative to the chosen tips, independent of which trees the
+// user asks to compare. An unavailable merge base never implies a direct diff.
+pub struct ComparisonFacts {
+    left: u64, right: u64, ancestor: str = "", unavailable: str = ""
+}

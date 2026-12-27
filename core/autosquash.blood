@@ -1,0 +1,121 @@
+namespace lizard.core
+
+// Indices are relative to the unmodified draft. Every move is resolved
+// before rearranging anything, so earlier folds cannot change later matches.
+pub struct Fold {
+    source: u64, target: u64 = std.u64.MAX, verb: ReplayVerb
+    problem: str = "", selected: bool = false
+}
+pub struct Autosquash {
+    folds: Vec<Fold> = [], proposed: Vec<ReplayStep> = []
+    selected: u64 = 0, skipped: u64 = 0
+}
+
+priv fn marker(subject: str) -> Option<(ReplayVerb,str)> {
+    let space = subject.find(" ") ?? return .None
+    if space!=6 && space!=7 { return .None }
+    let verb: ReplayVerb = match std.text.lower(subject[0..space]) {
+        "fixup!" => .Fixup
+        "squash!" => .Squash
+        _ => return .None
+    }
+    .Some((verb,subject[space+1..subject.len()].trim()))
+}
+
+pub fn marker_count(steps: Vec<ReplayStep>) -> u64 {
+    let count = 0u64
+    for step in steps { if step.verb==.Pick && marker(step.subject).is_some() { count+=1 } }
+    count
+}
+
+priv fn id_prefix(text: str) -> bool {
+    if text.len()<7 || text.len()>64 { return false }
+    for c in text.chars() { if !(c>='0' && c<='9') && !(c>='a' && c<='f') { return false } }
+    true
+}
+
+// A fold belongs to the previous retained commit, even across a drop.
+pub fn fold_parent(steps: Vec<ReplayStep>,i: u64) -> Option<u64> {
+    if i>=steps.len() { return .None }
+    let pos = i
+    while pos>0 {
+        pos -= 1
+        let verb = steps[pos].verb
+        if verb==.Pick || verb==.Reword || verb==.Edit { return .Some(pos) }
+    }
+    .None
+}
+
+priv fn suggestion(steps: Vec<ReplayStep>,source: u64,verb: ReplayVerb,text: str) -> Fold {
+    let result = Fold { source,verb,problem:"No earlier target" }
+    if text=="" { return result }
+    let lower = std.text.lower(text)
+    let by_id = id_prefix(lower)
+    let exact: Vec<u64> = []
+    let partial: Vec<u64> = []
+    for i in 0..source {
+        let item = steps[i]
+        if marker(item.subject).is_some() { continue }
+        if item.subject==text || (by_id && item.id.starts_with(lower)) { exact.push(i) }
+        else if !by_id && item.subject.starts_with(text) { partial.push(i) }
+    }
+    let matches = if exact.is_empty() { move partial } else { move exact }
+    if matches.is_empty() { return result }
+    if matches.len()!=1 { result.problem="Multiple matching commits"; return result }
+    let target = matches[0]
+    if steps[target].verb!=.Pick && steps[target].verb!=.Reword {
+        result.problem="Target was edited, folded or dropped"
+        return result
+    }
+    for i in target..=source {
+        if steps[i].pause_after || steps[i].verb==.Edit { result.problem="Would move across a stop"; return result }
+    }
+    // Moving a parent on its own would silently reassign its manual children.
+    for i in source+1..steps.len() {
+        if steps[i].verb==.Drop { continue }
+        if steps[i].verb==.Fixup || steps[i].verb==.Squash { result.problem="Already has a manual fold"; return result }
+        break
+    }
+    Fold { source,target,verb,selected:true }
+}
+
+pub fn Autosquash.project(mut review: Autosquash,steps: Vec<ReplayStep>) {
+    review.selected = 0
+    review.proposed = []
+    let at = 0u64
+    for i in 0..steps.len() {
+        if at<review.folds.len() && review.folds[at].source==i {
+            let fold = review.folds[at]
+            at += 1
+            if fold.selected && fold.problem=="" && fold.target<i {
+                let id = steps[fold.target].id
+                let dest = for j in 0..review.proposed.len() { if review.proposed[j].id==id { break j+1 } } else { return }
+                while dest<review.proposed.len() {
+                    let kind = review.proposed[dest].verb
+                    if kind!=.Fixup && kind!=.Squash && kind!=.Drop { break }
+                    dest += 1
+                }
+                let item = steps[i].clone()
+                item.verb = fold.verb
+                review.proposed.insert(dest,move item) ?? return
+                review.selected += 1
+                continue
+            }
+        }
+        review.proposed.push(steps[i].clone())
+    }
+}
+
+pub fn autosquash(steps: Vec<ReplayStep>) -> Autosquash {
+    let review = Autosquash {}
+    for i in 0..steps.len() {
+        if steps[i].verb!=.Pick { continue }
+        if marker(steps[i].subject) is .Some((verb,text)) {
+            let fold = suggestion(steps,i,verb,text)
+            if !fold.selected { review.skipped += 1 }
+            review.folds.push(move fold)
+        }
+    }
+    if !review.folds.is_empty() { review.project(steps) }
+    move review
+}

@@ -1,0 +1,116 @@
+namespace lizard.core
+
+priv fn future_sample() -> Snapshot {
+    let s = Snapshot { root: "/work",head: "c",branch: "main" }
+    s.refs = [
+        Ref { kind: .Local,name: "main",id: "c" },
+        Ref { kind: .Local,name: "topic",id: "t" },
+        Ref { kind: .Reflog,name: "old HEAD",id: "c" },
+        Ref { kind: .Worktree,name: "/work",id: "c",detail: "main" }
+    ]
+    s.commits = [
+        Commit { id: "c",parents: ["b"],author: "Jo",date: "01",subject: "Third",label: "main" },
+        Commit { id: "b",parents: ["a"],author: "Al",date: "02",subject: "Second" },
+        Commit { id: "a",parents: ["o"],author: "Bea",date: "03",subject: "First" },
+        Commit { id: "t",parents: ["o"],author: "Theo",date: "04",subject: "Topic",label: "topic" },
+        Commit { id: "o",parents: [],author: "Ana",date: "05",subject: "Base" }
+    ]
+    move s
+}
+
+priv fn future_plan(r: Request, shape: Projection) -> Plan {
+    Plan { root: "/work",head: "c",branch: "main",action: .Run(r.clone()),projection: .Some(shape),
+        exclusive: if shape.rebase && shape.local > 0 { ["c","b","a"] } else { [] },index: "",preview: "",command: "" }
+}
+
+test "future graph replays onto the real peer and keeps ref anchored originals" {
+    let s = future_sample()
+    let p = future_plan(Request { op: .Rebase,id: "t" },Projection { rebase: true,local: 3,incoming: 1 })
+    let after = future(s,p)
+    assert after.len() == 5 && after[0].label == "main" && after[0].id == "future:c"
+    assert after[1].subject == "Second" && after[1].author == "Al" && after[1].label == ""
+    for i in 0..4u64 { assert after[i].parents == [after[i+1].id.clone()] }
+    assert s.commits[0].id == "c" && s.commits[0].parents == ["b"]
+    s.refs.push(Ref { kind: .Tag,name: "v1",id: "b" })
+    let tagged = future(s,p)
+    assert tagged.len() == 7 && tagged[3].id == "b" && tagged[4].id == "a"
+    s.refs.push(Ref { kind: .Remote,name: "origin/main",id: "c" })
+    let remote = future(s,p)
+    assert remote.len() == 8 && remote[3].id == "c" && remote[3].label == ""
+}
+
+test "future graph applies reordered reword fixup squash and drop instructions" {
+    let s = future_sample()
+    let r = Request { op: .Rebase,id: "t",steps: [
+        ReplayStep { id: "b",parent: "a",subject: "Second",verb: .Reword,message: "Improved" },
+        ReplayStep { id: "a",parent: "o",subject: "First",verb: .Squash },
+        ReplayStep { id: "c",parent: "b",subject: "Third" }
+    ] }
+    let shape = Projection { rebase: true,edited: true,local: 3,incoming: 1 }
+    let combined = future(s,future_plan(r,shape))
+    assert combined.len() == 4 && combined[0].parents == ["future:b"]
+    assert combined[1].subject == "Improved" && combined[1].body == "First" && combined[1].parents == ["t"]
+    r.steps[1].verb = .Fixup
+    r.steps[2].verb = .Drop
+    let kept = future(s,future_plan(r,shape))
+    assert kept.len() == 3 && kept[0].id == "future:b" && kept[0].label == "main" && kept[0].body == ""
+    assert kept[0].parents == ["t"] && kept[1].label == "topic"
+}
+
+test "future graph distinguishes merge fast forward staged and unchanged" {
+    let s = future_sample()
+    let r = Request { op: .Merge,id: "t",reference: "refs/heads/topic" }
+    let shape = Projection { rebase: false,local: 3,incoming: 1 }
+    let merged = future(s,future_plan(r,shape))
+    assert merged.len() == 6 && merged[0].id == "future:merge" && merged[0].parents == ["c","t"]
+    assert merged[0].label == "main" && merged[0].subject == "Merge branch 'topic' into main"
+    assert merged[1].label == "" && merged[4].label == "topic"
+    shape.squash = true
+    let staged = future(s,future_plan(r,shape))
+    assert staged.len() == 5 && staged[0].id == "c" && staged[0].label == "main"
+    shape.squash = false
+    shape.incoming = 0
+    assert future(s,future_plan(r,shape))[0].id == "c"
+    shape.incoming = 1
+    shape.local = 0
+    s.commits[3].parents = ["c"]
+    s.commits.swap(0,3)
+    s.commits.swap(1,3)
+    s.commits.swap(2,3)
+    s.refs.push(Ref { kind: .Tag,id: "c",name: "stable" })
+    shape.forced = true
+    assert future(s,future_plan(r,shape))[0].id == "future:merge"
+    shape.forced = false
+    for op in [Operation.FastForward,.Rebase,.Merge] {
+        r.op = op
+        shape.rebase = op == .Rebase
+        let moved = future(s,future_plan(r,shape))
+        assert moved.len() == 5 && moved[0].id == "t" && moved[0].label == "main"
+        assert moved[1].tag && moved[1].label == "stable"
+    }
+}
+
+test "forecast requires both tips and a finished trial and selects by identity" {
+    let s = future_sample()
+    let r = Request { op: .Merge,id: "t",reference: "refs/heads/topic" }
+    let shape = Projection { rebase: false,local: 0,incoming: 1 }
+    s.commits[1].label = "main"
+    s.commits[1].tag = true
+    let result = forecast(s,future_plan(r,shape))
+    assert result.head == "t" && result.lanes.len() == result.commits.len()
+    shape.conflict = true
+    assert forecast(s,future_plan(r,shape)).commits.is_empty()
+    shape.conflict = false
+    r.id = "unloaded"
+    assert forecast(s,future_plan(r,shape)).commits.is_empty()
+}
+
+test "branch preview stops side rails at the displayed range and explains non-linear rebase" {
+    let s = future_sample()
+    s.commits[0].parents.push("side")
+    let side = Commit { id: "side",parents: ["earlier"],author: "Al",date: "",subject: "Other fork" }
+    let pair = branches(s.refs[0],s.refs[1],[s.commits[0].clone(),s.commits[1].clone(),s.commits[2].clone(),side],[s.commits[3].clone()],s.commits[4],false,[4,1])
+    assert pair.blocked != "" && pair.replay.commits.is_empty()
+    assert pair.merge.commits[4].parents == ["earlier"]
+    assert pair.merge.lanes[pair.merge.lanes.len()-1].edges.is_empty()
+}

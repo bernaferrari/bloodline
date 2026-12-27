@@ -1,0 +1,145 @@
+namespace lizard
+
+priv fn flow_demo(branch: str = "main",config: lizard.core.FlowConfig = lizard.core.FlowConfig {}) -> App {
+    let a = picker_demo()
+    a.repo.refs.push(lizard.core.Ref { kind: .Local,name: "develop",id: "b" })
+    a.repo.refs.push(lizard.core.Ref { kind: .Local,name: "feature/search",id: "a" })
+    a.repo.refs.push(lizard.core.Ref { kind: .Local,name: "release/v1",id: "x" })
+    a.repo.refs.push(lizard.core.Ref { kind: .Local,name: "hotfix/high",id: "a" })
+    a.repo.branch = branch.clone()
+    for r in a.repo.refs { if r.name == branch { a.repo.head = r.id.clone() } }
+    a.act(.OpenSync)
+    a.act(.Flow(.Open))
+    assert a.pending is .Some(job) && job.task is .Flow(_)
+    a.pending = .None
+    a.accept(Reply { ticket: a.ticket,outcome: .Flow(config.clone()) })
+    assert a.form == .Flow
+    move a
+}
+
+test "gitflow starts from role defaults, honors explicit local choices and guards names" {
+    for kind in [lizard.core.FlowKind.Feature,.Release,.Hotfix] {
+        let a = flow_demo()
+        a.act(.Flow(.Kind(kind)))
+        for name in ["","/empty","-bad","a/.b","a.lock","a..b","foo@{0}","two words"] {
+            a.act(.Flow(.Name(name.clone())))
+            a.act(.Prepare)
+            assert a.pending.is_none()
+        }
+        a.act(.Flow(.Name("users/text")))
+        a.act(.Prepare)
+        let .Some(job) = a.pending else { assert false; return }
+        let .Prepare { action: .Run(r), .. } = job.task else { assert false; return }
+        assert r.op == .CreateSwitch && r.value == "${a.flow.prefix()}users/text"
+        let plan = lizard.core.Plan { root: "/example",head: "m",branch: "main",action: .Run(r.clone()),index: "",preview: "",command: "" }
+        assert review_title(plan,"Create and switch") == "Create ${r.value} from ${a.flow.base()} and switch?"
+        if kind == .Hotfix { assert r.id == "m" && r.reference == "refs/heads/main" }
+        else { assert r.id == "b" && r.reference == "refs/heads/develop" }
+    }
+    let a = flow_demo("main",lizard.core.FlowConfig { develop: "preview",feature: "work/" })
+    assert a.flow.develop == "preview" && a.flow.topic == ""
+    a.act(.BranchPicker(.Flow(.Development)))
+    a.act(.BranchPicker(.Query("devel")))
+    assert a.picker.rows == [5u64]
+    a.act(.BranchPicker(.Select(0,"refs/heads/develop","b")))
+    a.act(.Flow(.Name("search")))
+    a.act(.Flow(.Start))
+    assert a.pending is .Some(job) && job.task is .Prepare { action: .Run(r), .. } && r.value == "work/search" && r.id == "b"
+}
+
+test "gitflow finish directs merge and rebase correctly from every checkout" {
+    for topic in ["feature/search","release/v1","hotfix/high"] {
+        for target in ["main","develop"] {
+            let role: FlowRole = if target == "main" { .Production } else { .Development }
+            for branch in [topic.clone(),target.clone(),"preview"] {
+                let a = flow_demo(branch)
+                if topic.starts_with("release/") { a.act(.Flow(.Kind(.Release))) }
+                if topic.starts_with("hotfix/") { a.act(.Flow(.Kind(.Hotfix))) }
+                a.act(.Flow(.Finish(role)))
+                if target == "main" && topic.starts_with("feature/") { assert a.form == .Flow; continue }
+                assert a.form == .Integration && a.studio.directed() && a.studio.choice == 3 && a.pending.is_none()
+                let (into,from) = a.pair(false)
+                let (rewrite,onto) = a.pair(true)
+                assert into.name == target && from.name == topic && rewrite.name == topic && onto.name == target
+                a.act(.Join(.Preview))
+                let .Some(job) = a.pending else { assert false; return }
+                let .Prepare { action: .Run(r), .. } = job.task else { assert false; return }
+                if branch == target {
+                    assert r.op == .Merge && r.reference == "refs/heads/$topic" && r.options is .Merge { no_ff: true, .. }
+                } else { assert r.op == .Switch && r.value == target && r.id == into.id }
+                assert !a.writing
+            }
+        }
+    }
+}
+
+test "gitflow previews are read-only, with stale and missing base guards" {
+    let a = flow_demo("main",lizard.core.FlowConfig { develop: "dev" })
+    assert a.flow.develop == ""
+    a.act(.Flow(.Name("one")))
+    a.act(.Flow(.Start))
+    assert a.pending.is_none()
+    a.act(.Flow(.Develop))
+    assert a.pending is .Some(job) && job.task is .Prepare { action: .Run(r), .. } && r.value == "dev" && r.reference == "refs/heads/main"
+    let b = flow_demo("release/v1")
+    b.read_only = true
+    b.act(.Flow(.Name("new")))
+    b.act(.Flow(.Start))
+    assert b.pending.is_none()
+    b.act(.Flow(.Finish(.Production)))
+    b.act(.Join(.Preview))
+    assert b.form == .Integration && b.pending.is_none() && !b.writing
+    let c = flow_demo()
+    c.stale = true
+    c.act(.Flow(.Finish(.Development)))
+    assert c.form == .Flow && c.pending.is_none()
+}
+
+test "gitflow layout exposes a searchable local selector and both release previews" {
+    let a = flow_demo("release/v1")
+    let scene = ui.Scene.open<Msg>(4096,1080.0,760.0)
+    let sh = ui.FakeShell {}
+    let _ = scene.step_with(a,mut sh,ui.OutlineText {},draw)
+    let key = ui.key("root").child("app").child("body").child("detail").child("flow").child("steps")
+    let .Some(rect) = scene.rect_of(key.child("finish").child("Finish").child("choose")) else { assert false; return }
+    let .Some(first) = scene.rect_of(key.child("finish").child("production")) else { assert false; return }
+    let .Some(second) = scene.rect_of(key.child("finish").child("development")) else { assert false; return }
+    assert rect.y<first.y && first.y<second.y && second.y+second.h<760.0
+    let x = rect.x+rect.w*0.5
+    let y = rect.y+rect.h*0.5
+    scene.input_with(mut a,.Down { x,y },draw,update)
+    scene.input_with(mut a,.Up { x,y },draw,update)
+    assert a.picker.open && a.picker.rows == [7u64]
+}
+
+test "gitflow marks included tips and reviews release tags separately from cleanup" {
+    let a = flow_demo("main")
+    a.repo.refs[7].name = "release/v2"
+    a.repo.refs[7].id = "a"
+    a.act(.Flow(.Kind(.Release)))
+    assert a.flow.in_production && !a.flow.in_development && a.release_tag()=="v2"
+    a.act(.Flow(.Cleanup))
+    assert a.pending.is_none()
+    a.act(.Flow(.TagRelease))
+    assert a.pending is .Some(j) && j.task is .Prepare { action:.Tag { name,id },.. } && name=="v2" && id=="m"
+    a.pending = .None
+    a.busy=false
+    a.locked=false
+    a.repo.refs[5].id = "m"
+    a.flow_select(.Development,a.repo.refs[5].clone())
+    assert a.can_retire_topic()
+    a.act(.Flow(.Cleanup))
+    assert a.pending is .Some(job) && job.task is .Prepare { action:.Run(request),.. } &&
+        request.op==.DeleteBranch && request.id=="a" && request.cleanup is .Some(proof) &&
+        proof.production=="main" && proof.development=="develop"
+    a.pending = .None
+    a.busy=false
+    a.locked=false
+    a.read_only = true
+    a.act(.Flow(.Cleanup))
+    a.act(.Flow(.TagRelease))
+    assert a.pending.is_none()
+    a.repo.commits=[]
+    a.flow_select(.Development,a.repo.refs[5].clone())
+    assert !a.can_retire_topic() && a.release_tag()==""
+}

@@ -1,0 +1,165 @@
+namespace lizard.core
+
+@derive(std.Json, Eq) pub struct Ticket {
+    version: u64 = 1, id: str, root: str, dir: str, fingerprint: str, requester: str, commandId: str
+    input: str, createdAt: u64, state: str = "pending"
+}
+
+pub fn Ticket.ttl(t: Ticket) -> u64 { if t.commandId == "" { 600000 } else { 300000 } }
+
+pub fn Ticket.status(t: Ticket, now: u64) -> str {
+    if (t.state == "pending" || t.state == "approved") && (now < t.createdAt || now-t.createdAt >= t.ttl()) { return "expired" }
+    t.state.clone()
+}
+
+pub fn fields(value: std.json.Cursor, keys: Vec<str>) -> bool fails { std.json.Bad } {
+    let input = value
+    let seen: Vec<str> = []
+    while input.next_field()? is .Some(field) {
+        let key = std.text.from_utf8_slice(field.key_raw) ?? ""
+        if !keys.contains(key) || seen.contains(key) { return false }
+        seen.push(key)
+    }
+    true
+}
+
+pub fn printable(s: str) -> bool {
+    if s.trim() == "" { return false }
+    for c in s.chars() {
+        if c < 32 || (c >= 127 && c <= 159) || (c >= 0x2028 && c <= 0x202e) || (c >= 0x2066 && c <= 0x2069) { return false }
+    }
+    true
+}
+
+priv fn relative_file(s: str) -> bool {
+    if !printable(s) || s.starts_with("/") || s.contains("\\") || s.contains(":") { return false }
+    for part in s.split("/") { if part == "" || part == ".." || part == "." || part == ".git" { return false } }
+    true
+}
+
+priv fn document(text: str) -> Option<std.json.Cursor> from { text } fails { std.json.Bad } {
+    let d = std.json.Cursor.new(text)
+    let .Some(_) = d.next_doc()? else { return .None }
+    let n = std.json.Cursor.new(text)
+    if !d.at_end() || n.kind()? != .Object { return .None }
+    .Some(n)
+}
+
+pub fn requested(id: str, raw: str) -> Option<Action> fails { std.json.Bad } {
+    let .Some(n) = document(raw)? else { return .None }
+    if n.str_or("commandId",id)? != id { return .None }
+    let options = Options.Default
+    let op: Operation = match id {
+        "git.stage" => {
+            if !fields(n, ["commandId","files"])? { return .None }
+            let files = n.field("files")?
+            let paths: Vec<str> = []
+            while files.next_elem()? is .Some(item) {
+                let path = item.as_str()?
+                if !relative_file(path) || paths.contains(path) || paths.len() >= 100 { return .None }
+                paths.push(path)
+            }
+            if paths.is_empty() { return .None }
+            return .Some(.Batch { paths, reverse: false })
+        }
+        "git.checkout" => {
+            let target = n.field("target")?.as_str()?
+            if !fields(n, ["commandId","target"])? || !printable(target) || target.starts_with("-") { return .None }
+            return .Some(.Run(Request { op: .Switch, value: target }))
+        }
+        "repository.fetch" => {
+            let name = n.opt_str("remote")? ?? "origin"
+            if !fields(n, ["commandId","remote","prune"])? || !printable(name) { return .None }
+            return .Some(.Run(Request { op: .Fetch, value: name, options: .Fetch { prune: n.bool_or("prune",true)? } }))
+        }
+        "history.undo" | "history.redo" => {
+            if !fields(n, ["commandId"])? { return .None }
+            return .Some(.Recover(id == "history.redo"))
+        }
+        "git.commit" | "git.stash" => {
+            let message = n.str_or("message",if id == "git.stash" { "Agent stash" } else { "" })?
+            if !printable(message.replace("\n"," ")) || message.len() > 10000 { return .None }
+            if id == "git.commit" {
+                if !fields(n, ["commandId","message","amend"])? { return .None }
+                let end = message.find("\n") ?? message.len()
+                let subject = message[0..end].trim()
+                let body = message[end..message.len()].trim()
+                if subject == "" { return .None }
+                return .Some(.Record(Draft { subject, body, amend: n.bool_or("amend",false)? }))
+            }
+            if !fields(n, ["commandId","message","includeUntracked","keepIndex"])? || !printable(message) { return .None }
+            options = .Stash { untracked: n.bool_or("includeUntracked",false)?, keep_index: n.bool_or("keepIndex",false)? }
+            return .Some(.Run(Request { op: .Save, value: message, options }))
+        }
+        "git.revert" | "git.cherryPick" => {
+            if !fields(n, ["commandId","commitHash","noCommit"])? { return .None }
+            if n.bool_or("noCommit",false)? { options = .NoCommit }
+            if id == "git.revert" { .Revert } else { .Pick }
+        }
+        "git.reset" => {
+            if !fields(n, ["commandId","commitHash","mode"])? { return .None }
+            match n.field("mode")?.as_str()? { "soft" => .SoftReset, "mixed" => .MixedReset, _ => return .None }
+        }
+        "git.merge" => {
+            if !fields(n, ["commandId","source","noFastForward","squash","noCommit"])? { return .None }
+            let no_ff = n.bool_or("noFastForward",false)?
+            let squash = n.bool_or("squash",false)?
+            if no_ff && squash { return .None }
+            options = .Merge { no_ff, squash, no_commit: n.bool_or("noCommit",false)? }
+            .Merge
+        }
+        "git.rebase" => {
+            if !fields(n, ["commandId","onto","interactive"])? || n.bool_or("interactive",false)? { return .None }
+            .Rebase
+        }
+        _ => return .None
+    }
+    let key = if op == .Merge { "source" } else if op == .Rebase { "onto" } else { "commitHash" }
+    let oid = n.field(key)?.as_str()?
+    if oid.len() != 40 && oid.len() != 64 { return .None }
+    for c in oid.chars() { if !(c >= '0' && c <= '9') && !(c >= 'a' && c <= 'f') { return .None } }
+    .Some(.Run(Request { op, id: oid, options }))
+}
+
+priv fn strings(value: std.json.Cursor, limit: u64) -> bool fails { std.json.Bad } {
+    let n = 0u64
+    let list = value
+    while list.next_elem()? is .Some(item) {
+        n += 1
+        if n > limit || !printable(item.as_str()?) { return false }
+    }
+    true
+}
+
+// A general permission records an answer only. No path converts it into an Action.
+pub fn permission(raw: str, root: str) -> bool fails { std.json.Bad } {
+    let .Some(n) = document(raw)? else { return false }
+    if !fields(n, ["kind","requester","provider","sessionId","executable","argv","cwd","scope","network","git","risk","automationCommand"])? { return false }
+    if n.get_field("automationCommand")? is .Some(cmd) && cmd.kind()? != .Null { return false }
+    let kinds: Vec<str> = ["run-command","write-outside-scope","install-dependency","access-network","change-git-history","push-branch","open-pull-request"]
+    if !kinds.contains(n.field("kind")?.as_str()?) || !printable(n.field("executable")?.as_str()?) || !strings(n.field("argv")?,256)? { return false }
+    if n.opt_str("sessionId")? is .Some(s) && (try std.Uuid.parse(s)).is_err() { return false }
+    let providers: Vec<str> = ["codex","claude-code","copilot-cli","gemini-cli","opencode","custom","external"]
+    if !providers.contains(n.str_or("provider","external")?) { return false }
+    let scope = n.field("scope")?
+    let net = n.field("network")?
+    let git = n.field("git")?
+    let risk = n.field("risk")?
+    for path in [scope.field("repository")?.as_str()?, n.field("cwd")?.as_str()?] { if path != "." && path != root { return false } }
+    if !fields(scope,["repository","files"])? || !strings(scope.field("files")?,1000)? || !fields(net,["destinations"])? || !strings(net.field("destinations")?,100)? { return false }
+    let _ = git.field("mutates")?.as_bool()?
+    let _ = git.opt_str("operation")?
+    let recovery: Vec<str> = ["none","snapshot","remote-lease","provider-defined"]
+    let levels: Vec<str> = ["low","medium","high","critical"]
+    fields(git,["mutates","recovery","operation"])? && recovery.contains(git.field("recovery")?.as_str()?) &&
+        fields(risk,["level","summary"])? && levels.contains(risk.field("level")?.as_str()?) && printable(risk.field("summary")?.as_str()?)
+}
+
+test "agent input has one meaning and no shell or hard reset escape" {
+    assert requested("git.stage","{\"files\":[\"src/demo file\"]}")? is .Some(.Batch { .. })
+    for input in ["{\"files\":[\"../secret\"]}", "{\"files\":[\"a\"],\"files\":[\"b\"]}", "{\"files\":[\"a\"],\"argv\":[]}","{\"files\":[\":(glob)*\"]}"] {
+        assert requested("git.stage",input)?.is_none()
+    }
+    assert requested("git.reset","{\"mode\":\"hard\"}")?.is_none()
+    assert requested("git.commit","{\"message\":\"first\",\"amend\":true}")? is .Some(.Record(d)) && d.amend
+}

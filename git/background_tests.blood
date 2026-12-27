@@ -1,0 +1,53 @@
+namespace lizard.git
+
+test "a background fetch brings new tips, keeps files and tags of its own absent and stays quiet on failure" {
+    provide { std.sys.Host, Always } {
+        std.r#test.with_temp_dir("arrive") { dir =>
+            let remote = "$dir/remote.git"
+            let other = "$dir/other"
+            let work = "$dir/work"
+            let _ = run(dir,["init","--bare","-b","main",remote.clone()])?
+            let _ = run(dir,["init","-b","main",other.clone()])?
+            let _ = run(other,["config","--local","user.name","Ada"])?
+            let _ = run(other,["config","--local","user.email","ada@example.invalid"])?
+            std.sys.write_text("$other/f.txt","1\n")?
+            let _ = run(other,["add","-A"])?
+            let _ = run(other,["commit","-m","First"])?
+            let _ = run(other,["remote","add","origin",remote.clone()])?
+            let _ = run(other,["push","origin","main"])?
+            let _ = run(dir,["clone",remote.clone(),work.clone()])?
+            let before = line(work,["rev-parse","refs/remotes/origin/main"])?
+            let rest = fetch_quietly(work)?
+            assert !rest.changed && !rest.refused && !rest.failed
+            std.sys.write_text("$other/f.txt","2\n")?
+            let _ = run(other,["commit","-am","Second"])?
+            let _ = run(other,["push","origin","main"])?
+            // A hook in the checkout must not run for a fetch nobody asked for.
+            let kit = "$dir/kit"
+            let _ = run(dir,["init",kit.clone()])?
+            std.sys.write_text("$kit/hook","#!/bin/sh\ntouch '$dir/ran'\n")?
+            let _ = run(kit,["add","hook"])?
+            let _ = run(kit,["update-index","--chmod=+x","hook"])?
+            std.sys.Fs.remove("$kit/hook")?
+            let _ = run(kit,["checkout-index","-f","hook"])?
+            if !(std.sys.Fs.exists("$work/.git/hooks")?) { std.sys.Fs.create_dir("$work/.git/hooks")? }
+            std.sys.Fs.rename("$kit/hook","$work/.git/hooks/reference-transaction")?
+            let got = fetch_quietly(work)?
+            assert got.changed && !got.failed
+            assert line(work,["rev-parse","refs/remotes/origin/main"])? == line(other,["rev-parse","HEAD"])?
+            assert line(work,["rev-parse","HEAD"])? == before
+            assert !std.sys.Fs.exists("$dir/ran")? && !std.sys.Fs.exists("$work/.git/FETCH_HEAD")?
+            let _ = run(work,["tag","control"])?
+            assert std.sys.Fs.exists("$dir/ran")?
+            // A missing server is a fact for the timer, never an error.
+            std.sys.Fs.rename(remote,"$dir/gone.git")?
+            let lost = fetch_quietly(work)?
+            assert lost.failed && !lost.changed
+            // Nothing starts while Git is in the middle of something else.
+            std.sys.write_text("$work/.git/MERGE_HEAD",before)?
+            assert (try fetch_quietly(work)).is_err()
+        }?
+    }
+    assert refused("fatal: could not read Username for 'https://example.invalid': terminal prompts disabled")
+    assert refused("git@example.invalid: Permission denied (publickey).") && !refused("Could not resolve host")
+}

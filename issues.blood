@@ -1,0 +1,82 @@
+namespace lizard
+
+@derive(Eq) pub enum IssueAction { Open(str), Type(str), Add, Take(u64), Remove(str), Visit(str), Address(str), SaveAddress, Search }
+pub struct IssuePanel {
+    id: str = "", subject: str = "", found: Vec<str> = [], text: str = "", address: str = ""
+    hits: Vec<lizard.core.IssueHit> = [], searching: bool = false, searched: bool = false
+}
+pub struct IssueRow { key: str, url: str, own: bool }
+
+pub fn App.commit_issues(a: App, id: str, text: str) -> Vec<str> {
+    let keys = lizard.core.issue_keys(text)
+    for item in a.workspace.linked(a.repo.root,id) { if !keys.contains(item.key) { keys.push(item.key.clone()) } }
+    keys
+}
+pub fn App.issue_rows(a: App) -> Vec<IssueRow> {
+    let rows: Vec<IssueRow> = []
+    let own = a.workspace.linked(a.repo.root,a.issues.id)
+    for item in own { rows.push(IssueRow { key: item.key.clone(),url: item.url.clone(),own: true }) }
+    let address = a.workspace.tracker(a.repo.root)
+    for key in a.issues.found {
+        let seen = false
+        for item in own { if item.key == key { seen = true } }
+        if !seen { rows.push(IssueRow { key: key.clone(),url: lizard.core.issue_url(key,address,a.repo.project),own: false }) }
+    }
+    rows
+}
+pub fn App.can_search_issues(a: App) -> bool { lizard.core.destination(a.repo.project).host == "github.com" }
+
+pub fn App.issue_action(mut a: App, move action: IssueAction) {
+    if action is .Open(id) {
+        if !a.can_open_sheet() { return }
+        for c in a.repo.commits {
+            if c.id != id { continue }
+            let panel = IssuePanel { id: id.clone(),subject: c.subject.clone(),found: lizard.core.issue_keys("${c.subject}\n${c.body}"),address: a.workspace.tracker(a.repo.root) }
+            a.form = .None
+            a.show_sheet(.Issues)
+            a.issues = move panel
+            return
+        }
+        return
+    }
+    if a.sheet != .Issues { return }
+    a.sheet_problem = ""
+    match action.clone() {
+        .Type(text) => { a.issues.text = move text; a.issues.searched = false; a.issues.hits = [] }
+        .Address(text) => a.issues.address = move text
+        .SaveAddress => {
+            let address = a.issues.address.trim()
+            if address != "" && !lizard.core.tracker_address(address) { a.sheet_problem = "Use an https address with {key} once."; return }
+            a.workspace.set_tracker(a.repo.root,address)
+            a.dirty = true
+        }
+        .Add => {
+            let .Some((key,url)) = lizard.core.read_issue(a.issues.text,a.workspace.tracker(a.repo.root),a.repo.project) else {
+                if a.issues.text.trim() != "" && a.can_search_issues() { a.issue_action(.Search) } else { a.sheet_problem = "Type a key such as #12 or ABC-12, or paste a link." }
+                return
+            }
+            a.attach_issue(move key,move url)
+        }
+        .Take(i) => if i < a.issues.hits.len() { a.attach_issue(a.issues.hits[i].key.clone(),a.issues.hits[i].url.clone()) }
+        .Remove(key) => { a.workspace.unlink_issue(a.repo.root,a.issues.id,key); a.dirty = true }
+        .Visit(url) => if lizard.core.safe_link(url) { a.browser = move url }
+        .Search => if a.can_search_issues() && a.issues.text.trim() != "" && !a.issues.searching {
+            a.issues.searching = true
+            a.queue(.FindIssues { project: a.repo.project.clone(),words: a.issues.text.trim() })
+        }
+        .Open(_) => {}
+    }
+}
+priv fn App.attach_issue(mut a: App, move key: str, move url: str) {
+    if !a.workspace.link_issue(lizard.core.IssueLink { root: a.repo.root.clone(),id: a.issues.id.clone(),key,url }) { a.sheet_problem = "This issue is already linked."; return }
+    a.dirty = true
+    a.issues.text = ""
+    a.issues.hits = []
+    a.issues.searched = false
+}
+pub fn App.accept_issues(mut a: App, move hits: Vec<lizard.core.IssueHit>) {
+    if a.sheet != .Issues { return }
+    a.issues.hits = move hits
+    a.issues.searching = false
+    a.issues.searched = true
+}

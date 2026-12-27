@@ -1,0 +1,353 @@
+namespace lizard
+
+priv fn orbit_demo() -> App {
+    let a = App { read_only: true }
+    a.repo.root = "/example"
+    a.repo.commits = [
+        lizard.core.Commit { id: "m",parents: ["a","b"],author: "Sam",subject: "Merge",date: "2026-10-05" },
+        lizard.core.Commit { id: "x",parents: [],author: "Eva",subject: "Unrelated",date: "2026-10-04" },
+        lizard.core.Commit { id: "a",parents: ["root"],author: "Ali",subject: "One",date: "2026-10-03" },
+        lizard.core.Commit { id: "b",parents: ["root"],author: "Joe",subject: "Two",date: "2026-10-02" },
+        lizard.core.Commit { id: "root",parents: ["earlier"],author: "Tom",subject: "Base",date: "2026-10-01" }
+    ]
+    let (rows,cols) = lizard.core.graph(a.repo.commits)
+    a.repo.lanes = move rows
+    a.repo.columns = cols
+    a.rows = [0,1,2,3,4]
+    move a
+}
+
+test "Bloodline follows real merge parents and skips filtered or unloaded commits" {
+    let a = orbit_demo()
+    let g = lizard.core.lineage(a.repo,a.rows,0,a.sky.camera,1440.0,676.0)
+    assert g.links.len() == 4 && g.nodes[0].merge
+    let all = g.ancestors(0)
+    assert all.len() == 4 && !all.contains(1) && all.contains(3) && all.contains(4)
+    let filtered = lizard.core.lineage(a.repo,[0,1,4],0,a.sky.camera,1440.0,676.0)
+    assert filtered.links.is_empty()
+    let empty = lizard.core.lineage(a.repo,[],0,a.sky.camera,1440.0,676.0)
+    assert empty.nodes.is_empty()
+    let single = lizard.core.lineage(a.repo,[4],0,a.sky.camera,1020.0,436.0)
+    assert single.nodes[0].x == 510.0 && single.nodes[0].y == 218.0
+}
+
+test "Bloodline pointer controls pick orbit zoom and inspect without moving History" {
+    let a = orbit_demo()
+    let scene = ui.Scene.open<Msg>(4096,1440.0,860.0)
+    let sh = ui.FakeShell {}
+    let _ = scene.step_with(a,mut sh,ui.OutlineText {},draw)
+    let id = ui.key("root").child("app").child("body").child("listing").child("timeline").child("labels").child("graph").child("3d")
+    let .Some(rect) = scene.rect_of(id) else { assert false; return }
+    let mx = rect.x+rect.w*0.5
+    let my = rect.y+rect.h*0.5
+    scene.input_with(mut a,.Down { x: mx,y: my },draw,update)
+    scene.input_with(mut a,.Up { x: mx,y: my },draw,update)
+    assert a.sky.open
+    let _ = scene.step_with(a,mut sh,ui.OutlineText {},draw)
+    let g = lizard.core.lineage(a.repo,a.rows,0,a.sky.camera,1440.0,676.0)
+    let x = g.nodes[3].x
+    let y = g.nodes[3].y+60.0
+    let .Some(orb) = scene.rect_of(ui.key("root").child("bloodline").child("stage").child("bead3").child("orb")) else { assert false; return }
+    assert (orb.x+orb.w*0.5-x).abs() < 1.0 && (orb.y+orb.h*0.5-y).abs() < 1.0
+    scene.input_with(mut a,.Down { x,y },draw,update)
+    scene.input_with(mut a,.Up { x,y },draw,update)
+    assert a.sky.focus == 3 && a.selected == 0 && a.pending.is_none()
+    let _ = scene.step_with(a,mut sh,ui.OutlineText {},draw)
+    let yaw = a.sky.camera.yaw
+    scene.input_with(mut a,.Down { x: 240.0,y: 131.0 },draw,update)
+    scene.input_with(mut a,.Move { x: 390.0,y: 192.0 },draw,update)
+    scene.input_with(mut a,.Up { x: 390.0,y: 192.0 },draw,update)
+    assert a.sky.camera.yaw > yaw+0.40 && a.sky.camera.yaw < yaw+0.46 && a.sky.camera.pitch > 0.35
+    let _ = scene.step_with(a,mut sh,ui.OutlineText {},draw)
+    scene.input_with(mut a,.Wheel { x: 391.0,y: 191.0,dy: -50.0 },draw,update)
+    assert a.sky.camera.zoom > 1.0
+    scene.input_with(mut a,.Key { key: .Escape,mods: ui.Mods {} },draw,update)
+    assert !a.sky.open && a.selected == 0 && a.pending.is_none()
+    let _ = scene.step_with(a,mut sh,ui.OutlineText {},draw)
+    scene.input_with(mut a,.Key { key: .Char { ch: 'b' },mods: ui.Mods { cmd: true,shift: true } },draw,update)
+    assert a.sky.open
+    for _ in 0..3u64 {
+        let _ = scene.step_with(a,mut sh,ui.OutlineText {},draw)
+        scene.input_with(mut a,.Key { key: .Left,mods: ui.Mods {} },draw,update)
+    }
+    assert a.sky.focus == 3
+    let _ = scene.step_with(a,mut sh,ui.OutlineText {},draw)
+    scene.input_with(mut a,.Key { key: .Enter,mods: ui.Mods {} },draw,update)
+    assert !a.sky.open && a.inspecting && a.oid() == "b" && !a.writing
+}
+
+test "Bloodline steps across bounded windows of loaded commits" {
+    let a = orbit_demo()
+    for n in 5..60u64 {
+        a.repo.commits.push(lizard.core.Commit { id: "$n",parents: ["${n+1}"],author: "Sam",subject: "Next",date: "2026-10-01" })
+        a.rows.push(n)
+    }
+    a.act(.Orbit(.Enter))
+    for i in 0..65u64 {
+        a.act(.Orbit(.Step(true)))
+        assert a.sky.focus >= a.sky.first && a.sky.focus < a.sky.first+lizard.core.SPAN
+    }
+    assert a.sky.focus == 59 && a.selected == 0
+    a.act(.Orbit(.Zoom(-5000.0)))
+    a.act(.Orbit(.Turn(-1200,500)))
+    let g = lizard.core.lineage(a.repo,a.rows,a.sky.first,a.sky.camera,1020.0,436.0)
+    assert g.nodes.len() == lizard.core.SPAN && g.links.len() == lizard.core.SPAN-1
+    for p in g.nodes { assert std.f32.is_finite(p.x) && std.f32.is_finite(p.y) && p.r>0.0 }
+    a.act(.Orbit(.Reset))
+    assert a.sky.camera.zoom == 1.0
+}
+
+
+test "Bloodline replay ends without changing the underlying selection or issuing Git jobs" {
+    let a = orbit_demo()
+    a.act(.Orbit(.Enter))
+    a.act(.Orbit(.Replay))
+    assert a.sky.focus == 4 && a.sky.moving()
+    for _ in 0..23u64 { a.sky.advance(0.05) }
+    assert a.sky.focus == 3
+    a.act(.Orbit(.Pick(1)))
+    assert !a.sky.playing && a.sky.focus == 1
+    a.act(.Orbit(.Replay))
+    for _ in 0..120u64 { a.sky.advance(0.05) }
+    assert !a.sky.playing && a.sky.focus == 0
+    a.act(.Orbit(.Exit))
+    assert !a.sky.moving() && a.pending.is_none() && a.selected == 0
+}
+
+test "Orbit stays under control at tilt limits and pauses on exact seek" {
+    let a = orbit_demo()
+    a.act(.Orbit(.Enter))
+    a.act(.Orbit(.Grip))
+    a.act(.Orbit(.Drag(2.0,1.0,900.0)))
+    assert !a.sky.dragging
+    a.act(.Orbit(.Release(2)))
+    assert a.sky.focus == 2
+    a.act(.Orbit(.Grip))
+    a.act(.Orbit(.Drag(90.0,2000.0,900.0)))
+    let high = a.sky.camera.pitch
+    a.act(.Orbit(.Drag(90.0,1992.0,900.0)))
+    assert a.sky.camera.pitch < high
+    a.act(.Orbit(.Release(1)))
+    assert a.sky.focus == 2 && !a.sky.dragging
+    a.act(.Orbit(.Replay))
+    a.act(.Orbit(.Scrub(0.5)))
+    let at = a.sky.elapsed
+    a.sky.advance(1.0)
+    assert a.sky.focus == 2 && a.sky.elapsed == at && !a.sky.moving()
+    a.act(.Orbit(.Speed))
+    a.act(.Orbit(.Pause))
+    a.sky.advance(0.2)
+    assert a.sky.focus == 1 && a.sky.merge_at(0)
+    a.sky.advance(4.0)
+    assert !a.sky.playing && a.sky.focus == 0 && a.pending.is_none()
+}
+
+test "Orbit faces inherit graph settings but toggle independently with A" {
+    let a = orbit_demo()
+    a.act(.Orbit(.Enter))
+    let sh = ui.FakeShell {}
+    let scene = ui.Scene.open<Msg>(4096,1440.0,860.0)
+    let _ = scene.step_with(a,mut sh,ui.OutlineText {},draw)
+    let key = ui.key("root").child("bloodline").child("stage").child("face3").child("inset")
+    let .Some(rect) = scene.rect_of(key) else { assert false; return }
+    let g = lizard.core.lineage(a.repo,a.rows,0,a.sky.camera,1440.0,676.0)
+    assert (rect.x+rect.w*0.5-g.nodes[3].x).abs()<1.0
+    assert (rect.y+rect.h*0.5-g.nodes[3].y-60.0).abs()<1.0
+    scene.input_with(mut a,.Key { key:.Char { ch:'a' },mods:ui.Mods {} },draw,update)
+    let _ = scene.step_with(a,mut sh,ui.OutlineText {},draw)
+    assert scene.rect_of(key).is_none() && !a.show_faces() && a.workspace.preferences.graph_avatars
+    assert a.pending.is_none() && !a.dirty
+}
+
+test "Orbit hides tiny and occluded portraits including face-on crossings" {
+    let a = orbit_demo()
+    let g = lizard.core.lineage(a.repo,a.rows,0,a.sky.camera,1440.0,676.0)
+    let near = g.order[4]
+    let far = g.order[0]
+    g.nodes[far].x = g.nodes[near].x
+    g.nodes[far].y = g.nodes[near].y
+    assert g.face_size(g.order[0],0,false)==0.0 && g.face_size(near,0,false)>0.0
+    g.nodes[near].r = 6.0
+    assert g.face_size(near,0,false)==0.0
+}
+
+test "Orbit small changes settle softly and replay follows a continuous zoom anchor" {
+    assert lizard.core.Impact { id:"",added:1,removed:1 }.energy()==0.0625
+    assert lizard.core.Impact { id:"",added:std.u64.MAX,removed:std.u64.MAX }.energy()==1.0
+    let a = orbit_demo()
+    a.act(.Orbit(.Enter))
+    a.act(.Orbit(.Replay))
+    let g = lizard.core.lineage(a.repo,a.rows,0,a.sky.camera,1440.0,676.0)
+    let (x,y) = a.sky.anchor(g)
+    a.sky.advance(0.74)
+    let (start,top) = a.sky.anchor(g)
+    assert start==x && top==y
+    a.sky.advance(0.24)
+    let (mid,_) = a.sky.anchor(g)
+    assert mid>x && mid<g.nodes[3].x
+    a.sky.advance(0.28)
+    let (end,_) = a.sky.anchor(g)
+    assert (end-g.nodes[3].x).abs()<0.1
+    a.act(.Orbit(.Exit))
+    a.workspace.preferences.reduce_motion = true
+    a.sky.glass = true
+    a.act(.Orbit(.Enter))
+    assert a.sky.reduced && !a.sky.moving()
+    let before = a.sky.phase
+    a.act(.Orbit(.Replay))
+    a.sky.advance(0.1)
+    assert a.sky.progress()==1.0 && a.sky.phase==before
+}
+
+test "Orbit highlights an author across branches without matching namesakes" {
+    let a = orbit_demo()
+    a.repo.commits[0].email = "sam@example.invalid"
+    a.repo.commits[1].email = "SAM@example.invalid"
+    a.repo.commits[3].author = "Sam"
+    a.repo.commits[4].author = "Sam"
+    a.act(.Orbit(.Enter))
+    let sh = ui.FakeShell {}
+    let scene = ui.Scene.open<Msg>(4096,1020.0,620.0)
+    let _ = scene.step_with(a,mut sh,ui.OutlineText {},draw)
+    scene.input_with(mut a,.Key { key:.Char { ch:'h' },mods:ui.Mods {} },draw,update)
+    let _ = scene.step_with(a,mut sh,ui.OutlineText {},draw)
+    assert a.sky.spotlight == .Author && a.by_author() == [0,1]
+    a.act(.Orbit(.Pick(3)))
+    assert a.by_author() == [3,4]
+    a.act(.Orbit(.Trace))
+    assert a.sky.spotlight == .Parents
+    a.act(.Orbit(.Highlight))
+    a.act(.Orbit(.Replay))
+    assert a.sky.spotlight == .None && a.sky.playing && a.selected==0 && !a.dirty
+}
+
+test "Orbit follows either merge parent by identity and can backtrack to the exact child" {
+    let a = orbit_demo()
+    a.act(.Orbit(.Enter))
+    a.act(.Orbit(.Trace))
+    assert a.sky.parents.len()==2 && a.sky.parents[0]==.Some(2) && a.sky.parents[1]==.Some(3)
+    let sh = ui.FakeShell {}
+    let scene = ui.Scene.open<Msg>(4096,1020.0,620.0)
+    let _ = scene.step_with(a,mut sh,ui.OutlineText {},draw)
+    let path = ui.key("root").child("bloodline").child("ancestry")
+    let .Some(one) = scene.rect_of(path.child("parent0")) else { assert false; return }
+    let .Some(two) = scene.rect_of(path.child("parent1")) else { assert false; return }
+    assert one.x>=0.0 && one.x+one.w<two.x && two.x+two.w<=1020.0
+    scene.input_with(mut a,.Key {key:.Char {ch:'2'},mods:ui.Mods {}},draw,update)
+    assert a.sky.focus==3 && a.sky.trail.len()==1 && a.sky.trail[0].row==0
+    a.act(.Orbit(.Parent(0)))
+    assert a.sky.focus==4 && a.sky.parents.len()==1 && a.sky.parents[0].is_none()
+    a.act(.Orbit(.Parent(0)))
+    assert a.sky.focus==4 && a.sky.trail.len()==2 && a.sky.trail[1].row==3
+    a.act(.Orbit(.ReturnToChild))
+    a.act(.Orbit(.ReturnToChild))
+    assert a.sky.focus==0 && a.sky.trail.is_empty() && a.sky.parents.len()==2
+    a.act(.Orbit(.Exit))
+    a.rows = [0,1,3,4]
+    a.act(.Orbit(.Enter))
+    a.act(.Orbit(.Trace))
+    assert a.sky.parents[0].is_none() && a.sky.parents[1]==.Some(2)
+    a.act(.Orbit(.Parent(0)))
+    assert a.sky.focus==0
+    a.act(.Orbit(.Parent(1)))
+    assert a.sky.focus==2 && a.selected==0 && a.pending.is_none()
+    a.act(.Orbit(.Pick(3)))
+    assert a.sky.trail.len()==2
+    a.act(.Orbit(.Pick(1)))
+    assert a.sky.trail.is_empty()
+}
+
+test "Orbit resolves multi-parent commits without losing unloaded slots" {
+    let a = orbit_demo()
+    a.repo.commits[0].parents=["a","missing","b","x","root"]
+    a.act(.Orbit(.Enter))
+    a.act(.Orbit(.Trace))
+    a.act(.Orbit(.MoreParents))
+    assert a.sky.parent_page==2 && a.sky.parents[1].is_none()
+    a.act(.Orbit(.Parent(4)))
+    assert a.sky.focus==4 && a.sky.parent_page==0
+    a.act(.Orbit(.Highlight))
+    assert a.sky.parents.is_empty() && a.sky.trail.is_empty()
+}
+
+test "Orbit replay arrows inspect settled commits and resume without exiting the player" {
+    let a = orbit_demo()
+    a.act(.Orbit(.Enter))
+    a.act(.Orbit(.Replay))
+    a.act(.Orbit(.Scrub(0.4)))
+    assert a.sky.paused && a.sky.progress()==1.0
+    a.act(.Orbit(.Step(true)))
+    assert a.sky.focus==3 && a.sky.paused && !a.sky.moving()
+    a.act(.Orbit(.Step(false)))
+    assert a.sky.focus==2 && a.sky.playing && a.sky.progress()==1.0
+    a.act(.Orbit(.Pause))
+    a.sky.advance(0.01)
+    assert a.sky.focus==1 && a.sky.playing && !a.sky.seeking
+    a.act(.Orbit(.Step(false)))
+    a.act(.Orbit(.Step(false)))
+    assert a.sky.focus==0 && a.sky.paused
+    a.act(.Orbit(.Replay))
+    assert !a.sky.playing && a.pending.is_none() && !a.dirty
+}
+
+test "Orbit returns to the same page and angle after following a long branch" {
+    let a = orbit_demo()
+    for n in 5..52u64 {
+        a.repo.commits.push(lizard.core.Commit { id:"$n",parents:[],author:"J",subject:"Work",date:"2026-12-25" })
+        a.rows.push(n)
+    }
+    a.repo.commits[0].parents=["48"]
+    a.act(.Orbit(.Enter))
+    a.act(.Orbit(.Turn(25,15)))
+    let yaw = a.sky.camera.yaw
+    a.act(.Orbit(.Trace))
+    a.act(.Orbit(.Parent(0)))
+    assert a.sky.focus==48 && a.sky.first>0 && a.sky.parents.is_empty()
+    a.act(.Orbit(.ReturnToChild))
+    assert a.sky.first==0 && a.sky.focus==0 && a.sky.camera.yaw==yaw
+}
+
+test "Orbit replay settles before the next commit at every speed" {
+    for speed in [0.5f32,1.0f32,2.0f32] {
+        let a = orbit_demo()
+        let g = lizard.core.lineage(a.repo,a.rows,0,a.sky.camera,1440.0,676.0)
+        a.act(.Orbit(.Enter))
+        a.sky.glass = true
+        a.sky.speed = speed
+        a.act(.Orbit(.Replay))
+        let phase = a.sky.phase
+        a.sky.advance(0.74*1.4/speed)
+        assert a.sky.focus==3 && a.sky.travel(3)<1.0
+        assert a.sky.reveal(3)>0.0 && a.sky.reveal(3)<1.0 && a.sky.reveal(4)==1.0
+        a.sky.advance(0.74*0.11/speed)
+        assert a.sky.reveal(3)==1.0 && a.sky.travel(3)==1.0 && a.sky.glint(g)==0.0
+        a.sky.advance(0.74*0.45/speed)
+        assert a.sky.focus==3 && a.sky.reveal(3)==1.0 && a.sky.phase==phase
+        a.sky.advance(0.74*0.05/speed)
+        assert a.sky.focus==2 && a.sky.reveal(3)==1.0 && a.sky.reveal(2)==0.0
+    }
+}
+
+test "Orbit glints only at a visible convergence and never on a seek" {
+    let a = orbit_demo()
+    let g = lizard.core.lineage(a.repo,a.rows,0,a.sky.camera,1440.0,676.0)
+    let filtered = lizard.core.lineage(a.repo,[0,2,4],0,a.sky.camera,1440.0,676.0)
+    a.act(.Orbit(.Enter))
+    a.act(.Orbit(.Replay))
+    a.sky.advance(4.0*0.74+0.5*1.26)
+    assert a.sky.focus==0 && a.sky.glint(g)>0.99 && a.sky.glint(filtered)==0.0
+    let before = a.sky.glint(g)
+    a.act(.Orbit(.Speed))
+    assert a.sky.glint(g)==before
+    a.act(.Orbit(.Pause))
+    a.sky.advance(1.0)
+    assert a.sky.glint(g)==before
+    a.act(.Orbit(.Pause))
+    a.sky.advance(0.1)
+    assert a.sky.glint(g)==0.0 && a.sky.playing && a.sky.focus==0
+    a.act(.Orbit(.Scrub(0.9)))
+    assert a.sky.glint(g)==0.0 && a.sky.reveal(0)==1.0
+    a.sky.seeking = false
+    a.sky.reduced = true
+    assert a.sky.glint(g)==0.0 && a.sky.travel(0)==1.0 && a.sky.reveal(0)==1.0
+}

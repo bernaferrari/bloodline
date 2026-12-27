@@ -1,0 +1,10 @@
+namespace lizard.core
+
+// What a background fetch found. Nothing here is an error to show.
+pub struct Arrival { root: str, changed: bool = false, refused: bool = false, failed: bool = false }
+
+pub const FETCH_MINUTES: [u64; 4] = [0,5,15,30]
+pub fn fetch_choice(minutes: u64) -> bool {
+    for n in FETCH_MINUTES { if n == minutes { return true } }
+    false
+}

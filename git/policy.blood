@@ -1,0 +1,122 @@
+namespace lizard.git
+
+// Desktop reads follow the current request ticket. Once a write begins the
+// worker owns it through completion and receipt publication, even on close.
+pub service Interest default Always {
+    fn current() -> bool
+    fn transport() -> bool
+}
+pub layer Always: Interest {
+    fn current() -> bool { true }
+    fn transport() -> bool { true }
+}
+pub layer Writing(epoch: std.sync.Atomic<u64>, ticket: u64): Interest {
+    fn current() -> bool { true }
+    fn transport() -> bool { epoch.load(.Acquire) == ticket }
+}
+pub layer Watching(epoch: std.sync.Atomic<u64>, ticket: u64): Interest {
+    fn current() -> bool { epoch.load(.Acquire) == ticket }
+    fn transport() -> bool { epoch.load(.Acquire) == ticket }
+}
+
+priv fn executable() -> str {
+    if std.os.target_os() == 2 { "C:\\Program Files\\Git\\cmd\\git.exe" }
+    else { "/usr/bin/git" }
+}
+
+priv fn mutable(args: Vec<str>) -> bool {
+    if args.is_empty() { return false }
+    match args[0] {
+        "add" | "rm" | "restore" | "commit" | "tag" | "update-ref" | "read-tree" | "write-tree" | "commit-tree" |
+        "checkout" | "switch" | "merge" | "rebase" | "cherry-pick" | "revert" | "ls-remote" | "fetch" | "push" | "pull" | "clone" | "init" |
+        "reset" | "config-set" | "clean" | "gc" | "commit-graph" | "-c" => true
+        "hash-object" => args.contains("-w")
+        "remote" => args.len() > 1 && (args[1] == "add" || args[1] == "set-url" || args[1] == "remove" || args[1] == "rename" || args[1] == "prune")
+        "bisect" => !args.contains("log")
+        "branch" => !args.contains("--show-current")
+        "worktree" | "stash" => args.len() > 1 && args[1] != "list"
+        "apply" => !args.contains("--check")
+        _ => false
+    }
+}
+
+// Repository filters run on ostensibly read-only status/diff operations.
+// Global and system config are disabled for inspection. Neutralize local
+// filter drivers per read command so LFS/custom-filter repos open safely
+// without ever executing arbitrary external filter programs.
+priv fn passive_filter_args(root: str) -> Vec<str> needs { std.sys.Env, std.sys.Process, Interest } fails { Problem } {
+    let args: Vec<str> = []
+    // Every scope Git will read here: this command already leaves out the
+    // system and global files, and `--local` would miss config.worktree.
+    let names = run(root, ["config", "--includes", "--null", "--name-only", "--list"])?
+    let seen: Vec<str> = []
+    for name in names.split("\x00") {
+        if !name.starts_with("filter.") { continue }
+        let rest = name[7..name.len()]
+        let suffix = if rest.ends_with(".process") { ".process" }
+            else if rest.ends_with(".clean") { ".clean" }
+            else if rest.ends_with(".smudge") { ".smudge" }
+            else { continue }
+        let driver = rest[0..rest.len()-suffix.len()].clone()
+        if driver == "" || seen.contains(driver) { continue }
+        seen.push(driver.clone())
+        // `-c` splits at the first equals sign and would leave this one on.
+        if driver.contains("=") { fail Problem { message: "The local Git filter “$driver” cannot be switched off for reading. Rename it in a trusted Git client first." } }
+        args.push("-c")
+        args.push("filter.$driver.clean=")
+        args.push("-c")
+        args.push("filter.$driver.smudge=")
+        args.push("-c")
+        args.push("filter.$driver.process=")
+        args.push("-c")
+        args.push("filter.$driver.required=false")
+    }
+    args
+}
+
+// Strict check kept for isolated write/simulation paths (rules, submodules, trials).
+priv fn screen_filters(root: str) needs { std.sys.Env, std.sys.Process, Interest } fails { Problem } {
+    let names = run(root, ["config", "--includes", "--null", "--name-only", "--list"])?
+    for name in names.split("\x00") {
+        if name.starts_with("filter.") && (name.ends_with(".process") || name.ends_with(".clean") || name.ends_with(".smudge")) {
+            fail Problem { message: "A local Git filter can run programs. Inspect the filter configuration in a trusted Git client first." }
+        }
+    }
+}
+
+pub fn locations(root: str) -> (str, str) needs { std.sys.Env, std.sys.Process, std.sys.Fs, Interest } fails { Problem } {
+    let common = line(root, ["rev-parse", "--path-format=absolute", "--git-common-dir"])?
+    let dir = line(root, ["rev-parse", "--absolute-git-dir"])?
+    try { (std.sys.Fs.resolve(common)?, std.sys.Fs.resolve(dir)?) }
+    catch { std.sys.IoError { .. } => fail Problem { message: "Cannot verify the physical Git directory." } }
+}
+
+pub fn acquire(common: str) -> std.sys.Fs.Lock needs { std.sys.Fs } fails { Problem } {
+    regular_or_missing(std.path.join(common, ".lizard-blood.lock"))?
+    let guard = try { std.sys.Fs.try_lock_path(std.path.join(common, "lizard-blood"))? }
+        catch { std.sys.IoError { .. } => fail Problem { message: "Could not lock this repository. Check permissions." } }
+    let .Some(lock) = move guard else { fail Problem { message: "Another window is changing this repository. Retry when it finishes." } }
+    move lock
+}
+
+priv fn regular_or_missing(path: str) needs { std.sys.Fs } fails { Problem } {
+    let st = try { std.sys.Fs.lstat(path)? } catch {
+        std.sys.IoError { kind: .NotFound, .. } => return
+        std.sys.IoError { .. } => fail Problem { message: "Cannot verify Git metadata." }
+    }
+    if st.kind != .File || st.nlink > 1 { fail Problem { message: "Refusing linked Git metadata at $path." } }
+}
+
+priv fn private_folder(child: str, create: bool) -> str needs { std.sys.Env,std.sys.Fs } fails { Problem } {
+    let home = std.sys.Env.var("HOME") ?? std.sys.Env.var("USERPROFILE") ?? ""
+    let err = Problem { message: "Cannot open the private application folder." }
+    if home == "" { fail err }
+    let dir = home.clone()
+    for name in [".git-lizard-blood",child.clone()] {
+        dir = std.path.join(dir, name)
+        if !(std.sys.Fs.exists(dir) ?? true) { if !create { return "" }; if (try std.sys.Fs.create_dir_mode(dir,448u32)).is_err() && !(std.sys.Fs.exists(dir) ?? false) { fail err } }
+        let info = std.sys.Fs.lstat(dir) ?? fail err
+        if info.kind != .Dir || (std.os.target_os() != 2 && info.mode & 63u16 != 0) { fail err }
+    }
+    dir
+}

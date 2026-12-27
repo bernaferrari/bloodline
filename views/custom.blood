@@ -1,0 +1,93 @@
+namespace lizard
+
+priv fn custom_sheet(a: App, mut v: ui.View<Msg>, w: f32) {
+    match a.custom.stage {
+        .List => custom_rows(a,mut v,w)
+        .Edit => custom_editor(a,mut v,w)
+        .Review => custom_review(a,mut v,w)
+    }
+}
+
+priv fn custom_rows(a: App, mut v: ui.View<Msg>, w: f32) {
+    let list = a.custom_list()
+    let cursor = std.num.min(a.custom.cursor,list.len().saturating_sub(1))
+    v.key(.Down,ui.Mods {},.Step(true))
+    v.key(.Up,ui.Mods {},.Step(false))
+    if !list.is_empty() { v.key(.Enter,ui.Mods {},.Custom(.Review(cursor))) }
+    sheet_head(a,mut v,"My commands") { mut v => button(mut v,"add",a.translate("Add command…"),.Custom(.Add),false) }
+    v.scroll("rows",ui.Box { h: .Fill,gap: 2.0,pad: ui.Insets.xy(10.0,8.0) }) { mut v =>
+        if list.is_empty() { txt(mut v,"empty",a.translate("Save a Git command you run often to run it from here."),13.0,SOFT) }
+        for i in 0..list.len() {
+            let c = list[i]
+            v.row_ix(i,ui.Box { h: .Fixed(50.0),align: .Center,gap: 8.0,pad: ui.Insets.xy(10.0,0.0),style: clickable(mut v,i == cursor,8.0) }) { mut v =>
+                v.on_click(.Custom(.Review(i)))
+                v.col("words",ui.Box { w: .Fill,gap: 3.0 }) { mut v =>
+                    txt(mut v,"name",fit(mut v,a.translate(c.name),w-240.0,13.0,ui.FACE_MEDIUM),13.0,INK)
+                    mono(mut v,"line",fit(mut v,"git ${c.line}",w-240.0,11.5,ui.FACE_MONO),11.5,DIM)
+                }
+                quiet(mut v,"edit",a.translate("Edit"),.Custom(.Edit(i)))
+                v.describe(0,"${a.translate("Edit")} ${c.name}")
+                quiet(mut v,"remove",a.translate("Remove"),.Custom(.Remove(i)))
+                v.describe(0,"${a.translate("Remove")} ${c.name}")
+            }
+            v.describe(if i == cursor { ui.SELECTED } else { 0u8 },"${a.translate(c.name)}. git ${c.line}")
+        }
+    }
+    sheet_foot(a,mut v,w,"↑ ↓   Choose      ↵   Review      Esc   Close")
+}
+
+priv fn custom_editor(a: App, mut v: ui.View<Msg>, w: f32) {
+    v.key(.Enter,ui.Mods {},.Custom(.Save))
+    sheet_head(a,mut v,if a.custom.editing.is_some() { "Edit command" } else { "Add command" }) { mut _v => }
+    v.col("form",ui.Box { h: .Fill,gap: 9.0,pad: ui.Insets.all(20.0) }) { mut v =>
+        txt(mut v,"name-label",a.translate("Name"),12.5,SOFT)
+        input(mut v,"name",a.translate("What it does"),a.custom.draft.name,BG) { move text => .Custom(.Name(move text)) }
+        txt(mut v,"line-label",a.translate("Git command"),12.5,SOFT)
+        input(mut v,"line","log --oneline {branch}",a.custom.draft.line,BG) { move text => .Custom(.Line(move text)) }
+        v.text_box("places",a.translate("Use {commit}, {branch}, {file}, {stash}, {worktree} or {repository} for the current selection. Commands with one of these also appear in that row’s menu."),.Fill,.Hug,font(mut v,12.5,DIM,ui.FACE_REGULAR))
+        v.text_box("rules",a.translate("Quotes group words. There is no shell, so pipes and variables are plain text."),.Fill,.Hug,font(mut v,12.5,DIM,ui.FACE_REGULAR))
+        v.row("actions",ui.Box { h: .Fixed(40.0),align: .Center,justify: .End,gap: 8.0 }) { mut v =>
+            button(mut v,"save",a.translate("Save"),.Custom(.Save),true)
+        }
+    }
+    sheet_foot(a,mut v,w,"↵   Save      Esc   Back")
+}
+
+priv fn custom_review(a: App, mut v: ui.View<Msg>, w: f32) {
+    let p = a.custom
+    let trusted = a.trusted_commands == a.repo.root
+    if !a.locked && p.run.is_none() { v.key(.Enter,ui.Mods {},if trusted { .Custom(.Run) } else { .Custom(.Trust) }) }
+    sheet_head(a,mut v,p.name) { mut _v => }
+    v.col("body",ui.Box { h: .Fill,gap: 12.0,pad: ui.Insets.all(20.0) }) { mut v =>
+        v.col("exact",ui.Box { h: .Hug,pad: ui.Insets.all(12.0),style: v.style(ui.Style { bg: .Some(color(BG)),radius: 8.0 }) }) { mut v =>
+            v.text_box("argv",lizard.core.quoted(p.args),.Fill,.Hug,font(mut v,12.5,INK,ui.FACE_MONO))
+        }
+        txt(mut v,"root",fit(mut v,"${a.translate("in")} ${p.root}",w-40.0,12.0,ui.FACE_MEDIUM),12.0,SOFT)
+        if p.run is .Some(run) {
+            let good = run.code == 0
+            v.row("state",ui.Box { h: .Fixed(24.0),align: .Center,gap: 8.0 }) { mut v =>
+                let word = if run.stopped { "Stopped. Check the repository before you go on." } else if run.cut { "Stopped after 1 MiB of output." } else if good { "Finished" } else { "Git reported a problem" }
+                txt(mut v,"dot","●",10.0,if good { GREEN } else { GOLD })
+                txt(mut v,"word",a.translate(word),13.0,INK)
+                if !good && run.code > 0 { txt(mut v,"code","${a.translate("exit code")} ${run.code}",12.0,DIM) }
+            }
+            v.scroll("output",ui.Box { h: .Fill,style: v.style(ui.Style { bg: .Some(color(BG)),radius: 8.0,clip_children: true }),pad: ui.Insets.all(12.0) }) { mut v =>
+                let shown = plain_lines(run.output,60000)
+                v.text_box("text",if shown == "" { a.translate("No output") } else { shown },.Fill,.Hug,font(mut v,12.0,if shown == "" { DIM } else { INK },ui.FACE_MONO))
+            }
+            return
+        }
+        if a.locked { txt(mut v,"running",a.translate("Running…    Esc to stop"),13.0,ACCENT); return }
+        if !lizard.core.reads_only(p.args) {
+            v.text_box("warn",a.translate("This command may change the repository or run other programs. It is not part of Undo."),.Fill,.Hug,font(mut v,12.5,GOLD,ui.FACE_MEDIUM))
+        }
+        if !trusted {
+            v.text_box("trust-note",a.translate("Saved commands use this repository’s own Git settings, hooks and aliases. Continue only if you trust where it came from."),.Fill,.Hug,font(mut v,12.5,SOFT,ui.FACE_REGULAR))
+        }
+        v.row("actions",ui.Box { h: .Fixed(40.0),align: .Center,justify: .End,gap: 8.0 }) { mut v =>
+            if trusted { button(mut v,"run",a.translate("Run command"),.Custom(.Run),true) }
+            else { button(mut v,"trust",a.translate("Trust this checkout"),.Custom(.Trust),true) }
+        }
+    }
+    sheet_foot(a,mut v,w,if p.run.is_some() { "Esc   Back" } else if trusted { "↵   Run      Esc   Back" } else { "Trust lasts until this window closes." })
+}

@@ -1,0 +1,98 @@
+namespace lizard.git
+
+test "only a current desktop review can stage the exact bytes once" {
+    provide { std.sys.Host, Always } {
+        std.r#test.with_temp_dir("requests") { tmp =>
+            let root = "$tmp/repo"
+            std.sys.Fs.create_dir(root)?
+            let _ = seed(root)?
+            provide { std.sys.Env.Test } {
+                std.sys.Env.Test.set("HOME",tmp)
+                std.sys.write_text("$root/a","changed\n")?
+                std.sys.write_text("$root/unrelated","prior")?
+                let input = "{\"files\":[\"a\"]}"
+                let t = submit(Submission { path: root.clone(), command: "git.stage", input: input.clone(), requester: "Agent" })?
+                assert inbox(t.root)?.len() == 1
+                let p = review_ticket(t)?
+                assert t.status(t.createdAt+300000) == "expired"
+                std.sys.write_text("$root/unrelated","later")?
+                assert (try execute_ticket(p,false)).is_err()
+                std.sys.write_text("$root/unrelated","prior")?
+                let _ = run(root,["config","remote.origin.url","https://example.invalid/fixture"])?
+                assert (try review_ticket(t)).is_err()
+                let _ = run(root,["config","--unset","remote.origin.url"])?
+                let _ = review_ticket(t)?
+                assert (try execute(p,false)).is_err()
+                assert (try execute_ticket(p,true)).is_err()
+                assert (try decide(t,.Allow,false)).is_err()
+                std.sys.write_text("$root/a","different\n")?
+                assert (try execute_ticket(p,false)).is_err()
+                assert (try review_ticket(t)).is_err()
+                decide(t,.Deny,false)?
+                assert request_status(t.id)?.contains("denied")
+                assert line(root,["diff","--cached","--name-only"])? == ""
+                let second = submit(Submission { path: root.clone(), command: "git.stage", input: input.clone(), requester: "Agent" })?
+                let reviewed = review_ticket(second)?
+                let _ = execute_ticket(reviewed,false)?
+                assert line(root,["diff","--cached","--name-only"])? == "a"
+                assert request_status(second.id)?.contains("applied")
+                assert (try execute_ticket(reviewed,false)).is_err()
+                assert inbox(t.root)?.is_empty()
+            }
+        }?
+    }
+}
+
+test "permission approval is decision only, expires and is revocable" {
+    provide { std.sys.Host, Always } {
+        std.r#test.with_temp_dir("permissions") { tmp =>
+            let root = "$tmp/repo"
+            std.sys.Fs.create_dir(root)?
+            let _ = seed(root)?
+            provide { std.sys.Env.Test } {
+                std.sys.Env.Test.set("HOME",tmp)
+                let raw = "{\"kind\":\"run-command\",\"executable\":\"/usr/bin/touch\",\"argv\":[\"$root/ran\"],\"cwd\":\".\",\"scope\":{\"repository\":\".\",\"files\":[]},\"network\":{\"destinations\":[]},\"git\":{\"mutates\":false,\"recovery\":\"none\"},\"risk\":{\"level\":\"medium\",\"summary\":\"Test request\"},\"automationCommand\":null}"
+                assert (try submit(Submission { path: root.clone(), command: "", input: raw.replace("null","{}"), requester: "Tool" })).is_err()
+                let t = submit(Submission { path: root.clone(), command: "", input: raw, requester: "Tool" })?
+                assert t.status(t.createdAt+600000) == "expired"
+                assert (try review_ticket(t)).is_err()
+                assert (try decide(t,.Allow,true)).is_err()
+                decide(t,.Allow,false)?
+                assert (try decide(t,.Allow,false)).is_err()
+                let grants = inbox(t.root)?
+                assert grants[0].state == "approved"
+                decide(grants[0],.Deny,false)?
+                assert request_status(t.id)?.contains("revoked")
+                assert !std.sys.Fs.exists("$root/ran")?
+            }
+        }?
+    }
+}
+
+test "request options produce exact fetch, stash, commit and integration arguments" {
+    provide { std.sys.Host, Always } {
+        std.r#test.with_temp_dir("options") { root =>
+            let base = seed(root)?
+            let _ = run(root,["remote","add","origin","https://example.invalid/orchard"])?
+            let .Some(fetch) = lizard.core.requested("repository.fetch","{}")? else { assert false; return }
+            assert plan(root,base,"main",fetch)?.arguments.contains("--prune")
+            let _ = run(root,["switch","-c","topic"])?
+            let tip = add_step(root,"topic")?
+            let _ = run(root,["switch","main"])?
+            let .Some(pick) = lizard.core.requested("git.cherryPick","{\"commitHash\":\"$tip\",\"noCommit\":true}")? else { assert false; return }
+            let .Some(merge) = lizard.core.requested("git.merge","{\"source\":\"$tip\",\"noFastForward\":true,\"noCommit\":true}")? else { assert false; return }
+            let flags = plan(root,base,"main",merge)?.arguments
+            assert flags.contains("--no-ff") && flags.contains("--no-commit")
+            apply_to(root,pick)?
+            assert line(root,["rev-parse","HEAD"])? == base
+            let .Some(commit) = lizard.core.requested("git.commit","{\"message\":\"Title\\n\\nNotes\"}")? else { assert false; return }
+            assert plan(root,base,"main",commit)?.arguments.contains("Title\n\nNotes")
+            std.sys.write_text("$root/extra","untracked")?
+            let .Some(stash) = lizard.core.requested("git.stash","{\"keepIndex\":true}")? else { assert false; return }
+            let p = plan(root,base,"main",stash)?
+            assert !p.arguments.contains("--include-untracked") && p.arguments.contains("--keep-index")
+            let _ = execute(p,false)?
+            assert std.sys.Fs.exists("$root/extra")? && line(root,["diff","--cached","--name-only"])? == "topic"
+        }?
+    }
+}

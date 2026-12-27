@@ -1,0 +1,98 @@
+namespace lizard
+
+test "GitHub review submission requires explicit inclusion confirmation and only queues once" {
+    let pr = lizard.core.PullRequest { number:4,title:"Sensors",author:"Ana",source:"feature",destination:"main",head:"tip",base:"base",decision:"",mergeable:"",draft:false }
+    let a = App { form:.Reviews,pulls:.Some([pr]) }
+    a.repo.project = "demo/sensors"
+    a.repo.root = "/example"
+    a.act(.ReviewPair(0))
+    let p = lizard.core.patch("diff --git a/x b/x\n@@ -1 +1 @@\n-old\n+new\n",false)
+    a.accept(Reply { ticket:a.ticket,outcome:.Compared { facts:lizard.core.ComparisonFacts { left:0,right:1,ancestor:"base" },patch:p } })
+    a.act(.Expand(2))
+    a.act(.ReviewNoteText("Please retain this"))
+    a.act(.Publish(.FromDiff))
+    a.act(.Publish(.Send))
+    assert !a.writing && !a.locked
+    a.act(.Publish(.Decide(.Changes)))
+    a.act(.Publish(.Body("One question")))
+    assert a.publishing is .Some(s) && !s.form.payload().contains("retain")
+    a.act(.Publish(.Notes))
+    a.act(.Publish(.Preview))
+    a.act(.Publish(.Body("ignored")))
+    a.act(.Publish(.Send))
+    assert a.writing && a.locked && a.form==.Reviews
+    let ticket = a.ticket
+    a.act(.Publish(.Send))
+    assert a.ticket==ticket
+    let .Some(j) = a.pending else { assert false; return }
+    let .Publish { request,.. } = j.task else { assert false; return }
+    let body = request.payload()
+    assert body.contains("One question") && body.contains("REQUEST_CHANGES") && body.contains("LEFT") && body.contains("retain")
+    assert !body.contains("ignored") && body.contains("\"commit_id\":\"tip\"")
+    let raw = "{\"state\":\"open\",\"number\":4,\"head\":{\"ref\":\"feature\",\"sha\":\"tip\"},\"base\":{\"ref\":\"main\",\"sha\":\"base\"}}"
+    assert request.matches_remote(raw) && !request.matches_remote(raw.replace("tip","moved")) && !request.matches_remote(raw.replace("open","closed"))
+    a.accept(Reply { ticket,outcome:.Failed("Check GitHub") })
+    a.act(.Publish(.Send))
+    assert !a.writing && a.ticket==ticket && a.error=="Check GitHub"
+}
+
+test "GitHub submission prevents read only access at both boundaries and encodes a draft" {
+    let p = lizard.core.Proposal { project:"org/project",source:"feature",target:"main",tip:"a",base:"b",title:"quoted \"name\"" }
+    let request = lizard.core.Publication { proposal:p,draft:true }
+    let doc = std.json.Cursor.new(request.payload())
+    assert doc.bool_or("draft",false)? && doc.str_or("title","")? == "quoted \"name\""
+    let a = App { read_only:true,form:.Reviews }
+    a.act(.Publish(.Create))
+    assert a.publishing.is_none() && a.pending.is_none()
+    provide { std.sys.Host,lizard.git.Always } {
+        let r = perform(Job { ticket:1,task:.Publish { root:"",request } },true)
+        assert r.outcome is .Failed(_)
+    }
+}
+
+test "GitHub reviews use authenticated rollups without hiding failures beyond visible checks" {
+    let query = std.json.Cursor.new(lizard.core.github_query("a","b"))
+    assert query.str_or("query","")?.contains("statusCheckRollup")
+    let pr = "{\"number\":5,\"title\":\"Guide\",\"author\":{\"login\":\"ana\"},\"headRefName\":\"guide\",\"baseRefName\":\"main\",\"headRefOid\":\"a\",\"baseRefOid\":\"b\",\"commits\":{\"nodes\":[{\"commit\":{\"statusCheckRollup\":{\"state\":\"FAILURE\",\"contexts\":{\"nodes\":[{\"name\":\"lint\",\"conclusion\":\"SUCCESS\"}]}}}}]}}"
+    let .Some(items) = lizard.core.github_list("{\"data\":{\"repository\":{\"pullRequests\":{\"nodes\":[$pr]}}}}")? else { assert false; return }
+    assert items.len()==1 && items[0].failures==1 && items[0].checks.len()==2
+    assert lizard.core.github_list("{\"errors\":[]}")?.is_none()
+}
+
+test "hosted discussion restores exact thread target, renders natively and gates writes" {
+    let pr=lizard.core.PullRequest { number:5,title:"Guide",author:"A",source:"topic",destination:"main",head:"tip",base:"base",start:"start",decision:"",mergeable:"",draft:false }
+    let a=App { form:.Reviews,pulls:.Some([pr.clone()]),inspecting:true }
+    a.repo.project="gitlab.com:org/repo"
+    a.repo.root="/example"
+    a.act(.Discussion(0))
+    assert a.pending is .Some(Job { task:.Discussion { saved:false,number:5,.. },.. })
+    a.pending=.None
+    let post=lizard.core.ReviewPost { id:42,thread:"ab12",author:"A",body:"Can we test this?",replyable:true,resolvable:true }
+    let data=lizard.core.Discussion { project:a.repo.project.clone(),root:a.repo.root.clone(),review:pr,posts:[post] }
+    a.accept(Reply {ticket:a.ticket,outcome:.Discussion(data)})
+    assert a.discussion.is_some()
+    let scene=ui.Scene.open<Msg>(2048,1350.0,850.0)
+    let shell=ui.FakeShell {}
+    let _=scene.step_with(a,mut shell,ui.OutlineText {},draw)
+    a.act(.Publish(.Thread(0,false)))
+    a.act(.Publish(.Body("Yes")))
+    a.act(.Publish(.Send))
+    assert !a.writing
+    a.act(.Publish(.Preview))
+    let _=scene.step_with(a,mut shell,ui.OutlineText {},draw)
+    a.act(.Cancel)
+    a.act(.Cancel)
+    assert a.publishing.is_none() && a.discussion.is_some()
+    a.read_only=true
+    a.act(.Publish(.Thread(0,true)))
+    assert a.publishing.is_none()
+    a.read_only=false
+    a.act(.Publish(.Thread(0,true)))
+    assert a.publishing is .Some(s) && s.confirming && s.form.method()=="PUT"
+    a.act(.Publish(.Send))
+    assert a.pending is .Some(job) && job.task is .Publish { request,.. } && request.payload()=="{\"resolved\":true}"
+    provide { std.sys.Host,lizard.git.Always } {
+        let result=perform(Job { ticket:1,task:.Discussion { root:"",project:"",number:3,saved:true,cursor:lizard.core.DiscussionCursor {} } },true)
+        assert result.outcome is .Failed(_)
+    }
+}

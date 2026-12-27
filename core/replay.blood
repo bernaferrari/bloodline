@@ -1,0 +1,34 @@
+namespace lizard.core
+
+pub struct Remaining { stamp: str, branch: str, steps: Vec<ReplayStep> }
+
+@derive(Copy, Eq) pub enum ReplayVerb { Pick, Edit, Reword, Squash, Fixup, Drop }
+@derive(Eq) pub struct ReplayStep {
+    id: str, parent: str, subject: str, verb: ReplayVerb = .Pick
+    // Replacement subject only. Original subject and ancestry stay immutable.
+    message: str = "", pause_after: bool = false
+}
+pub fn ReplayVerb.word(v: ReplayVerb) -> str {
+    match v { .Pick => "pick",.Edit => "edit",.Reword => "reword",.Squash => "squash",.Fixup => "fixup",.Drop => "drop" }
+}
+
+pub fn replay_error(steps: Vec<ReplayStep>) -> str {
+    let picked = false
+    for step in steps {
+        if step.verb == .Reword {
+            let text = step.message
+            if text.trim() == "" { return "Enter a new commit subject." }
+            if text.len() > 4096 || text.contains("\n") || text.contains("\r") || text.contains("\x00") {
+                return "Use a single subject up to 4 KB."
+            }
+        } else if step.message != "" { return "Only Reword accepts a new subject." }
+        if step.verb == .Edit && step.pause_after { return "Edit already stops the replay." }
+        if step.verb == .Drop {
+            if step.pause_after { return "Choose a commit to pause after. Dropped commits do not run." }
+            continue
+        }
+        if step.verb == .Pick || step.verb == .Edit || step.verb == .Reword { picked = true }
+        else if !picked { return "Squash and fixup need a previous commit to join." }
+    }
+    if !picked { "Keep at least one commit." } else { "" }
+}

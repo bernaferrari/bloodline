@@ -1,0 +1,253 @@
+namespace lizard.git
+
+priv fn integration(root: str, branch: str, head: str, r: lizard.core.Request) -> Invocation needs { std.sys.Fs, std.sys.Env, std.sys.Process, Interest } fails { Problem } {
+    if branch == "" { fail Problem { message: "Check out a local branch first." } }
+    // Named branch comparisons simulate committed objects, even if the
+    // checkout has edits. Only a clean, revalidated plan can be executed.
+    if r.join_message != "" {
+        let subject = r.join_message
+        if r.op != .Merge || r.reference == "" || subject.trim() != subject || subject.len()>512 ||
+            subject.contains("\x00") || subject.contains("\n") || subject.contains("\r") || r.options is .Merge { squash: true,.. } {
+            fail Problem { message: "Use a single-line merge subject up to 512 bytes." }
+        }
+    }
+    let compare = r.reference != "" && (r.op == .Merge || r.op == .Rebase || r.op == .FastForward)
+    if !compare { clean(root, false)? }
+    let id = r.id
+    let args: Vec<str> = match r.op {
+        .Merge => {
+            let flags: Vec<str> = ["merge","--no-edit","--no-overwrite-ignore","--no-autostash"]
+            if r.options is .Merge { no_ff, squash, no_commit } {
+                if squash { flags.push("--squash") }
+                if no_ff { flags.push("--no-ff") }
+                if no_commit { flags.push("--no-commit") }
+            }
+            if r.reference != "" {
+                if !flags.contains("--no-ff") { flags.push("--ff") }
+                if !flags.contains("--squash") {
+                    flags.push("-m")
+                    flags.push(lizard.core.merge_subject(r,branch))
+                }
+            }
+            flags.push(id.clone())
+            flags
+        }
+        .FastForward => ["merge", "--ff-only", "--no-overwrite-ignore", "--no-autostash", id.clone()]
+        .Pick => {
+            let flags: Vec<str> = ["cherry-pick"]
+            if r.options == .NoCommit { flags.push("--no-commit") }
+            if r.mainline is .Some(parent) { flags.push("--mainline"); flags.push("${parent.number}") }
+            if r.picks.is_empty() { flags.push(id.clone()) }
+            else { for step in r.picks { flags.push(step.id.clone()) } }
+            flags
+        }
+        .Revert if !r.picks.is_empty() => {
+            let flags: Vec<str> = ["revert","--no-edit"]
+            for step in r.picks { flags.push(step.id.clone()) }
+            flags
+        }
+        .Revert => if r.options == .NoCommit { ["revert","--no-commit",id.clone()] } else { ["revert", "--no-edit", id.clone()] }
+        .Rebase => {
+            let flags: Vec<str> = ["rebase","--no-autostash","--no-update-refs","--no-rebase-merges","--no-fork-point","--reapply-cherry-picks","--empty=keep"]
+            if !r.steps.is_empty() { flags.push("--interactive"); flags.push("--no-autosquash") }
+            flags.push(id.clone())
+            flags
+        }
+        .SoftReset => ["reset", "--soft", id.clone()]
+        .MixedReset => ["reset", "--mixed", id.clone()]
+        _ => fail Problem { message: "Unsupported integration operation." }
+    }
+    let evidence = if r.op == .Pick {
+        let (summary,pick) = cherry_preview(root,head,branch,r)?
+        // First-parent order is the history below the new tip, even when the
+        // selection is outside the current page or a merge is near HEAD.
+        for c in history(run(root,["log","--first-parent","--max-count=4","--no-ext-diff","--no-textconv","-z","--format=%H%x00%P%x00%an%x00%as%x00%s%x00",head.clone(),"--"])?)? {
+            pick.destination.push(lizard.core.PickSource { id: c.id.clone(),subject: c.subject.clone(),parent: if c.parents.is_empty() { "" } else { c.parents[0].clone() } })
+        }
+        return Invocation { args,evidence: move summary,pick: .Some(move pick) }
+    } else if r.op == .Revert && !r.picks.is_empty() {
+        preview_reverts(root,head,branch,r)?
+    } else if r.op == .Revert {
+        let patch = diff(root, .Commit(id.clone()))?
+        let note = "Reverse the following changes"
+        "$note\n$id\n$patch"
+    } else if r.op == .SoftReset || r.op == .MixedReset {
+        "Move $branch and preserve working files.\n${delta(root, head, id)?}"
+    } else {
+        if r.op == .FastForward && (try run(root, ["merge-base", "--is-ancestor", head.clone(), id.clone()])).is_err() {
+            fail Problem { message: "These branches cannot fast-forward. Choose Merge or Rebase." }
+        }
+        let (details, projection,_) = simulate(root, head, id, r.op == .Rebase,r.steps,false)?
+        if r.join_message != "" {
+            let force = r.options is .Merge { no_ff: true,.. }
+            if projection.incoming == 0 || (projection.local == 0 && !force) { fail Problem { message: "This operation will not create a merge commit. Choose Merge commit to set a message." } }
+        }
+        projection.edited = !r.steps.is_empty()
+        projection.dropped = lizard.core.only_drops(r.steps)
+        let note_of_drop = drop_note(root,r.steps)?
+        projection.shared = note_of_drop.starts_with("Already on")
+        if compare { projection.dirty = (try clean(root,false)).is_err() }
+        if r.options is .Merge { no_ff,squash,.. } {
+            projection.forced = no_ff
+            projection.squash = squash
+            // A conflicted --squash leaves no MERGE_HEAD, so Git cannot
+            // provide the merge abort or continue actions shown by the UI.
+            if squash && projection.conflict {
+                fail Problem { message: "Squash would leave conflicts without an abort path. Preview a regular merge to inspect the conflicts." }
+            }
+        }
+        let note = if r.options is .Merge { squash: true, .. } { "Stage the combined changes without a merge commit.\n" }
+            else if r.options is .Merge { no_ff: false, no_commit: true, .. } { "A fast-forward can still advance the branch without a merge commit.\n" }
+            else { note_of_drop }
+        let label = if r.reference != "" { "Branch   ${r.reference}\n" } else { "" }
+        return Invocation { args, evidence: "$label$note$details", projection: .Some(projection) }
+    }
+    Invocation { args, evidence }
+}
+
+priv fn rebase_file(dir: str, name: str) -> str needs { std.sys.Fs } fails { Problem } {
+    let path = std.path.join(dir,"rebase-merge/$name")
+    let err = Problem { message: "Cannot verify the active rebase file $name." }
+    let info = std.sys.Fs.lstat(path) ?? fail err
+    if info.kind != .File || info.len > 1048576 || (std.sys.Fs.resolve(path) ?? "") != path { fail err }
+    std.sys.Fs.read_text(path) ?? fail err
+}
+
+priv fn paused_replay(dir: str) -> bool needs { std.sys.Fs } fails { Problem } {
+    let done = rebase_file(dir,"done")?.trim().lines()
+    !done.is_empty() && (done[done.len()-1].trim() == "break" || is_edit_stop(dir)?)
+}
+
+// A restart loses the in-memory plan. Include Git's remaining instructions
+// in the new approval and re-read them when executing under the write lock.
+priv fn resume_evidence(dir: str, continuing: bool) -> str needs { std.sys.Fs } fails { Problem } {
+    let text = ""
+    for name in ["head-name","orig-head","onto","git-rebase-todo"] {
+        let value = rebase_file(dir,name)?
+        if name == "git-rebase-todo" && continuing {
+            for row in value.lines() {
+                let line = row.trim()
+                if line == "" || line.starts_with("#") || line == "break" { continue }
+                let verb = line.split(" ")[0]
+                if verb != "pick" && verb != "edit" && verb != "fixup" && verb != "squash" && verb != "drop" {
+                    fail Problem { message: "This rebase contains other Git commands. Review and continue it in Git." }
+                }
+            }
+        }
+        text.push("$name   $value\n")
+    }
+    move text
+}
+
+priv fn resolution(root: str, r: lizard.core.Request) -> Invocation needs { std.sys.Fs, std.sys.Env, std.sys.Process, Interest } fails { Problem } {
+    if r.op.resolving() {
+        let path = r.value
+        let records = run(root, ["ls-files", "-u", "-z", "--", path.clone()])?
+        if records == "" { fail Problem { message: "This file is no longer conflicted." } }
+        let destination = std.path.join(root, path)
+        let stamp = if std.sys.Fs.exists(destination) ?? false {
+            regular_or_missing(destination)?
+            if (std.sys.Fs.resolve(destination) ?? "") != destination { fail Problem { message: "Cannot verify the working file." } }
+            line(root, ["hash-object", "--no-filters", "--", path.clone()])?
+        } else { "deleted" }
+        let working = run(root, ["diff", "--cc", "--no-ext-diff", "--no-textconv", "--binary", "--", path.clone()])?
+        let stage = if r.op == .Ours { " 2\t" } else { " 3\t" }
+        let remove = r.op != .Resolved && !records.contains(stage)
+        let args: Vec<str> = if remove { ["rm", "--", path.clone()] }
+        else if r.op == .Resolved { ["add", "--", path.clone()] } else {
+            let side = if r.op == .Ours { "--ours" } else { "--theirs" }
+            ["checkout", side, "--", path.clone()]
+        }
+        let details = conflict(root, path)?
+        let effect = if remove { "This side deleted the file. Remove it and stage the deletion." } else { r.op.title() }
+        return Invocation { args, evidence: "$effect\n$path\n$details\nWorking copy   $stamp\n$working" }
+    }
+    let (_, dir) = locations(root)?
+    let marker = r.op.marker()
+    if marker == "" || !(std.sys.Fs.exists(std.path.join(dir, marker)) ?? false) { fail Problem { message: "There is no matching Git operation in progress." } }
+    let args: Vec<str> = match r.op {
+        .ContinueMerge => ["commit", "--no-edit"]
+        .AbortMerge => ["merge", "--abort"]
+        .ContinueRebase => ["rebase", "--continue"]
+        .AbortRebase => ["rebase", "--abort"]
+        .ContinuePick => ["cherry-pick", "--continue"]
+        .AbortPick => ["cherry-pick", "--abort"]
+        .ContinueRevert => ["revert", "--continue"]
+        .AbortRevert => ["revert", "--abort"]
+        _ => fail Problem { message: "Unknown session." }
+    }
+    let aborting = args.contains("--abort")
+    if !aborting && run(root, ["ls-files", "-u", "-z"])? != "" { fail Problem { message: "Resolve and stage every conflict before continuing." } }
+    let step = if marker == "rebase-merge" { "REBASE_HEAD" } else { marker.clone() }
+    let target = line(root, ["rev-parse", "--revs-only", "--end-of-options", step.clone()])?
+    // A break has no REBASE_HEAD. An edit requires Git's original stop
+    // metadata and a matching detached HEAD or one verified amendment.
+    if marker == "rebase-merge" && paused_replay(dir)? {
+        let (branch,at) = identity(root)?
+        let original = rebase_file(dir,"orig-head")?.trim()
+        let name = rebase_file(dir,"head-name")?.trim()
+        if branch != "" || !valid_oid(at) || !valid_oid(original) || !name.starts_with("refs/heads/") || resolve_ref(root,name)? != original {
+            fail Problem { message: "The paused rebase branch changed. Inspect it in Git before continuing." }
+        }
+        if (try clean(root,false)).is_err() { fail Problem { message: "Preserve local changes and clean the paused checkout before continuing or aborting." } }
+        let edit = if is_edit_stop(dir)? { edit_guard(root,dir,at,false)? } else { "" }
+        let completed = rebase_file(dir,"done")?
+        let remaining = resume_evidence(dir,!aborting)?
+        let label = if aborting { "Discard the replay and restore $name." } else { "Resume the paused rebase of $name." }
+        return Invocation { args, evidence: "$label\nPaused at   $at\n$edit\nCompleted steps\n$completed\n$remaining" }
+    }
+    if !valid_oid(target) { fail Problem { message: "Cannot verify the active operation target." } }
+    if marker == "CHERRY_PICK_HEAD" { verify_pick(root,target)? }
+    if r.op == .AbortMerge || r.op == .ContinueMerge || r.op == .AbortRebase || r.op == .ContinueRebase {
+        let base = if marker == "MERGE_HEAD" { line(root, ["merge-base", "HEAD", target.clone()])? } else { "$target^" }
+        let affected = run(root, ["diff", "--no-ext-diff", "--no-textconv", "--no-renames", "--name-only", "-z", base, target.clone(), "--"])?.split("\x00")
+        let current = run(root, ["diff", "--no-ext-diff", "--no-textconv", "--no-renames", "--name-only", "-z", "HEAD", "--"])?.split("\x00")
+        for path in current {
+            if path != "" && !affected.contains(path) {
+                fail Problem { message: "Unrelated changes were found in $path. Preserve them outside the operation first." }
+            }
+        }
+    }
+    let changes = run(root, ["diff", "--binary", "--no-textconv", "--no-ext-diff", "HEAD", "--"])?
+    let status_text = run(root, ["status", "--short"])?
+    let label = if args.contains("--abort") { "Discard conflict resolution edits and return to the original state." } else { "Resume the active operation." }
+    let remaining = if marker == "rebase-merge" { resume_evidence(dir,!aborting)? }
+        else if marker == "CHERRY_PICK_HEAD" {
+            let queue = pick_sequence(root,dir,target,aborting)?
+            if aborting { queue } else { "${cherry_message(dir)?}$queue" }
+        } else { "" }
+    Invocation { args, evidence: "$label\n$marker   $target\n$remaining$status_text\n$changes" }
+}
+
+priv fn conflict(root: str, path: str) -> str needs { std.sys.Env, std.sys.Process, Interest } fails { Problem } {
+    let text = ""
+    let replay = valid_oid(line(root,["rev-parse","--revs-only","--end-of-options","REBASE_HEAD"])?)
+    for entry in run(root, ["ls-files", "-u", "-z", "--", path.clone()])?.split("\x00") {
+        if entry == "" { continue }
+        let tab = entry.find("\t") ?? entry.len()
+        let fields = entry[0..tab].clone().split(" ")
+        if fields.len() != 3 || tab == entry.len() || entry[tab+1..entry.len()] != path || !valid_oid(fields[1]) {
+            fail Problem { message: "Unexpected conflict path." }
+        }
+        let label = match fields[2] {
+            "1" => "Base"
+            "2" => if replay { "Onto branch + replayed work (ours)" } else { "Ours" }
+            _ => if replay { "Commit being replayed (theirs)" } else { "Theirs" }
+        }
+        let data = run(root, ["cat-file", "blob", fields[1].clone()]) ?? "Binary or unavailable content"
+        text.push("$label   ${fields[1]}\n")
+        text.push(if data.contains("\x00") { "Binary file" } else { data.clone() })
+        text.push("\n\n")
+    }
+    text
+}
+
+// Rewriting shared commits is allowed, but never by surprise.
+priv fn drop_note(root: str, steps: Vec<lizard.core.ReplayStep>) -> str needs { std.sys.Env,std.sys.Process,Interest } fails { Problem } {
+    if lizard.core.only_drops(steps) == 0 { return "" }
+    let first = steps[0]
+    for step in steps { if step.verb == .Drop { first = step; break } }
+    let shared = line(root,["for-each-ref","--contains=${first.id}","--count=1","--format=%(refname:strip=2)","refs/remotes"])?
+    if shared == "" { return "The dropped changes stay in the reflog until Git cleans up.\n" }
+    "Already on $shared. Dropping rewrites shared history, and the next push will need a lease.\n"
+}

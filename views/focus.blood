@@ -1,0 +1,41 @@
+namespace lizard
+
+priv fn shortcut_focus(group: u64) -> ui.Id {
+    dialog_key().child("shortcuts").child("groups").child("group$group")
+}
+
+// The dialog is an overlay. Its trigger is rebuilt under the app root
+// when it closes, including when a different branch was selected.
+pub fn App.picker_opener(a: App) -> ui.Id {
+    let body = ui.key("root").child("app").child("body")
+    if a.picker.flow is .Some(role) {
+        let step = body.child("detail").child("flow").child("steps")
+        return match role {
+            .Production => step.child("bases").child("Production").child("choose")
+            .Development => step.child("bases").child("Development").child("choose")
+            .Topic => step.child("finish").child("Finish").child("choose")
+        }
+    }
+    if a.picker.cherry { return body.child("detail").child("cherry").child("target").child("branch") }
+    let s = a.studio
+    let destination = s.directed() && s.peer == (if s.choice==1 { s.source } else { s.target })
+    body.child("studio").child("sheet").child("peer").child(if destination { "dest" } else { "peer" })
+}
+
+pub fn App.keyboard_status(a: App) -> str {
+    if a.picker.open {
+        if a.stale { return a.translate("Branch tips changed. Close and refresh.") }
+        let p = a.picker
+        if p.cursor>=p.rows.len() || p.rows[p.cursor]>=a.repo.refs.len() { return a.translate("No matching branches") }
+        let r = a.repo.refs[p.rows[p.cursor]]
+        return "${r.name}, ${lizard.core.short(r.id)}, ${p.cursor+1} ${a.translate("of")} ${p.rows.len()}"
+    }
+    if a.binding is .Some(i) { return "${a.translate(binding_name(i))}. ${a.translate("Press 0–9 or B D E F G I J K L N O P R S T U Y. Esc cancels.")}" }
+    if a.form == .Palette {
+        let rows = a.palette_rows()
+        if a.cursor>=rows.len() { return a.translate("No commands match this selection.") }
+        let row = rows[a.cursor]
+        return "${row.label} ${row.key}, ${a.cursor+1} ${a.translate("of")} ${rows.len()}"
+    }
+    ""
+}

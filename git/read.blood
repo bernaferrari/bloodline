@@ -1,0 +1,155 @@
+namespace lizard.git
+
+pub fn identity(root: str) -> (str, str) needs { std.sys.Env, Interest, std.sys.Process } fails { Problem } {
+    let branch = line(root, ["branch", "--show-current"])?
+    let head = line(root, ["rev-parse", "--revs-only", "--end-of-options", "HEAD"])?
+    if head == "" && branch == "" { fail Problem { message: "Cannot resolve HEAD." } }
+    (move branch, move head)
+}
+
+// Git emits C-locale tracking summaries under our process adapter. Resolve
+// the actual tracking ref, which can differ from origin/<local branch>.
+priv fn incoming_count(track: str) -> u64 { tracked(track,"behind ") }
+priv fn tracked(track: str, side: str) -> u64 {
+    for part in track.split(", ") {
+        if part.starts_with(side) { return std.num.parse_u64(part[side.len()..part.len()]) ?? 0 }
+    }
+    0
+}
+
+priv fn references(mut s: lizard.core.Snapshot) needs { std.sys.Env, Interest, std.sys.Process } fails { Problem } {
+    let raw = run(s.root, ["for-each-ref", "--sort=-committerdate", "--count=2000",
+        "--format=%(refname)%00%(objectname)%00%(*objectname)%00%(objecttype)%00%(*objecttype)%00%(upstream:trackshort)%00%(upstream)%00%(upstream:track,nobracket)",
+        "refs/heads", "refs/remotes", "refs/tags"])?
+    let upstream = ""
+    let behind = incoming_count(s.tracking)
+    for record in raw.lines() {
+        let f = record.split("\x00")
+        if f.len() != 8 || (f[3] != "commit" && f[4] != "commit") { continue }
+        let kind: lizard.core.Kind = if f[0].starts_with("refs/heads/") { .Local }
+            else if f[0].starts_with("refs/tags/") { .Tag } else { .Remote }
+        let start: u64 = match kind { .Local => 11, .Tag => 10, _ => 13 }
+        let name = f[0][start..f[0].len()].clone()
+        let id = if f[2] == "" { f[1].clone() } else { f[2].clone() }
+        if behind > 0 && kind == .Local && name == s.branch && id == s.head &&
+            (f[5] == "<" || f[5] == "<>") && f[6].starts_with("refs/remotes/") {
+            upstream = f[6][13..f[6].len()].clone()
+        }
+        s.refs.push(lizard.core.Ref { kind, name, id, detail: f[5].clone(), ahead: tracked(f[7],"ahead "), behind: tracked(f[7],"behind "), gone: f[7] == "gone" })
+    }
+    if upstream != "" {
+        for i in 0..s.refs.len() {
+            let r = s.refs[i]
+            if r.kind == .Remote && r.name == upstream && r.id != s.head && r.on_graph() {
+                s.arrivals = .Some(lizard.core.Arrivals { peer: i,count: behind,linear: s.tracking.starts_with("behind ") })
+                break
+            }
+        }
+    }
+    let trees = run(s.root, ["worktree", "list", "--porcelain", "-z"])?
+    for tree in trees.split("\x00\x00") {
+        let f = tree.split("\x00")
+        if f.len() >= 2 && f[0].starts_with("worktree ") && f[1].starts_with("HEAD ") {
+            let branch = ""
+            for item in f {
+                if item.starts_with("branch refs/heads/") { branch = item[18..item.len()].clone() }
+            }
+            s.refs.push(lizard.core.Ref { kind: .Worktree, name: f[0][9..f[0].len()].clone(), id: f[1][5..f[1].len()].clone(), detail: branch })
+        }
+    }
+    if s.head == "" { return }
+    for kind in [lizard.core.Kind.Stash, lizard.core.Kind.Reflog] {
+        let cmd: Vec<str> = if kind == .Stash { ["stash", "list", "-100", "--format=%H%x00%gs"] }
+            else { ["reflog", "-100", "--format=%H%x00%gs"] }
+        for record in run(s.root, cmd)?.lines() {
+            let f = record.split("\x00")
+            if f.len() == 2 { s.refs.push(lizard.core.Ref { kind, name: f[1].clone(), id: f[0].clone() }) }
+        }
+    }
+}
+
+pub fn load(path: str, scope_id: str, limit: u64) -> lizard.core.Snapshot needs { std.sys.Fs, std.sys.Env, Interest, std.sys.Process } fails { Problem } {
+    let root = line(path, ["rev-parse", "--show-toplevel"])?
+    let (branch, head) = identity(root)?
+    let s = lizard.core.Snapshot { root, branch, head }
+    let raw = porcelain(s.root)?
+    status(raw, mut s)?
+    s.observed = observed(s, raw)?
+    references(mut s)?
+    s.remotes = run(s.root, ["remote"])?.lines()
+    if s.remotes.contains("origin") { s.project = project(s.root) }
+    let (common, dir) = locations(s.root)?
+    s.git_dir = dir.clone()
+    try { s.stack = read_stack(common, s.refs)?.layers } catch { Problem { message } => s.stack_error = message.clone() }
+    for marker in ["rebase-merge", "MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "BISECT_START"] {
+        if std.sys.Fs.exists(std.path.join(dir, marker)) ?? false { s.session = marker.clone(); break }
+    }
+    if s.session == "rebase-merge" {
+        s.paused = paused_replay(dir) ?? false
+        s.editing_step = s.paused && (is_edit_stop(dir) ?? false) && (rebase_file(dir,"amend") ?? "").trim() == s.head
+        s.rebase_progress = rebase_progress(s,dir) ?? .None
+    }
+    try { s.timeline = timeline(dir)? } catch { Problem { message } => s.journal_error = message.clone() }
+    if s.head != "" || scope_id != "" || s.refs.len() > 1 {
+        let batch = page(s.root, lizard.core.PageQuery { scope: scope_id.clone(), limit })?
+        s.extend(batch, true)
+    }
+    s
+}
+
+pub fn diff(root: str, target: lizard.core.Target, reading: lizard.core.Reading = lizard.core.Reading {}) -> str needs { std.sys.Env, Interest, std.sys.Process } fails { Problem } {
+    let flags: Vec<str> = ["--no-ext-diff", "--no-textconv", "--no-color", "--src-prefix=a/", "--dst-prefix=b/"]
+    let whole_tree = !(target is .File { .. })
+    for flag in reading.flags(whole_tree) { flags.push(flag.clone()) }
+    let args: Vec<str> = ["diff"]
+    match target {
+        .Layer(_, base, tip) => { args.push(base.clone()); args.push(tip.clone()) }
+        .Staged => args.push("--cached")
+        .Working { .. } => fail Problem { message: "Open this file from the checkout." }
+        .Blob(item) => return blob(root, item)?
+        .Commit(id) => { args = ["show", "--format=", "--diff-merges=first-parent", "--root", id.clone()] }
+        .Pair { base, tip } => { args.push(base.clone()); args.push(tip.clone()) }
+        .Stash(id) => return stash_diff(root, id, reading)?
+        .File { side, path } => {
+            if side == .Conflict && path.starts_with("//bytes:") { fail Problem { message: "Resolve this byte path in Git before staging." } }
+            if side == .Conflict { return conflict(root, path)? }
+            if side == .New { return untracked(root, path)? }
+            if side == .Index { args.push("--cached") }
+            for flag in flags { args.push(flag.clone()) }
+            args.push("--")
+            args.push(path.clone())
+            return run(root, args)?
+        }
+    }
+    for flag in flags { args.push(flag.clone()) }
+    args.push("--")
+    run(root, args)?
+}
+
+priv fn untracked(root: str, path: str) -> str needs { std.sys.Env, Interest, std.sys.Process } fails { Problem } {
+    run_diff(root, ["diff", "--no-index", "--no-ext-diff", "--no-textconv", "--", "/dev/null", path.clone()], true)?
+}
+
+// Staging a part must match Git's bytes again. Accept the amount of context
+// the reader was looking at, and nothing else.
+priv fn current_hunks(root: str, side: lizard.core.Side, path: str, parts: Vec<str>, all: bool) -> bool needs { std.sys.Env, Interest, std.sys.Process } fails { Problem } {
+    for context in [3u64,10,lizard.core.WHOLE_FILE] {
+        let now = lizard.core.hunks(diff(root,.File { side,path: path.clone() },lizard.core.Reading { context })?)
+        if all { if now == parts { return true } }
+        else if parts.len() == 1 && now.contains(parts[0]) { return true }
+    }
+    false
+}
+
+pub fn review(root: str, target: lizard.core.Target, reading: lizard.core.Reading = lizard.core.Reading {}) -> lizard.core.Patch needs { std.sys.Env, Interest, std.sys.Process } fails { Problem } {
+    let raw = diff(root, target, reading)?
+    let p = lizard.core.patch(raw, target is .Blob(_) || target is .File { side: .Conflict, .. })
+    if target is .File { .. } {
+        for line in raw.lines() {
+            if line.starts_with("@@") { break }
+            if (line.starts_with("index ") || line.starts_with("new file mode ") || line.starts_with("deleted file mode ") || line.starts_with("old mode ") || line.starts_with("new mode ")) && line.ends_with(" 160000") { p.gitlink = true; break }
+        }
+    }
+    if !reading.ignore_space && !p.gitlink && target is .File { side, path } && !path.starts_with("//bytes:") && (side == .Work || side == .Index) { p.hunks = lizard.core.hunks(raw) }
+    p
+}

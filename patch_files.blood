@@ -1,0 +1,175 @@
+namespace lizard
+
+// Entries always point back to the original patch. Grouping and filtering
+// must never change the index used for a file jump or a one-file action.
+@derive(Eq) pub enum PatchEntry { Path(u64), Directory(str,u64) }
+@derive(Eq) pub enum PatchBrowse { Filter(str), Group, Fold(str), ExpandFile(u64), Unfold(bool), All(bool), Move(bool), Open }
+pub struct PatchBrowser {
+    rows: Vec<PatchEntry> = [], query: str = "", grouped: bool = false
+    cursor: u64 = 0, offset: i64 = 0, folded: Vec<str> = [], expanded: Vec<u64> = [], sizes: Vec<u64> = []
+}
+// File rows and the diff lines under an open one. A position is a row and a
+// line: line 0 is the row itself, line n the nth line of its diff.
+pub const FILE_H: i64 = 34
+pub const INLINE_H: i64 = 20
+@derive(Copy) pub struct PatchSpot { row: u64, line: u64, top: i64, item: u64 }
+
+// The lines of one file, without its heading.
+pub fn file_lines(p: lizard.core.Patch, file: u64) -> (u64,u64) {
+    if file >= p.files.len() { return (0,0) }
+    let end = if file+1 < p.files.len() { p.files[file+1].start } else { p.lines.len() }
+    let start = std.num.min(end,p.files[file].start+1)
+    (start,end)
+}
+// Lines drawn under a row. Counted once per change, because every frame asks.
+pub fn PatchBrowser.under(b: PatchBrowser, row: u64) -> u64 { if row < b.sizes.len() { b.sizes[row] } else { 0 } }
+priv fn PatchBrowser.measure(mut b: PatchBrowser, p: lizard.core.Patch) {
+    b.sizes = []
+    if b.expanded.is_empty() { return }
+    let open: Vec<bool> = []
+    for _ in 0..p.files.len() { open.push(false) }
+    for i in b.expanded { if i < open.len() { open[i] = true } }
+    for row in b.rows {
+        let n: u64 = 0
+        if row is .Path(i) && i < open.len() && open[i] { let (from,to) = file_lines(p,i); n = to-from }
+        b.sizes.push(n)
+    }
+}
+pub fn PatchBrowser.top(b: PatchBrowser, row: u64) -> i64 {
+    let y: i64 = 0
+    for i in 0..std.num.min(row,b.rows.len()) { y += FILE_H+b.under(i).to_i64()*INLINE_H }
+    y
+}
+pub fn PatchBrowser.items(b: PatchBrowser) -> u64 {
+    let n: u64 = 0
+    for i in 0..b.rows.len() { n += 1+b.under(i) }
+    n
+}
+// The first thing at or above a scroll position.
+pub fn PatchBrowser.spot(b: PatchBrowser, y: i64) -> PatchSpot {
+    let top: i64 = 0
+    let item: u64 = 0
+    for row in 0..b.rows.len() {
+        let n = b.under(row)
+        if y < top+FILE_H { return PatchSpot { row,line: 0,top,item } }
+        let end = top+FILE_H+n.to_i64()*INLINE_H
+        if y < end {
+            let line = ((y-top-FILE_H)/INLINE_H).to_u64()
+            return PatchSpot { row,line: line+1,top: top+FILE_H+line.to_i64()*INLINE_H,item: item+1+line }
+        }
+        top = end
+        item += 1+n
+    }
+    PatchSpot { row: b.rows.len(),line: 0,top,item }
+}
+priv struct Directory { name: str, files: Vec<u64> = [] }
+
+priv fn PatchBrowser.build(mut b: PatchBrowser,patch: lizard.core.Patch,current: u64) {
+    let files = patch.files
+    b.rows = []
+    let query = std.text.lower(b.query.trim())
+    let groups: Vec<Directory> = []
+    let positions: Map<str,u64> = Map.new()
+    for i in 0..files.len() {
+        let path = files[i].name
+        if query!="" {
+            if std.text.lower(path).contains(query) { b.rows.push(.Path(i)) }
+            continue
+        }
+        let parent = if b.grouped { std.path.parent(path) ?? "" } else { "" }
+        if parent=="" || parent=="." { b.rows.push(.Path(i)); continue }
+        let index = positions.lookup(parent) ?? groups.len()
+        if index==groups.len() {
+            positions.insert(parent.clone(),index)
+            groups.push(Directory { name:parent.clone() })
+        }
+        groups[index].files.push(i)
+    }
+    for folder in groups {
+        b.rows.push(.Directory(folder.name.clone(),folder.files.len()))
+        if !b.folded.contains(folder.name) {
+            for i in folder.files { b.rows.push(.Path(i)) }
+        }
+    }
+    b.cursor = for i in 0..b.rows.len() {
+        if b.rows[i] is .Path(n) && n==current { break i }
+    } else { 0u64 }
+    b.measure(patch)
+    b.offset = std.num.max(0i64,b.top(b.cursor)-102)
+}
+
+pub fn App.toggle_files(mut a: App) {
+    a.detail = ""
+    a.files = !a.files
+    if a.files {
+        a.browser_files = PatchBrowser { grouped:a.browser_files.grouped }
+        a.browser_files.build(a.patch,a.file)
+    }
+}
+
+pub fn App.browse_patch(mut a: App,move action: PatchBrowse) {
+    if !a.files || a.detail!="" { return }
+    let b = std.mem.replace(mut a.browser_files,PatchBrowser {})
+    match move action {
+        .Filter(text) => {
+            b.query = move text
+            b.build(a.patch,a.file)
+        }
+        .Group => {
+            b.grouped = !b.grouped
+            b.query = ""
+            b.build(a.patch,a.file)
+        }
+        .Move(down) => if !b.rows.is_empty() {
+            let n = b.rows.len()
+            b.cursor = (b.cursor+(if down { 1u64 } else { n-1 }))%n
+            let y = b.top(b.cursor)
+            let height = std.num.max(68i64,a.body_height(a.height).to_i64()-350)
+            b.offset = std.num.clamp(b.offset,std.num.max(0i64,y+34-height),y)
+        }
+        .Open => if b.cursor<b.rows.len() {
+            let row = b.rows[b.cursor]
+            if row is .Path(i) { a.act(.File(i)) }
+            else if row is .Directory(name,_) { b.toggle(name.clone(),a.patch) }
+        }
+        .Fold(name) => b.toggle(move name,a.patch)
+        .ExpandFile(idx) => {
+            if idx >= a.patch.files.len() { a.browser_files = move b; return }
+            for i in 0..b.rows.len() { if b.rows[i] is .Path(n) && n == idx { b.cursor = i; break } }
+            let next: Vec<u64> = []
+            for id in b.expanded { if id != idx { next.push(id) } }
+            if next.len() == b.expanded.len() { next.push(idx) }
+            b.expanded = move next
+            b.measure(a.patch)
+            // Closing a long file must not leave its row above the view.
+            b.offset = std.num.min(b.offset,b.top(b.cursor))
+        }
+        .Unfold(open) => if b.cursor < b.rows.len() {
+            let row = b.rows[b.cursor].clone()
+            a.browser_files = move b
+            if row is .Path(i) { if a.browser_files.expanded.contains(i) != open { a.browse_patch(.ExpandFile(i)) } }
+            else if row is .Directory(name,_) { if a.browser_files.folded.contains(name) == open { a.browse_patch(.Fold(name.clone())) } }
+            return
+        }
+        .All(open) => {
+            b.expanded = []
+            if open { for i in 0..a.patch.files.len() { b.expanded.push(i) } }
+            b.measure(a.patch)
+            b.offset = if open { std.num.min(b.offset,b.top(b.cursor)) } else { std.num.max(0i64,b.top(b.cursor)-102) }
+        }
+    }
+    a.browser_files = move b
+}
+
+priv fn PatchBrowser.toggle(mut b: PatchBrowser,move name:str,patch: lizard.core.Patch) {
+    let keep = b.offset
+    let folded: Vec<str> = []
+    for dir in b.folded { if dir!=name { folded.push(dir.clone()) } }
+    if folded.len()==b.folded.len() { folded.push(name.clone()) }
+    b.folded = move folded
+    b.build(patch,patch.files.len())
+    b.cursor = for i in 0..b.rows.len() {
+        if b.rows[i] is .Directory(dir,_) && dir==name { break i }
+    } else { 0u64 }
+    b.offset = std.num.min(keep,b.top(b.cursor))
+}

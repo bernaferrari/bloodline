@@ -1,0 +1,60 @@
+namespace lizard
+
+priv fn fold_subject(step: lizard.core.ReplayStep) -> str {
+    if step.verb==.Reword { step.message.trim() } else { step.subject.clone() }
+}
+
+priv fn fold_hint(steps: Vec<lizard.core.ReplayStep>, cursor: u64) -> str {
+    let i = lizard.core.fold_parent(steps,cursor) ?? return "Choose an earlier commit."
+    let keep = if steps[cursor].verb==.Squash { "Keep both messages" } else { "Keep target message" }
+    "$keep   →   ${lizard.core.short(steps[i].id)}  ${fold_subject(steps[i])}"
+}
+
+priv fn fold_review(a: App, mut v: ui.View<Msg>, width: f32, review: lizard.core.Autosquash) {
+    let steps = a.studio.steps
+    v.row("count",ui.Box { align: .Center,gap: 10.0 }) { mut v =>
+        txt(mut v,"included","${review.selected} selected",13.0,INK)
+        if review.skipped>0 { badge(mut v,"skip","${review.skipped} skipped",GOLD) }
+        v.space()
+        txt(mut v,"help","Fixup keeps the target message. Squash keeps both.",12.5,SOFT)
+    }
+    let height = std.num.min(review.folds.len().to_f32()*68.0,std.num.max(116.0,a.body_height(v.height())-312.0))
+    v.scroll("suggestions",ui.Box { h: .Fixed(height),gap: 6.0 }) { mut v =>
+        for i in 0..review.folds.len() {
+            let fold = review.folds[i]
+            let source = steps[fold.source]
+            let enabled = fold.problem==""
+            let ink = if fold.selected { INK } else { SOFT }
+            let style = if enabled { clickable(mut v,fold.selected,8.0) } else { surface(mut v,NAV) }
+            v.row_ix(i,ui.Box { h: .Fixed(62.0),align: .Center,pad: ui.Insets.xy(14.0,0.0),gap: 12.0,style }) { mut v =>
+                if enabled { v.on_click(.Join(.ToggleFold(i))) }
+                v.describe(if fold.selected { ui.SELECTED } else { 0u8 },"${source.subject} ${fold.problem}")
+                let mark = if !enabled { "–" } else if fold.selected { "✓" } else { "○" }
+                v.text_box("mark",mark,.Fixed(18.0),.Hug,font(mut v,16.0,if fold.selected { ACCENT } else { DIM },ui.FACE_SEMIBOLD))
+                v.col("pair",ui.Box { w: .Fill,h: .Hug,gap: 5.0 }) { mut v =>
+                    v.row("from",ui.Box { align: .Center,gap: 10.0 }) { mut v =>
+                        mono(mut v,"hash",lizard.core.short(source.id),12.0,SOFT)
+                        txt(mut v,"name",fit(mut v,source.subject,width-255.0,13.0,ui.FACE_MEDIUM),13.0,ink)
+                    }
+                    if enabled {
+                        let target = steps[fold.target]
+                        v.row("to",ui.Box { align: .Center,gap: 10.0 }) { mut v =>
+                            mono(mut v,"id",lizard.core.short(target.id),12.0,if fold.selected { ACCENT } else { DIM })
+                            txt(mut v,"name",fit(mut v,"↳  ${fold_subject(target)}",width-255.0,13.0,ui.FACE_MEDIUM),13.0,ink)
+                        }
+                    } else { txt(mut v,"reason",fold.problem,12.5,GOLD) }
+                }
+                badge(mut v,"verb",if enabled { fold.verb.word() } else { "Skipped" },if !enabled { DIM } else if fold.verb==.Squash { GOLD } else { GREEN })
+            }
+        }
+    }
+    rule(mut v,"divider",false)
+    let problem = lizard.core.replay_error(review.proposed)
+    v.row("footer",ui.Box { align: .Center,gap: 10.0 }) { mut v =>
+        if problem!="" { txt(mut v,"error",problem,12.5,GOLD) }
+        else { txt(mut v,"hint","Only the draft changes. Preview the result before running Git.",12.5,SOFT) }
+        v.space()
+        if review.selected>0 && problem=="" { button(mut v,"apply","Apply to draft  ↵",.Join(.ApplyFolds),true) }
+        else { button(mut v,"back","Return to editor",.Join(.Back),false) }
+    }
+}

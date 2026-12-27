@@ -1,0 +1,145 @@
+namespace lizard.git
+
+// Validate the entire ordered set in a single no-walk read. Never let a
+// revision expression, a duplicate or a changed parent reach the sequencer.
+priv fn validate_picks(root: str, request: lizard.core.Request) needs { std.sys.Env, std.sys.Process, Interest } fails { Problem } {
+    let steps = request.picks
+    if steps.len()<2 || steps.len()>lizard.core.PICK_LIMIT || request.options != .Default || request.mainline.is_some() {
+        fail Problem { message: "Select 2 to 20 non-merge commits." }
+    }
+    let seen: Set<str> = Set.new()
+    let args: Vec<str> = ["log","--no-walk=unsorted","--no-ext-diff","--no-textconv","-z","--format=%H%x00%P%x00%an%x00%as%x00%s%x00"]
+    for step in steps {
+        if !valid_oid(step.id) || seen.contains(step.id) { fail Problem { message: "Select each commit exactly once." } }
+        seen.insert(step.id.clone())
+        args.push(step.id.clone())
+    }
+    args.push("--")
+    let rows = history(run(root,args)?)?
+    let changed = Problem { message: "The selected commits changed. Select the group again." }
+    if !seen.contains(request.id) || rows.len() != steps.len() { fail changed }
+    for i in 0..rows.len() {
+        let row = rows[i]
+        let parent = if row.parents.is_empty() { "" } else { row.parents[0].clone() }
+        if row.id != steps[i].id || row.parents.len()>1 || parent != steps[i].parent || row.subject != steps[i].subject { fail changed }
+    }
+}
+
+// Every step sees its predecessor's simulated result. Neither an empty
+// intermediate step nor a later conflict may start a partial sequence.
+priv fn preview_picks(root: str, head: str, branch: str, request: lizard.core.Request) -> (str,lizard.core.PickResult) needs { std.sys.Fs, std.sys.Env, std.sys.Process, Interest } fails { Problem } {
+    let source = checked_source(root)?
+    validate_picks(root,request)?
+    let count = request.picks.len()
+    try {
+        std.r#test.with_temp_dir("pick-batch") { objects =>
+            let space = Scratch { objects: objects.clone(),source: source.clone() }
+            let onto = head.clone()
+            let tree = line(root,["rev-parse","$head^{tree}"])?
+            let text = "Copy $count commits to $branch in this order.\nDestination   $head\n"
+            for i in 0..count {
+                let step = request.picks[i]
+                let base = if step.parent == "" { pick_base(root,step.id)? } else { step.parent.clone() }
+                let result = trial(root,space,["merge-tree","--write-tree","--name-only","--no-messages","--merge-base=$base",onto.clone(),step.id.clone()])?.lines()
+                let label = "Step ${i+1} of $count · ${lizard.core.short(step.id)}"
+                if result.is_empty() || !valid_oid(result[0]) { fail Problem { message: "$label could not be simulated." } }
+                if result.len()>1 { fail Problem { message: "$label conflicts in ${result[1]}. Pick it separately. No commits were copied." } }
+                if tree == result[0] { fail Problem { message: "$label is empty. Remove it and preview again." } }
+                tree = result[0].clone()
+                text.push("\n${i+1}.   ${step.subject}\n     ${step.id}\n")
+                if i+1<count {
+                    onto = trial(root,space,["commit-tree",tree.clone(),"-p",onto.clone(),"-m","preview"])?.trim()
+                    if !valid_oid(onto) { fail Problem { message: "Cannot simulate the next cherry-pick." } }
+                }
+            }
+            let patch = trial(root,space,["diff","--no-ext-diff","--no-textconv","--binary",head.clone(),tree.clone(),"--"])?
+            if patch == "" { fail Problem { message: "These commits cancel each other out. Choose a different group." } }
+            text.push("\nNo conflicts predicted. If Git stops, earlier picks may remain until you abort from Changes.\nResult tree   $tree\n$patch")
+            (move text,lizard.core.PickResult { sources: request.picks.clone(),patch_bytes: patch.len() })
+        }?
+    } catch {
+        std.sys.IoError { .. } => fail Problem { message: "Cannot create a temporary object store." }
+        _ => ?
+    }
+}
+
+// Undo each commit on top of the previous result, in the order Git will.
+// A conflict anywhere refuses the whole group before anything is written.
+priv fn preview_reverts(root: str, head: str, branch: str, request: lizard.core.Request) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process, Interest } fails { Problem } {
+    let source = checked_source(root)?
+    validate_picks(root,request)?
+    let count = request.picks.len()
+    try {
+        std.r#test.with_temp_dir("revert-batch") { objects =>
+            let space = Scratch { objects: objects.clone(),source: source.clone() }
+            let onto = head.clone()
+            let tree = line(root,["rev-parse","$head^{tree}"])?
+            let text = "Revert $count commits on $branch, one new commit each.\n"
+            for i in 0..count {
+                let step = request.picks[i]
+                let label = "Step ${i+1} of $count · ${lizard.core.short(step.id)}"
+                if step.parent == "" { fail Problem { message: "$label is the first commit. Revert it separately." } }
+                let result = trial(root,space,["merge-tree","--write-tree","--name-only","--no-messages","--merge-base=${step.id}",onto.clone(),step.parent.clone()])?.lines()
+                if result.is_empty() || !valid_oid(result[0]) { fail Problem { message: "$label could not be simulated." } }
+                if result.len()>1 { fail Problem { message: "$label conflicts in ${result[1]}. Revert it separately. Nothing was changed." } }
+                if tree == result[0] { fail Problem { message: "$label is already undone. Remove it and preview again." } }
+                tree = result[0].clone()
+                text.push("\n${i+1}.   ${step.subject}\n     ${step.id}\n")
+                if i+1<count {
+                    onto = trial(root,space,["commit-tree",tree.clone(),"-p",onto.clone(),"-m","preview"])?.trim()
+                    if !valid_oid(onto) { fail Problem { message: "Cannot simulate the next revert." } }
+                }
+            }
+            "$text\n${trial(root,space,["diff","--no-ext-diff","--no-textconv","--binary",head.clone(),tree.clone(),"--"])?}"
+        }?
+    } catch {
+        std.sys.IoError { .. } => fail Problem { message: "Cannot create a temporary object store." }
+        _ => ?
+    }
+}
+
+priv fn pick_file(dir: str, name: str) -> str needs { std.sys.Fs } fails { Problem } {
+    let path = std.path.join(dir,"sequencer/$name")
+    let err = Problem { message: "Cannot verify Git’s cherry-pick sequence. Inspect it in Git." }
+    let info = std.sys.Fs.lstat(path) ?? fail err
+    if info.kind != .File || info.nlink != 1 || info.len>1048576 || (std.sys.Fs.resolve(path) ?? "") != path { fail err }
+    std.sys.Fs.read_text(path) ?? fail err
+}
+
+// Git writes abbreviated object IDs for a cherry-pick queue. Expand only
+// hex IDs to commits and include both raw instructions and verified patches
+// in the approval. Execution repeats this read under the checkout lock.
+priv fn pick_sequence(root: str, dir: str, target: str, aborting: bool) -> str needs { std.sys.Fs,std.sys.Env,std.sys.Process,Interest } fails { Problem } {
+    if !(std.sys.Fs.exists(std.path.join(dir,"sequencer")) ?? true) { return "" }
+    let invalid = Problem { message: "This cherry-pick sequence changed or has unsupported instructions. Inspect the queue in Git." }
+    if std.sys.Fs.exists(std.path.join(dir,"sequencer/opts")) ?? true { fail invalid }
+    let start = pick_file(dir,"head")?.trim()
+    let safety = pick_file(dir,"abort-safety")?.trim()
+    let (branch,head) = identity(root)?
+    if branch == "" || !valid_oid(start) || safety != head || !valid_oid(head) { fail invalid }
+    let history = run(root,["rev-list","--first-parent","--max-count=21",head.clone(),"--"])?.lines()
+    if !history.contains(start) { fail invalid }
+    let raw = pick_file(dir,"todo")?
+    let rows = raw.lines()
+    if raw.contains("\x00") || raw.contains("\r") || rows.is_empty() || rows.len()>lizard.core.PICK_LIMIT { fail invalid }
+    let text = "Original branch tip   $start\nCurrent tip   $head\nGit sequence\n$raw\n"
+    let seen: Set<str> = Set.new()
+    for i in 0..rows.len() {
+        let fields = rows[i].split(" ")
+        if fields.len()<2 || fields[0] != "pick" { fail invalid }
+        let short = fields[1]
+        if short.len()<4 || short.len()>head.len() { fail invalid }
+        for c in short.chars() {
+            if !(c >= '0' && c <= '9') && !(c >= 'a' && c <= 'f') { fail invalid }
+        }
+        let id = line(root,["rev-parse","--verify","--end-of-options","$short^{commit}"])?
+        if !valid_oid(id) || !id.starts_with(short) || seen.contains(id) || (i==0 && id != target) { fail invalid }
+        seen.insert(id.clone())
+        let base = pick_base(root,id)?
+        text.push("Step ${i+1}   $id\n")
+        if i>0 && !aborting { text.push(delta(root,base,id)?) }
+        if text.len()>8388608 { fail Problem { message: "The remaining changes are too large to review here." } }
+    }
+    if aborting && head != start { text.push("Undo completed picks\n${delta(root,head,start)?}\n") }
+    move text
+}

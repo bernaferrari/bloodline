@@ -1,0 +1,79 @@
+namespace lizard
+
+test "desktop actions reveal regular files only and never auto-open a copied folder" {
+    provide { std.sys.Host,ui.desktop.Host.Memory } {
+        std.r#test.with_temp_dir("desktop") { root =>
+            let a = App { read_only: true }
+            a.repo.root = std.sys.Fs.resolve(root)?
+            let file = "${a.repo.root}/example"
+            std.sys.write_text(file,"work")?
+            a.act(.Compose(.Palette))
+            a.act(.Edit("Reveal repository folder"))
+            a.act(.Prepare)
+            a.dispatch_desktop()
+            assert ui.desktop.MemoryDesktopCtrl.revealed_files() == [a.repo.root.clone()]
+            for bad in [".git/config","../example","//bytes:1","missing"] {
+                a.target = .Some(.File { path: bad.clone(),side: .Work })
+                a.act(.Desktop(.File))
+                a.dispatch_desktop()
+                assert ui.desktop.MemoryDesktopCtrl.revealed_files().len()==1
+            }
+            a.target = .Some(.File { path: "example",side: .Work })
+            a.act(.Desktop(.File))
+            a.dispatch_desktop()
+            assert ui.desktop.MemoryDesktopCtrl.revealed_files()==[a.repo.root.clone(),file.clone()]
+            a.act(.Desktop(.File))
+            a.target = .None
+            a.dispatch_desktop()
+            assert ui.desktop.MemoryDesktopCtrl.revealed_files().len()==2
+            ui.desktop.clipboard_write_files([file.clone()])?
+            a.act(.Desktop(.PasteFolder))
+            a.dispatch_desktop()
+            assert !a.home && a.error != ""
+            ui.desktop.clipboard_write_files([a.repo.root.clone(),file.clone()])?
+            a.act(.Desktop(.PasteFolder))
+            a.dispatch_desktop()
+            assert !a.home && a.destination == ""
+            ui.desktop.clipboard_write_files([a.repo.root.clone()])?
+            a.act(.Desktop(.PasteFolder))
+            a.dispatch_desktop()
+            assert a.home && a.start==.Open && a.destination == a.repo.root && a.error == ""
+            assert a.pending.is_none() && !a.writing && !a.dirty
+        }?
+    }
+}
+
+test "keyboard access keeps Orbit Authors A local and separate from reassigned workspace chords" {
+    let a = picker_demo()
+    assert !a.workspace.preferences.bind(0,"a") && !a.workspace.preferences.bind(0,"h")
+    assert a.workspace.preferences.bind(12,"u")
+    let scene = ui.Scene.open<Msg>(4096,1020.0,620.0)
+    let sh = ui.FakeShell {}
+    let _ = scene.step_with(a,mut sh,ui.OutlineText {},draw)
+    scene.input_with(mut a,.Key { key: .Char { ch: 'u' },mods: ui.Mods { cmd: true,shift: true } },draw,update)
+    let _ = scene.step_with(a,mut sh,ui.OutlineText {},draw)
+    assert a.sky.open && a.show_faces()
+    let .Some(rect) = scene.rect_of(ui.key("root").child("bloodline").child("header").child("faces")) else { assert false; return }
+    assert rect.x>40.0 && rect.x+rect.w<1020.0
+    scene.input_with(mut a,.Key { key: .Char { ch: 'a' },mods: ui.Mods { cmd: true } },draw,update)
+    assert a.sky.open && a.show_faces()
+    scene.input_with(mut a,.Key { key: .Char { ch: 'a' } },draw,update)
+    assert a.sky.open && !a.show_faces() && a.workspace.preferences.graph_avatars
+    let _ = scene.step_with(a,mut sh,ui.OutlineText {},draw)
+    scene.input_with(mut a,.Key { key: .Char { ch: 'h' } },draw,update)
+    assert a.sky.spotlight == .Author && !a.show_faces()
+    let _ = scene.step_with(a,mut sh,ui.OutlineText {},draw)
+    scene.input_with(mut a,.Key { key: .Char { ch: 'h' } },draw,update)
+    assert a.sky.spotlight == .None
+    scene.input_with(mut a,.Key { key: .Escape },draw,update)
+    let _ = scene.step_with(a,mut sh,ui.OutlineText {},draw)
+    scene.input_with(mut a,.Key { key: .Char { ch: 'a' } },draw,update)
+    assert !a.sky.open && !a.show_faces() && a.pending.is_none()
+    a.act(.KeyboardHelp)
+    a.act(.ShortcutSection(2))
+    scene.invalidate()
+    let _ = scene.step_with(a,mut sh,ui.OutlineText {},draw)
+    let reference = dialog_key().child("shortcuts").child("reference")
+    assert scene.rect_of(reference.child("Orbit · Authors").child("key")).is_some()
+    assert scene.rect_of(reference.child("Orbit · Highlight author").child("key")).is_some()
+}

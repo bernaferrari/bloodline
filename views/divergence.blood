@@ -1,0 +1,52 @@
+namespace lizard
+
+// One tip per side, independent of the commit count. Curves only split
+// when a merge base exists, and only extend on sides with unique commits.
+priv fn divergence(mut v: ui.View<Msg>, x: lizard.core.Exchange, width: f32, palette: Palette) {
+    let blue = 0x9bbfffu32
+    let fork = x.ahead > 0 && x.behind > 0
+    let rail = std.num.min(205.0f32,std.num.max(72.0f32,(width-36.0)*0.36))
+    let st = v.style(ui.Style { bg: .Some(color(BG)), border: .Some(color(LINE)), border_w: 1.0, radius: 11.0 })
+    v.row("divergence",ui.Box { h: .Fixed(96.0), align: .Center, gap: 16.0, pad: ui.Insets.xy(14.0,0.0), style: st }) { mut v =>
+        v.canvas_static("fork",ui.Size { w: rail, h: 84.0 }) { mut c =>
+            let end = rail-11.0
+            let start = 11.0f32
+            let center = 42.0f32
+            for upper in [true,false] {
+                let count = if upper { x.behind } else { x.ahead }
+                if count == 0 { continue }
+                let y = if !fork { center } else if upper { 20.0f32 } else { 64.0f32 }
+                let tint = if upper { blue } else { palette.accent }
+                for layer in 0..4u64 {
+                    let weight = match layer { 0 => 12.0f32, 1 => 6.0f32, 2 => 3.0f32, _ => 1.0f32 }
+                    let alpha = match layer { 0 => 0.05f32, 1 => 0.18f32, 2 => 0.79f32, _ => 0.72f32 }
+                    let style = ui.canvas.StrokeStyle { ink: ui.Color.from_rgb(if layer == 3 { 0xffffff } else { tint },alpha), width: weight }
+                    c.cubic_bezier(pt(start,center),pt(rail*0.38,center),pt(rail*0.33,y),pt(rail*0.66,y),style)
+                    c.line(pt(rail*0.66,y),pt(end,y),style)
+                }
+                tip_marker(mut c,end,y,tint,palette.bg)
+            }
+            tip_marker(mut c,start,center,palette.soft,palette.bg)
+        }
+        v.col("counts",ui.Box { gap: 12.0 }) { mut v =>
+            for incoming in [true,false] {
+                let n = if incoming { x.behind } else { x.ahead }
+                let label = if incoming { "incoming" } else { "outgoing" }
+                let ink = if n == 0 { DIM } else if incoming { blue } else { palette.accent }
+                v.row(label,ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                    txt(mut v,"direction","$n $label",13.0,ink)
+                    if width >= 445.0 {
+                        v.space()
+                        mono(mut v,"tip",lizard.core.short(if incoming { x.tip } else { x.head }),11.0,SOFT)
+                    }
+                }
+            }
+        }
+    }
+}
+priv fn tip_marker(mut c: ui.canvas.Ctx, x: f32, y: f32, ink: u32, paper: u32) {
+    dot(mut c,x,y,8.5,paper)
+    c.arc(pt(x,y),6.8,0.0,6.2831853,stroke(ink,1.2))
+    dot(mut c,x,y,4.2,ink)
+    dot(mut c,x-1.1,y-1.4,1.15,0xffffff)
+}

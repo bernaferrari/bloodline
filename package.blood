@@ -1,0 +1,12 @@
+Package {
+    name: "lizard"
+    entry: "lizard.main"
+    toolchain: "0.0.23"
+    ffi: Ffi { symbols: ["blood_mac_register_material"] }
+    deps: [
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+        Dep { name: "ui.tokens", source: .Blood }
+        Dep { name: "ui.desktop", source: .Blood, allow_ffi: true }
+        Dep { name: "image", source: .Blood }
+    ]
+}

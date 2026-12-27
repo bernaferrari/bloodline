@@ -1,0 +1,60 @@
+namespace lizard.git
+
+test "gitflow named starts reject moved bases and reviewed merge retains the topic" {
+    provide { std.sys.Host,Always } {
+        std.r#test.with_temp_dir("flow") { root =>
+            let base = seed(root)?
+            assert flow_config(root)?.feature == "feature/"
+            let _ = run(root,["config","gitflow.prefix.feature","work/"])?
+            let _ = run(root,["config","gitflow.branch.develop","dev"])?
+            let setup = flow_config(root)?
+            assert setup.feature == "work/" && setup.develop == "dev"
+            let _ = run(root,["branch","dev"])?
+            let head = add_step(root,"new-file")?
+            let request = lizard.core.Request { op: .CreateSwitch,reference: "refs/heads/dev",id: base.clone(),value: "work/search" }
+            let stale = plan(root,head,"main",.Run(request.clone()))?
+            let _ = run(root,["branch","-f","dev",head.clone()])?
+            assert (try execute(stale,false)).is_err()
+            assert (try plan(root,head,"main",.Run(request.clone()))).is_err()
+            assert line(root,["branch","--show-current"])? == "main" && resolve_ref(root,"refs/heads/work/search")? == ""
+            let _ = run(root,["branch","-f","dev",base.clone()])?
+            apply_to(root,.Run(request))?
+            assert line(root,["rev-parse","HEAD"])? == base
+            let tip = add_step(root,"search")?
+            act_on(root,.Switch,"dev")?
+            let merge = lizard.core.Request { op: .Merge,reference: "refs/heads/work/search",id: tip.clone(),
+                options: .Merge { no_ff: true,squash: false,no_commit: false } }
+            apply_to(root,.Run(merge))?
+            assert line(root,["show","-s","--format=%P","HEAD"])? == "$base $tip"
+            assert resolve_ref(root,"refs/heads/work/search")? == tip && resolve_ref(root,"refs/heads/main")? == head
+            let _ = run(root,["config","gitflow.prefix.feature","../invalid"])?
+            assert (try flow_config(root)).is_err()
+        }?
+    }
+}
+
+test "maintenance Gitflow settings enforce local branches distinct prefixes and stale configuration" {
+    provide { std.sys.Host,Always } {
+        std.r#test.with_temp_dir("flow-defaults") { root =>
+            let head = seed(root)?
+            let _ = run(root,["branch","dev"])?
+            act_on(root,.Configure(.Production),"main")?
+            let request = lizard.core.Request { op:.Configure(.Development),value:"main" }
+            assert (try plan(root,head,"main",.Run(request.clone()))).is_err()
+            request.value = "missing"
+            assert (try plan(root,head,"main",.Run(request.clone()))).is_err()
+            act_on(root,.Configure(.Development),"dev")?
+            request.op = .Configure(.Prefix(.Feature))
+            request.value = "release/"
+            assert (try plan(root,head,"main",.Run(request.clone()))).is_err()
+            request.value = "work/"
+            let step = plan(root,head,"main",.Run(request.clone()))?
+            assert (try execute(step,true)).is_err()
+            let _ = run(root,["config","gitflow.prefix.feature","new/"])?
+            assert (try execute(step,false)).is_err()
+            apply_to(root,.Run(request))?
+            let config = flow_config(root)?
+            assert config.feature=="work/" && config.main=="main" && config.develop=="dev"
+        }?
+    }
+}

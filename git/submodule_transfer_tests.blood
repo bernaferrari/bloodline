@@ -1,0 +1,97 @@
+namespace lizard.git
+
+// A fixture-only rewrite makes the real Git subprocess use a disposable
+// file:// remote. The shipped adapter cannot select a path or this policy.
+priv fn fixture_module(p: lizard.core.Plan,source: str) needs { std.sys.Env,std.sys.Fs,std.sys.Process,Interest } fails { Problem } {
+    let .Run(r)=p.action else { assert false; return }
+    assert r.op.module_transfer()
+    let cmd=module_command(p.root,p.arguments,true)
+    let .Some(env)=std.mem.replace(mut cmd.env,.None) else { assert false; return }
+    assert env.contains("GIT_ALLOW_PROTOCOL=https") && env.contains("GIT_CONFIG_NOSYSTEM=1")
+    assert cmd.args.contains("http.followRedirects=false") && cmd.args.contains("credential.helper=")
+    let local: Vec<str>=["GIT_ALLOW_PROTOCOL=file"]
+    for entry in env { if !entry.starts_with("GIT_ALLOW_PROTOCOL=") { local.push(entry.clone()) } }
+    cmd.env=.Some(local)
+    let args: Vec<str>=["-c","url.file://$source.insteadOf=https://example.invalid/sensors"]
+    for arg in cmd.args { args.push(arg.clone()) }
+    cmd.args=move args
+    perform_module_command(cmd,true)?
+    verify_module_result(p.root,r)?
+}
+
+test "submodule network review adds clones fetches and previews a separate update against isolated Git" {
+    provide { std.sys.Host,Always } {
+        std.r#test.with_temp_dir("module-transport") { tmp =>
+            let root="$tmp/parent"
+            let source="$tmp/server"
+            let clone="$tmp/clone"
+            for dir in [root.clone(),source.clone(),clone.clone()] { std.sys.Fs.create_dir(dir)? }
+            let base=seed(root)?
+            let pin=seed(source)?
+            let input=lizard.core.ModuleInput { path:"my lib",url:"https://example.invalid/sensors",branch:"main" }
+            let add=lizard.core.Request { op:.AddModule,value:input.path.clone(),module:.Some(input.clone()) }
+            let prepared=plan(root,base,"main",.Run(add))?
+            assert prepared.preview.contains(input.url) && !prepared.command.contains(input.url)
+            assert (try execute(prepared,true)).is_err()
+            fixture_module(prepared,source)?
+            assert gitlink(root,"my lib",true)?==pin
+            let _=run(root,["commit","-qm","submodule"])?
+            let _=seed(clone)?
+            std.sys.write_text("$clone/.gitmodules",std.sys.Fs.read_text("$root/.gitmodules")?)?
+            let _=run(clone,["add",".gitmodules"])?
+            let _=run(clone,["update-index","--add","--cacheinfo","160000,$pin,my lib"])?
+            let _=run(clone,["commit","-qm","submodule"])?
+            let (_,head)=identity(clone)?
+            act_on(clone,.InitModule,"my lib",pin)?
+            let checkout=plan(clone,head,"main",.Run(lizard.core.Request { op:.CloneModule,value:"my lib",id:pin.clone() }))?
+            assert (try execute(checkout,true)).is_err()
+            fixture_module(checkout,source)?
+            let child="$clone/my lib"
+            assert identity(child)?==("",pin.clone())
+            let next=add_step(source,"remote")?
+            let fetch=plan(clone,head,"main",.Run(lizard.core.Request { op:.FetchModule,value:"my lib",id:pin.clone() }))?
+            fixture_module(fetch,source)?
+            let info=inspect_module(clone,"my lib","")?
+            assert info.checkout==pin && info.remote_tip==next && info.topic=="main" && info.indexed==pin
+            let tip=plan(clone,head,"main",.Run(lizard.core.Request { op:.TipModule,value:"my lib",id:next.clone() }))?
+            assert tip.preview.contains(next) && tip.preview.contains("diff --git ")
+            let _=execute(tip,false)?
+            assert identity(child)?==("",next.clone()) && gitlink(clone,"my lib",true)?==pin
+            act_on(clone,.UpdateModule,"my lib",pin)?
+            let remove=plan(clone,head,"main",.Run(lizard.core.Request { op:.RemoveModule,value:"my lib",id:pin.clone() }))?
+            assert (try execute(remove,true)).is_err()
+            std.sys.write_text("$child/extra","keep")?
+            assert (try execute(remove,false)).is_err()
+            assert std.sys.Fs.read_text("$child/extra")?=="keep"
+            std.sys.Fs.remove("$child/extra")?
+            let _=execute(remove,false)?
+            assert gitlink(clone,"my lib",true)?=="" && !std.sys.Fs.exists(child)?
+            assert std.sys.Fs.exists("$clone/.git/modules/my lib/HEAD")?
+        }?
+    }
+}
+
+test "submodule transfer rejects linked destinations local URLs configuration rewrites and reused paths" {
+    provide { std.sys.Host,Always } {
+        std.r#test.with_temp_dir("module-block") { tmp =>
+            let root="$tmp/parent"
+            std.sys.Fs.create_dir(root)?
+            let base=seed(root)?
+            std.sys.Fs.symlink(tmp,"$root/link")?
+            let url="https://example.invalid/sensors"
+            for path in ["a","../outside","link/pkg",".git/modules/foo","/tmp/foo","name\nfile","-f"] {
+                let input=lizard.core.ModuleInput {path:path.clone(),url:url.clone()}
+                assert (try plan(root,base,"main",.Run(lizard.core.Request {op:.AddModule,value:path.clone(),module:.Some(input)}))).is_err()
+            }
+            for bad in ["file:///tmp/foo","ssh://git@host/other","https://token@host/key","https://host/key?secret=value","ext::tool"] {
+                let input=lizard.core.ModuleInput {path:"lib",url:bad.clone()}
+                assert (try plan(root,base,"main",.Run(lizard.core.Request {op:.AddModule,value:"lib",module:.Some(input)}))).is_err()
+            }
+            let input=lizard.core.ModuleInput {path:"lib",url:url.clone()}
+            let p=plan(root,base,"main",.Run(lizard.core.Request {op:.AddModule,value:"lib",module:.Some(input)}))?
+            let _=run(root,["config","url.file:///tmp/other.insteadOf",url.clone()])?
+            assert (try execute(p,false)).is_err()
+            assert !std.sys.Fs.exists("$root/lib")?
+        }?
+    }
+}

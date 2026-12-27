@@ -1,0 +1,59 @@
+namespace lizard
+
+priv fn origin_keys(a: App, mut v: ui.View<Msg>) {
+    let o = a.origins
+    v.key(.Up,ui.Mods {},.Origins(.Move(false)))
+    v.key(.Down,ui.Mods {},.Origins(.Move(true)))
+    if o.cursor<o.visible.len() { v.key(.Enter,ui.Mods {},.Origins(.Open(o.cursor,o.rows[o.visible[o.cursor]].id.clone()))) }
+}
+
+priv fn origin_view(a: App, mut v: ui.View<Msg>, w: f32) {
+    let o = a.origins
+    let n = o.visible.len()
+    v.col("origins",ui.Box { h: .Fixed(121.0),pad: ui.Insets.xy(16.0,12.0),gap: 9.0 }) { mut v =>
+        v.row("head",ui.Box { align: .Center,gap: 7.0 }) { mut v =>
+            headline(mut v,if o.blame { "Line authors" } else { "File history" })
+            v.space()
+            button(mut v,"other",if o.blame { "History" } else { "Blame" },.Inspect(!o.blame),false)
+            quiet(mut v,"back","Back",.Cancel)
+        }
+        mono(mut v,"path",fit(mut v,lizard.core.display(o.path),w-35.0,12.0,ui.FACE_MONO),12.0,ACCENT)
+        input(mut v,"filter",if o.blame { "Filter lines, authors or commits" } else { "Filter revisions, authors or dates" },o.query,BG) { move value => .Origins(.Filter(move value)) }
+    }
+    rule(mut v,"start",false)
+    let h = a.body_height(v.height())-164.0
+    let at = visible(n,o.offset,h,o.height())
+    v.list("revisions",ui.Box { h: .Fill },at) { mut v =>
+        for pos in at.first..at.end {
+            let i = o.visible[pos]
+            let row = o.rows[i]
+            let adjacent = pos>0 && o.visible[pos-1]+1==i && o.rows[i-1].id == row.id
+            v.row_ix(pos,ui.Box { h: .Fixed(o.height()),gap: 9.0,pad: ui.Insets.xy(15.0,0.0),align: .Center,style: clickable(mut v,pos==o.cursor,6.0) }) { mut v =>
+                v.on_click(.Origins(.Open(pos,row.id.clone())))
+                if o.blame { mono(mut v,"line","${row.line}",11.0,DIM) }
+                v.col("text",ui.Box { w: .Fill,gap: 3.0 }) { mut v =>
+                    if !o.blame || !adjacent || pos == at.first || pos == o.cursor {
+                        v.row("meta",ui.Box { align: .Center,gap: 8.0 }) { mut v =>
+                            mono(mut v,"id",lizard.core.short(row.id),11.5,ACCENT)
+                            txt(mut v,"by",fit(mut v,row.author,w-245.0,11.5,ui.FACE_MEDIUM),11.5,SOFT)
+                            v.space()
+                            txt(mut v,"date",if o.blame { "Line ${row.original}" } else { row.date.clone() },11.5,DIM)
+                        }
+                    }
+                    if o.blame { mono(mut v,"code",fit(mut v,row.code,w-112.0,12.0,ui.FACE_MONO),12.0,INK) }
+                    else { txt(mut v,"summary",fit(mut v,row.subject,w-60.0,13.0,ui.FACE_MEDIUM),13.0,INK) }
+                }
+                chevron(mut v,"open",false)
+            }
+            v.describe(if pos==o.cursor { ui.SELECTED } else { 0u8 },"Open ${row.subject} by ${row.author} · ${lizard.core.short(row.id)}")
+        }
+    }
+    wheel(mut v,.Origins,o.offset,n.to_f32()*o.height()-h)
+    rule(mut v,"end",false)
+    v.row("status",ui.Box { h: .Fixed(41.0),pad: ui.Insets.xy(16.0,0.0),align: .Center }) { mut v =>
+        txt(mut v,"count",if a.busy { "Loading…" } else if n==0 { "No matching rows" } else { "$n of ${o.rows.len()} loaded" },12.0,SOFT)
+        v.space()
+        if o.more && !a.busy { button(mut v,"more",if o.blame { "More lines" } else { "Older revisions" },.Origins(.More),false) }
+        else if n>0 { txt(mut v,"help","↵  Open commit",12.0,DIM) }
+    }
+}

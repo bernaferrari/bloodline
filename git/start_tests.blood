@@ -1,0 +1,73 @@
+namespace lizard.git
+
+test "new directories only, clone isolation, empty repository, read-only refusal" {
+    provide { std.sys.Host, Always } {
+        std.r#test.with_temp_dir("start") { dir =>
+            let dest = "$dir/new"
+            assert (try create(dest, "", true)).is_err()
+            assert (try create(dest, "https://user:password@example.invalid/checkout", false)).is_err()
+            create(dest, "", false)?
+            assert load(dest, "", 2)?.head == ""
+            assert (try create(dest, "", false)).is_err()
+            let id = seed(dest)?
+            create("$dir/copy", dest, false)?
+            assert load("$dir/copy", "", 2)?.head == id
+        }?
+    }
+}
+
+priv layer StopClone(polls: std.sync.Atomic<u64>): Interest {
+    fn current() -> bool { true }
+    fn transport() -> bool { polls.fetch_add(1,.Relaxed) < 2 }
+}
+
+priv fn cancelled_clone(polls: std.sync.Atomic<u64>, parent: str, source: str, dest: str) needs { std.sys.Env, std.sys.Process } {
+    provide { StopClone(polls) } {
+        // Wait for the first 75 ms output timeout of an actual clone.
+        let args: Vec<str> = ["clone","--template=","--no-local","--upload-pack=sleep 5 && git-upload-pack","--",source.clone(),dest.clone()]
+        let start = std.perf.now_ns()
+        let .Err(err) = (try run(parent,args)) else { assert false; return }
+        assert err.message.contains("Transport stopped") && polls.load(.Acquire) >= 3
+        assert std.perf.now_ns()-start < 4000000000
+    }
+}
+
+test "a stalled clone is cancellable and leaves the source intact" {
+    provide { std.sys.Host, Always } {
+        std.r#test.with_temp_dir("clone-cancel") { dir =>
+            let root = "$dir/main"
+            std.sys.Fs.create_dir(root)?
+            let head = seed(root)?
+            let polls = std.sync.Atomic.new(0u64)
+            cancelled_clone(polls,dir,root,"$dir/copy")
+            assert line(root,["rev-parse","HEAD"])? == head
+            assert (try load("$dir/missing","",5)).is_err()
+            std.sys.Fs.symlink(root,"$dir/alias")?
+            assert load("$dir/alias","",5)?.root == root
+            assert (try create("$dir/alias/new","",false)).is_err()
+        }?
+    }
+}
+
+test "subprocess deadline aborts a stalled clone with no path in the diagnostic" {
+    provide { std.sys.Host, Always } {
+        std.r#test.with_temp_dir("git-timeout") { dir =>
+            let _ = seed(dir)?
+            let cmd = command(dir,["clone","--no-local","--upload-pack=sleep 5 && git-upload-pack","--",dir.clone(),"$dir/other"],.None)
+            cmd.timeout_ns = 90000000
+            let .Err(e) = (try collect(cmd,"Git clone","",true,false,false)) else { assert false; return }
+            assert e.message == "Git clone timed out."
+        }?
+    }
+}
+
+test "a blocked repository discovery identifies the command without exposing the path" {
+    provide { std.sys.Host } {
+        let cmd = command("/private/fixture",["rev-parse","--show-toplevel"],.None)
+        let other = command("/private/fixture",["rev-parse","--revs-only","HEAD"],.None)
+        assert other.timeout_ns==15_000_000_000
+        if std.os.target_os()==1 { assert cmd.timeout_ns==45_000_000_000 }
+        let error = deadline_problem(cmd,"Git rev-parse --show-toplevel")
+        assert error.message.contains("--show-toplevel") && !error.message.contains("fixture")
+    }
+}

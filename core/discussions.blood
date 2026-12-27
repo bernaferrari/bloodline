@@ -1,0 +1,120 @@
+namespace lizard.core
+
+@derive(Eq) pub struct ReviewPost {
+    id: u64, thread: str, author: str, body: str, path: str = "", line: u64 = 0
+    page: u64 = 1, token: str = "", general: bool = false
+    replyable: bool = false, resolvable: bool = false, resolved: bool = false, nested: bool = false
+}
+pub struct Discussion {
+    project: str, root: str, review: PullRequest, posts: Vec<ReviewPost> = []
+    cursor: DiscussionCursor = DiscussionCursor {}, next: Option<DiscussionCursor> = .None
+    offset: u64 = 0, limited: bool = false, stale: bool = false
+}
+
+pub fn Destination.discussion_url(d: Destination,n: u64) -> str {
+    match d.host {
+        "github.com" => d.api("/$n/comments?per_page=100")
+        "gitlab.com" => d.api("/$n/discussions?per_page=100")
+        "bitbucket.org" => d.api("/$n/comments?pagelen=100")
+        "dev.azure.com" => d.api("/$n/threads")
+        _ => ""
+    }
+}
+
+pub fn Publication.thread_payload(p: Publication,d: Destination) -> str {
+    let .Some(item) = p.thread else { return "" }
+    if item.id==0 || p.number==0 || p.include_notes || p.verdict!=.Comment || item.thread=="" || item.thread.len()>128 { return "" }
+    for c in item.thread.chars() {
+        if !(c>='0' && c<='9') && !(d.host=="gitlab.com" && c>='a' && c<='f') { return "" }
+    }
+    if p.toggle {
+        if !item.resolvable || p.body!="" { return "" }
+        if d.host=="gitlab.com" { return if item.resolved { "{\"resolved\":false}" } else { "{\"resolved\":true}" } }
+        if d.host=="dev.azure.com" { return if item.resolved { "{\"status\":\"active\"}" } else { "{\"status\":\"fixed\"}" } }
+        return ""
+    }
+    if !item.replyable || p.body.trim()=="" { return "" }
+    let body=std.json.encode(p.body.trim())
+    if d.host=="dev.azure.com" { return "{\"content\":$body,\"parentCommentId\":${item.id},\"commentType\":1}" }
+    if d.host=="bitbucket.org" { return "{\"content\":{\"raw\":$body},\"parent\":{\"id\":${item.id}}}" }
+    "{\"body\":$body}"
+}
+
+priv fn gitlab_posts(doc: std.json.Cursor,mut out: Vec<ReviewPost>) fails { std.json.Bad } {
+    let thread = doc.field("id")?.as_str()?
+    let can_reply = !doc.bool_or("individual_note",false)?
+    let notes = doc.field("notes")?
+    let nested = false
+    while notes.next_elem()? is .Some(note) {
+        if note.bool_or("system",false)? { continue }
+        let post = ReviewPost { id:note.field("id")?.as_u64()?,thread:thread.clone(),nested,replyable:can_reply,
+            author:note.field("author")?.str_or("username","Unknown")?,body:note.field("body")?.as_str()? }
+        post.resolvable = !nested && note.bool_or("resolvable",false)?
+        if post.resolvable { post.resolved = note.bool_or("resolved",false)? }
+        if note.get_field("position")? is .Some(pos) && pos.kind()?!=.Null {
+            post.path = pos.str_or("new_path","")?
+            post.line = pos.u64_or("new_line",0) ?? 0
+            if post.line==0 { post.line = pos.u64_or("old_line",0) ?? 0 }
+        }
+        out.push(move post)
+        nested = true
+        if out.len()>DISCUSSION_MAX { return }
+    }
+}
+
+priv fn azure_posts(doc: std.json.Cursor,mut out: Vec<ReviewPost>) fails { std.json.Bad } {
+    let id = doc.field("id")?.as_u64()?
+    let state = std.text.lower(doc.str_or("status","") ?? "")
+    let notes = doc.field("comments")?
+    let nested=false
+    while notes.next_elem()? is .Some(note) {
+        if note.bool_or("isDeleted",false)? || note.str_or("commentType","text")?!="text" { continue }
+        let post = ReviewPost { id:note.field("id")?.as_u64()?,thread:"$id",nested,replyable:true,
+            author:note.field("author")?.str_or("displayName","Unknown")?,body:note.field("content")?.as_str()?,
+            resolvable:!nested && (state=="fixed" || state=="active"),resolved:state=="fixed" }
+        if doc.get_field("threadContext")? is .Some(pos) && pos.kind()?!=.Null {
+            post.path = pos.str_or("filePath","")?
+            for key in ["rightFileStart","leftFileStart"] {
+                if pos.get_field(key)? is .Some(point) && point.kind()?!=.Null { post.line = point.u64_or("line",0)?; break }
+            }
+        }
+        out.push(move post)
+        nested = true
+        if out.len()>DISCUSSION_MAX { return }
+    }
+}
+
+pub fn read_posts(raw: str,host: str,general: bool) -> DiscussionBatch fails { std.json.Bad } {
+    let doc = std.json.Cursor.new(raw)
+    let list = match host { "bitbucket.org" => doc.field("values")?, "dev.azure.com" => doc.field("value")?, _ => doc }
+    let out: Vec<ReviewPost>=[]
+    let records=0u64
+    while list.next_elem()? is .Some(item) {
+        if out.len()>DISCUSSION_MAX { break }
+        records+=1
+        if host=="gitlab.com" { gitlab_posts(item,mut out)?; continue }
+        if host=="dev.azure.com" { azure_posts(item,mut out)?; continue }
+        let id=item.field("id")?.as_u64()?
+        if id==0 { continue }
+        if host=="bitbucket.org" {
+            if item.bool_or("deleted",false)? { continue }
+            let post=ReviewPost { id,thread:"$id",replyable:true,author:item.field("user")?.str_or("display_name","Unknown")?,
+                body:item.field("content")?.str_or("raw","")? }
+            if item.get_field("inline")? is .Some(pos) && pos.kind()?!=.Null {
+                post.path=pos.str_or("path","")?
+                post.line=pos.u64_or("to",0) ?? 0
+                if post.line==0 { post.line=pos.u64_or("from",0) ?? 0 }
+            }
+            if item.get_field("parent")? is .Some(parent) && parent.kind()?!=.Null { post.nested=true }
+            out.push(move post)
+        } else {
+            let parent=item.u64_or("in_reply_to_id",0) ?? 0
+            let root=if parent==0 { id } else { parent }
+            let post=ReviewPost { id,thread:"$root",general,nested:parent!=0,replyable:!general,author:item.field("user")?.str_or("login","Unknown")?,
+                body:item.field("body")?.as_str()?,path:item.str_or("path","")?,line:item.u64_or("line",0) ?? 0 }
+            out.push(move post)
+        }
+    }
+    let next=if host=="bitbucket.org" { doc.opt_str("next")? ?? "" } else { "" }
+    DiscussionBatch {posts:move out,records,next}
+}

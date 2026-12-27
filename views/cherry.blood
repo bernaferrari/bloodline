@@ -1,0 +1,175 @@
+namespace lizard
+
+priv fn cherry_choice(mut v: ui.View<Msg>, width: f32, chosen: bool, stage: bool, p: Palette) {
+    let name = if stage { "Stage only" } else { "Create commit" }
+    let help = if stage { "Leave the changes in the index for review." } else { "Copy the change, author and message." }
+    let st = v.style(ui.Style { radius: 10.0,
+        bg: .Some(color(if chosen { SELECTED } else { PANEL })),
+        hover_bg: .Some(color(if chosen { SELECTED_HOVER } else { HOVER })),
+        border: .Some(color(if chosen { ACCENT } else { LINE })),border_w: 1.0 })
+    v.row(if stage { "index" } else { "commit" },ui.Box { h: .Fixed(76.0),gap: 13.0,align: .Center,pad: ui.Insets.xy(14.0,0.0),style: st }) { mut v =>
+        v.on_click(.Cherry(stage))
+        v.canvas_static("destination",ui.Size { w: 68.0,h: 46.0 }) { mut c =>
+            c.line(pt(7.0,33.0),pt(59.0,33.0),stroke(p.accent,2.0))
+            dot(mut c,7.0,33.0,4.0,p.dim)
+            dot(mut c,31.0,33.0,4.5,p.accent)
+            c.cubic_bezier(pt(31.0,10.0),pt(51.0,10.0),pt(59.0,12.0),pt(59.0,33.0),stroke(GREEN,1.6))
+            dot(mut c,31.0,10.0,5.0,GREEN)
+            dot(mut c,59.0,33.0,7.5,if stage { p.panel } else { GREEN })
+            if stage {
+                for i in 0..6u64 {
+                    let angle = i.to_f32()*1.047198
+                    c.arc(pt(59.0,33.0),6.0,angle,angle+0.59,stroke(GREEN,1.9))
+                }
+            } else { dot(mut c,59.0,33.0,3.4,p.panel) }
+        }
+        v.col("copy",ui.Box { w: .Fill,gap: 5.0 }) { mut v =>
+            v.text("title",name,font(mut v,14.0,INK,ui.FACE_SEMIBOLD))
+            txt(mut v,"help",fit(mut v,help,width-147.0,12.5,ui.FACE_MEDIUM),12.5,SOFT)
+        }
+        v.canvas_static("check",ui.Size { w: 18.0,h: 18.0 }) { mut c =>
+            c.arc(pt(9.0,9.0),7.5,0.0,6.283185,stroke(if chosen { p.accent } else { p.dim },1.5))
+            if chosen { dot(mut c,9.0,9.0,4.2,p.accent) }
+        }
+    }
+    v.describe(if chosen { ui.SELECTED } else { 0u8 },name)
+}
+
+// Mainline is a baseline, not the parent to copy. Keep the other parent
+// visible to compare both histories, including in a narrow inspector.
+priv fn mainline_picker(a: App, mut v: ui.View<Msg>, width: f32) {
+    let parents = a.repo.commits[a.rows[a.selected]].parents
+    let n = parents.len()
+    let active = a.cherry_parent
+    let start = std.num.min(active.saturating_sub(1),n-2)
+    let card = (width-8.0)*0.5
+    v.col("mainline",ui.Box { gap: 8.0 }) { mut v =>
+        v.row("heading",ui.Box { align: .Center,gap: 7.0 }) { mut v =>
+            txt(mut v,"title","Mainline",13.0,INK)
+            txt(mut v,"hint","Copy changes since this parent.",12.0,DIM)
+            v.space()
+            if n>2 {
+                quiet(mut v,"prev","←",.CherryParent(if active<=1 { n } else { active-1 }))
+                quiet(mut v,"next","→",.CherryParent(if active>=n { 1 } else { active+1 }))
+            } else { txt(mut v,"keys","←   →",12.0,DIM) }
+        }
+        v.row("parents",ui.Box { gap: 8.0 }) { mut v =>
+            for i in start..start+2 {
+                let id = parents[i]
+                let selected = active == i+1
+                let key = "parent$i"
+                let label = "Parent ${i+1}"
+                let title = "Outside loaded history"
+                for c in a.repo.commits { if c.id == id { title = c.subject.clone(); break } }
+                let st = v.style(ui.Style { radius: 9.0,
+                    bg: .Some(color(if selected { SELECTED } else { PANEL })),
+                    hover_bg: .Some(color(if selected { SELECTED_HOVER } else { HOVER })),
+                    border: .Some(color(if selected { ACCENT } else { LINE })),border_w: 1.0 })
+                v.col(key,ui.Box { w: .Fixed(card),gap: 5.0,pad: ui.Insets.xy(11.0,9.0),style: st }) { mut v =>
+                    v.on_click(.CherryParent(i+1))
+                    v.row("meta",ui.Box { align: .Center,gap: 6.0 }) { mut v =>
+                        txt(mut v,"name",label,12.5,if selected { ACCENT } else { INK })
+                        v.space()
+                        mono(mut v,"id",lizard.core.short(id),11.0,SOFT)
+                    }
+                    txt(mut v,"subject",fit(mut v,title,card-24.0,12.0,ui.FACE_MEDIUM),12.0,SOFT)
+                }
+                v.describe(if selected { ui.SELECTED } else { 0u8 },"$label  ${lizard.core.short(id)}  $title")
+            }
+        }
+    }
+}
+
+priv fn cherry(a: App, mut v: ui.View<Msg>, w: f32) {
+    let width = w-40.0
+    let problem = a.cherry_problem()
+    let target = a.pick_destination()
+    let switching = target.name != a.repo.branch
+    v.col("cherry",ui.Box { h: .Fill,gap: if v.height()<700.0 { 11.0 } else { 16.0 },pad: ui.Insets.all(20.0) }) { mut v =>
+        v.row("heading",ui.Box { align: .Center,gap: 10.0 }) { mut v =>
+            headline(mut v,"Cherry-pick")
+            v.space()
+            if a.oid() != "" && a.parent_count()<2 {
+                button(mut v,"batch",if a.picks.is_empty() { "Add commits" } else { "Single pick" },.CherryBatch,false)
+            }
+            quiet(mut v,"cancel","Cancel",.Cancel)
+        }
+        if a.oid() != "" && a.picks.is_empty() {
+            let commit = a.repo.commits[a.rows[a.selected]]
+            v.col("source",ui.Box { gap: 9.0,pad: ui.Insets.all(14.0),style: v.style(ui.Style { radius: 10.0,bg: .Some(color(PANEL)) }) }) { mut v =>
+                v.row("meta",ui.Box { align: .Center,gap: 12.0 }) { mut v =>
+                    mono(mut v,"hash",lizard.core.short(commit.id),12.0,ACCENT)
+                    txt(mut v,"by",fit(mut v,commit.author,width-235.0,12.0,ui.FACE_MEDIUM),12.0,SOFT)
+                    v.space()
+                    mono(mut v,"date",commit.date,11.5,DIM)
+                }
+                v.text("subject",fit(mut v,commit.subject,width-30.0,14.5,ui.FACE_SEMIBOLD),font(mut v,14.5,INK,ui.FACE_SEMIBOLD))
+            }
+        }
+        v.row("target",ui.Box { align: .Center,gap: 8.0 }) { mut v =>
+            txt(mut v,"label","Apply to",13.0,SOFT)
+            branch_trigger(mut v,"branch",target.name,ACCENT,width-280.0)
+            mono(mut v,"tip",lizard.core.short(target.id),11.0,DIM)
+            v.space()
+            button(mut v,"prev","↑",.CherryCycle(false),false)
+            v.describe(0,"Previous local branch, Shift Up")
+            button(mut v,"next","↓",.CherryCycle(true),false)
+            v.describe(0,"Next local branch, Shift Down")
+        }
+        if a.cherry_blocker() != "" {
+            v.text_box("blocked",problem,.Fixed(width),.Hug,font(mut v,13.0,GOLD,ui.FACE_MEDIUM))
+            return
+        }
+        if !a.picks.is_empty() { pick_queue(a,mut v,width,problem,switching); return }
+        if a.parent_count()>1 { mainline_picker(a,mut v,width) }
+        v.col("modes",ui.Box { gap: 8.0 }) { mut v =>
+            cherry_choice(mut v,width,!a.cherry_staged,false,colors(a))
+            cherry_choice(mut v,width,a.cherry_staged,true,colors(a))
+        }
+        rule(mut v,"sep",false)
+        v.row("review",ui.Box { align: .Center,gap: 8.0 }) { mut v =>
+            if problem != "" { txt(mut v,"hint",problem,12.0,GOLD) }
+            else {
+                txt(mut v,"hint",if switching { "Switch first, then review the pick." } else { "The original commit stays in place." },12.0,DIM)
+                v.space()
+                button(mut v,"preview",if switching { "Review switch  ↵" } else { "Preview changes  ↵" },.Prepare,true)
+            }
+        }
+    }
+}
+
+priv fn pick_queue(a: App, mut v: ui.View<Msg>, width: f32, problem: str, switching: bool) {
+    let count = a.picks.len()
+    v.row("order",ui.Box { align: .Center,gap: 8.0 }) { mut v =>
+        badge(mut v,"count","$count / 20",ACCENT)
+        txt(mut v,"name",if a.custom_picks { "Custom order" } else { "Oldest first" },13.0,INK)
+        v.space()
+        txt(mut v,"mode","One commit per pick",12.0,SOFT)
+    }
+    v.text_box("instructions","Click commits in History to add or remove them. Pick merges separately.",.Fixed(width),.Hug,font(mut v,12.5,SOFT,ui.FACE_MEDIUM))
+    v.scroll("queue",ui.Box { h: .Fill,gap: 6.0 }) { mut v =>
+        for i in 0..count {
+            let step = a.picks[i]
+            let pinned = step.id == a.oid()
+            v.row_ix(i,ui.Box { gap: 8.0,align: .Center,pad: ui.Insets.xy(10.0,8.0),style: v.style(ui.Style { bg: .Some(color(PANEL)),radius: 9.0 }) }) { mut v =>
+                mono(mut v,"n","${i+1}",12.0,DIM)
+                v.col("source",ui.Box { gap: 5.0,w: .Fill }) { mut v =>
+                    txt(mut v,"subject",fit(mut v,step.subject,width-195.0,13.0,ui.FACE_MEDIUM),13.0,INK)
+                    mono(mut v,"oid",lizard.core.short(step.id),11.5,ACCENT)
+                }
+                if i>0 { quiet(mut v,"up","↑",.CherryMove(i,false)); v.describe(0,"Move pick ${i+1} earlier") }
+                if i+1<count { quiet(mut v,"down","↓",.CherryMove(i,true)); v.describe(0,"Move pick ${i+1} later") }
+                if !pinned { quiet(mut v,"remove","×",.CherryRemove(i)); v.describe(0,"Remove pick ${i+1}") }
+            }
+        }
+    }
+    rule(mut v,"sep",false)
+    v.row("review",ui.Box { gap: 8.0,align: .Center }) { mut v =>
+        if problem != "" { txt(mut v,"problem",problem,12.5,GOLD) }
+        else {
+            txt(mut v,"tip",if switching { "Review the switch first." } else { "Preview the combined patch." },12.0,DIM)
+            v.space()
+            button(mut v,"preview",if switching { "Review switch  ↵" } else { "Preview $count picks  ↵" },.Prepare,true)
+        }
+    }
+}

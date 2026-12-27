@@ -1,0 +1,131 @@
+namespace lizard.core
+
+// Who commits, when, and how much. Everything is counted from one log.
+@derive(Copy, Eq) pub enum Period { Week, Month, Quarter, Year, All }
+pub fn Period.since(s: Period) -> str {
+    match s { .Week => "7.days.ago", .Month => "30.days.ago", .Quarter => "90.days.ago", .Year => "1.year.ago", .All => "" }
+}
+pub fn Period.label(s: Period) -> str {
+    match s { .Week => "7 days", .Month => "30 days", .Quarter => "90 days", .Year => "1 year", .All => "All time" }
+}
+pub struct Person { name: str, email: str, commits: u64 = 0, added: u64 = 0, removed: u64 = 0 }
+pub struct Busy { path: str, touches: u64 = 0, added: u64 = 0, removed: u64 = 0 }
+// A bar covers one day, one week or one month, whichever keeps them readable.
+pub struct Bar { date: str, until: str, commits: u64 = 0 }
+@derive(Copy, Eq) pub enum Pace { Unknown, Same, Up(u64), Down(u64) }
+pub struct Insights {
+    commits: u64 = 0, days: u64 = 0, merges: u64 = 0, reverts: u64 = 0, added: u64 = 0, removed: u64 = 0
+    top_day: str = "", top_count: u64 = 0, pace: Pace = .Unknown
+    people: Vec<Person> = [], files: Vec<Busy> = [], bars: Vec<Bar> = [], step: u64 = 1, peak: u64 = 0
+    // The log was longer than what was read. The oldest part is missing.
+    cut: bool = false
+}
+@derive(Copy) priv struct Dated { day: i64, commits: u64 }
+
+pub fn insights(raw: str, cut: bool) -> Insights {
+    let out = Insights { cut }
+    let who: Map<str,u64> = Map.new()
+    let where_at: Map<str,u64> = Map.new()
+    let when: Map<i64,u64> = Map.new()
+    let files: Vec<Busy> = []
+    let days: Vec<Dated> = []
+    for record in raw.split("\x1e") {
+        let lines = record.lines()
+        if lines.is_empty() { continue }
+        let f = lines[0].split("\x00")
+        if f.len() < 5 { continue }
+        out.commits += 1
+        if f[4].trim().contains(" ") { out.merges += 1 }
+        let subject = std.text.lower(f[3])
+        if subject.starts_with("revert") || subject.contains("rollback") { out.reverts += 1 }
+        let key = std.text.lower(f[1])
+        let person = who.lookup(key) ?? out.people.len()
+        if person == out.people.len() { out.people.push(Person { name: f[0].clone(),email: f[1].clone() }); who.insert(key,person) }
+        out.people[person].commits += 1
+        if (try std.time.parse_date(f[2])) is .Ok(d) {
+            let n = std.time.days_from_civil(d)
+            let at = when.lookup(n) ?? days.len()
+            if at == days.len() { days.push(Dated { day: n,commits: 0 }); when.insert(n,at) }
+            days[at].commits += 1
+        }
+        for i in 1..lines.len() {
+            let p = lines[i].split("\t")
+            if p.len() < 3 || p[2] == "" { continue }
+            let plus = std.num.parse_u64(p[0]) ?? 0
+            let minus = std.num.parse_u64(p[1]) ?? 0
+            out.added += plus
+            out.removed += minus
+            out.people[person].added += plus
+            out.people[person].removed += minus
+            let at = where_at.lookup(p[2]) ?? files.len()
+            if at == files.len() { files.push(Busy { path: p[2].clone() }); where_at.insert(p[2].clone(),at) }
+            files[at].touches += 1
+            files[at].added += plus
+            files[at].removed += minus
+        }
+    }
+    out.people.sort_by(|a,b| before(a.commits > b.commits || (a.commits == b.commits && a.name < b.name)))
+    files.sort_by(|a,b| before(a.touches > b.touches || (a.touches == b.touches && (a.added > b.added || (a.added == b.added && a.path < b.path)))))
+    while files.len() > 12 { let _ = files.pop() ?? break }
+    out.files = move files
+    days.sort_by(|a,b| before(a.day < b.day))
+    out.days = days.len()
+    for d in days { if d.commits > out.top_count { out.top_count = d.commits; out.top_day = std.time.format_date(std.time.civil_from_days(d.day)) } }
+    out.pace = pace(days)
+    out.fill(days)
+    out
+}
+
+priv fn before(first: bool) -> std.Ordering { if first { .Less } else { .Greater } }
+
+// Equal halves of the calendar between the first and last commit, with quiet
+// days counted, so a slow month is not hidden by a busy day.
+priv fn pace(days: Vec<Dated>) -> Pace {
+    if days.is_empty() { return .Unknown }
+    let last = days[days.len()-1].day
+    let half = (last-days[0].day+1)/2
+    if half < 1 { return .Unknown }
+    let now: u64 = 0
+    let then: u64 = 0
+    for d in days {
+        if d.day > last-half { now += d.commits } else if d.day > last-half-half { then += d.commits }
+    }
+    if then == 0 { return .Unknown }
+    let change = (std.num.max(now,then)-std.num.min(now,then)).to_f64()*100.0/then.to_f64()
+    let pct = (change+0.5).to_u64()
+    if pct == 0 { .Same } else if now > then { .Up(pct) } else { .Down(pct) }
+}
+
+priv fn Insights.fill(mut s: Insights, days: Vec<Dated>) {
+    if days.is_empty() { return }
+    let first = days[0].day
+    let last = days[days.len()-1].day
+    let length = (last-first+1).to_u64()
+    s.step = if length <= 62 { 1 } else if length <= 434 { 7 } else { std.num.max(30u64,(length+61)/62) }
+    let count = (length+s.step-1)/s.step
+    for i in 0..count {
+        // Bars end on the newest day, so the last one is always complete.
+        let end = last-((count-1-i)*s.step).to_i64()
+        let start = std.num.max(first,end-s.step.to_i64()+1)
+        s.bars.push(Bar { date: std.time.format_date(std.time.civil_from_days(start)),until: std.time.format_date(std.time.civil_from_days(end)) })
+    }
+    for d in days {
+        let at = count-1-((last-d.day).to_u64()/s.step)
+        s.bars[at].commits += d.commits
+        s.peak = std.num.max(s.peak,s.bars[at].commits)
+    }
+}
+
+test "insights count people, files, merges and pace, and fill quiet days" {
+    let raw = "\x1eAna\x00ana@x\x002026-01-10\x00Revert plan\x00a b\n\n\x1eAna\x00ANA@x\x002026-01-10\x00Work\x00a\n\n3\t1\tsrc/a.ts\n-\t-\tlogo.png\n\x1eJo\x00jo@x\x002026-01-07\x00Start\x00\n\n5\t0\tsrc/a.ts\n"
+    let s = insights(raw,false)
+    assert s.commits == 3 && s.merges == 1 && s.reverts == 1 && s.added == 8 && s.removed == 1 && s.days == 2
+    assert s.people.len() == 2 && s.people[0].name == "Ana" && s.people[0].commits == 2 && s.people[1].added == 5
+    assert s.files[0].path == "src/a.ts" && s.files[0].touches == 2 && s.files[1].path == "logo.png"
+    assert s.bars.len() == 4 && s.bars[1].commits == 0 && s.bars[3].commits == 2 && s.peak == 2 && s.top_day == "2026-01-10"
+    assert s.pace == .Up(100)
+    assert insights("",false).pace == .Unknown && insights("",false).bars.is_empty()
+    let long = "\x1eA\x00a\x002020-01-01\x00x\x00\n\x1eA\x00a\x002026-01-01\x00y\x00\n"
+    let wide = insights(long,true)
+    assert wide.bars.len() <= 62 && wide.cut && wide.bars[wide.bars.len()-1].until == "2026-01-01" && wide.bars[0].date == "2020-01-01" && wide.bars[0].commits == 1
+}

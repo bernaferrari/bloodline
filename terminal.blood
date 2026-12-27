@@ -1,0 +1,104 @@
+namespace lizard
+
+@derive(Eq) pub enum TerminalAction { Toggle, Tall, Restart, End, Text(str), Press { press: lizard.core.Press, ctrl: bool, alt: bool, shift: bool }, Copy, Paste, Wheel(i64), Mark(lizard.core.Spot,bool), Release }
+pub struct TerminalPanel {
+    open: bool = false, tall: bool = false, live: bool = false, starting: bool = false
+    run: u64 = 0, root: str = "", problem: str = ""
+    screen: lizard.core.Screen = lizard.core.screen(80,24)
+    // Lines scrolled up from the newest one.
+    back: u64 = 0
+    mark: Option<(lizard.core.Spot,lizard.core.Spot)> = .None, dragging: bool = false
+    asks: Vec<lizard.core.ShellAsk> = [], pasting: bool = false
+}
+pub const TERMINAL_HEAD: f32 = 34.0
+pub const TERMINAL_LINE: f32 = 16.0
+
+pub fn App.terminal_height(a: App, h: f32) -> f32 {
+    if !a.terminal.open || a.repo.root == "" || a.home { return 0.0 }
+    if a.terminal.tall { std.num.max(240.0f32,h-330.0) } else { std.num.clamp(h*0.32,190.0f32,300.0f32) }
+}
+
+pub fn App.terminal_action(mut a: App, move action: TerminalAction) {
+    if a.read_only || a.repo.root == "" || a.home { return }
+    match move action {
+        .Toggle => {
+            a.terminal.open = !a.terminal.open
+            if a.terminal.open && !a.terminal.live { a.start_shell() }
+        }
+        .Tall => a.terminal.tall = !a.terminal.tall
+        .Restart => a.start_shell()
+        .End => {
+            if a.terminal.live { a.terminal.asks.push(.Stop) }
+            let run = a.terminal.run+1
+            a.terminal = TerminalPanel { run,asks: std.mem.take(mut a.terminal.asks) }
+        }
+        .Text(text) => a.type_shell(move text)
+        .Press { press,ctrl,alt,shift } => {
+            if !a.terminal.live && press == .Enter && !a.terminal.starting { a.start_shell(); return }
+            a.type_shell(a.terminal.screen.key(press,ctrl,alt,shift))
+        }
+        .Copy => if a.terminal.mark is .Some((from,to)) { a.copy = a.terminal.screen.between(from,to) }
+        .Paste => a.terminal.pasting = a.terminal.live
+        .Wheel(lines) => {
+            let limit = a.terminal.screen.history.len().to_i64()
+            a.terminal.back = std.num.clamp(a.terminal.back.to_i64()-lines,0i64,limit).to_u64()
+        }
+        .Mark(spot,fresh) => {
+            if fresh { a.terminal.mark = .Some((spot,spot)); a.terminal.dragging = true }
+            else if a.terminal.dragging && a.terminal.mark is .Some((from,_)) { a.terminal.mark = .Some((from,spot)) }
+        }
+        .Release => {
+            a.terminal.dragging = false
+            // A plain click only clears the selection.
+            if a.terminal.mark is .Some((from,to)) && from == to { a.terminal.mark = .None }
+        }
+    }
+}
+
+priv fn App.start_shell(mut a: App) {
+    a.terminal.run += 1
+    a.terminal.root = a.repo.root.clone()
+    a.terminal.starting = true
+    a.terminal.live = false
+    a.terminal.problem = ""
+    a.terminal.back = 0
+    a.terminal.mark = .None
+    a.terminal.screen = lizard.core.screen(a.terminal.screen.cols,a.terminal.screen.rows)
+}
+pub fn App.type_shell(mut a: App, move text: str) {
+    if !a.terminal.live || text == "" { return }
+    a.terminal.back = 0
+    a.terminal.mark = .None
+    a.terminal.asks.push(.Bytes(move text))
+}
+// The window measures the grid after it is drawn. The shell starts once its
+// size is known, and hears about every later change.
+pub fn App.fit_terminal(mut a: App, w: f32, h: f32, cell: f32) -> bool {
+    if !a.terminal.open || cell < 3.0 || w < cell*20.0 || h < TERMINAL_LINE*2.0 { return false }
+    let cols = std.num.min((w/cell).to_u64(),400u64)
+    let rows = std.num.min((h/TERMINAL_LINE).to_u64(),200u64)
+    let changed = cols != a.terminal.screen.cols || rows != a.terminal.screen.rows
+    if changed { a.terminal.screen.resize(cols,rows) }
+    if a.terminal.starting {
+        a.terminal.starting = false
+        a.terminal.live = true
+        a.terminal.asks.push(.Start { run: a.terminal.run,root: a.terminal.root.clone(),cols,rows })
+        return true
+    }
+    if changed && a.terminal.live { a.terminal.asks.push(.Resize { cols,rows }) }
+    changed
+}
+pub fn App.shell_news(mut a: App, move news: lizard.core.ShellNews) {
+    match move news {
+        .Text { run,data } => if run == a.terminal.run {
+            let before = a.terminal.screen.history.len()
+            a.terminal.screen.write(data.view_of())
+            // Someone reading older output keeps their place.
+            if a.terminal.back > 0 { a.terminal.back = std.num.min(a.terminal.back+a.terminal.screen.history.len().saturating_sub(before),a.terminal.screen.history.len()) }
+            let answer = std.mem.replace(mut a.terminal.screen.replies,"")
+            if answer != "" && a.terminal.live { a.terminal.asks.push(.Bytes(move answer)) }
+        }
+        .Ended { run } => if run == a.terminal.run { a.terminal.live = false }
+        .Failed { run,why } => if run == a.terminal.run { a.terminal.live = false; a.terminal.problem = move why }
+    }
+}

@@ -1,0 +1,239 @@
+namespace lizard
+
+priv fn settings(a: App, mut v: ui.View<Msg>,w: f32) {
+    if a.hook is .Some(file) { hook_reader(a,mut v,file); return }
+    if a.rules is .Some(book) { rule_panel(a,mut v,w,book); return }
+    if a.lfs.inventory is .Some(inv) { lfs_panel(a,mut v,w,inv); return }
+    let p = a.workspace.preferences
+    v.col("settings", ui.Box { h: .Fill, gap: 13.0, pad: ui.Insets.all(20.0) }) { mut v =>
+        v.row("heading", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            headline(mut v, a.translate("Settings"))
+            if a.read_only { badge(mut v, "ephemeral", a.translate("This window only"), GOLD) }
+            v.space()
+            quiet(mut v, "close", a.translate("Done"), .Cancel)
+        }
+        rule(mut v, "line", false)
+        v.scroll("prefs", ui.Box { h: .Fill, gap: 9.0 }) { mut v =>
+            if !a.read_only {
+                v.row("account",ui.Box { align: .Center, h: .Fixed(36.0) }) { mut v =>
+                    txt(mut v,"label","GitHub",13.0,INK)
+                    v.space()
+                    button(mut v,"sign-in",if a.account == "" { a.translate("Sign in…") } else { a.account.clone() },.Account,false)
+                }
+                rule(mut v,"account-end",false)
+            }
+            v.row("repo",ui.Box { h: .Fixed(34.0), align: .Center }) { mut v =>
+                txt(mut v,"label",a.translate("Repository"),13.0,SOFT)
+                v.space()
+                quiet(mut v,"configuration",if a.config.is_some() { a.translate("Hide details") } else { a.translate("Git configuration…") },.Configuration)
+            }
+            if !a.read_only { fetch_choice(a,mut v,w) }
+            if a.config is .Some(info) {
+                if !a.read_only {
+                    for k in [lizard.core.ConfigKey.Name,.Email,.Signing,.Pull,.Push] {
+                        let value = info.value(k)
+                        v.row(k.key(),ui.Box { align: .Center,gap: 10.0,h: .Fixed(31.0) }) { mut v =>
+                            txt(mut v,"label",a.translate(k.title()),12.5,INK)
+                            v.space()
+                            txt(mut v,"value",if value=="" { a.translate("Inherited") } else { fit(mut v,value,v.width()*0.18,12.0,ui.FACE_MEDIUM) },12.0,SOFT)
+                            quiet(mut v,"change",a.translate("Edit…"),.Choose(.Configure(k)))
+                            v.describe(0,"${a.translate("Edit…")} ${a.translate(k.title())}")
+                        }
+                    }
+                }
+                for i in 0..info.options.len() {
+                    let item = info.options[i]
+                    if !a.read_only && item.key!="user.signingkey" && item.key!="gpg.format" { continue }
+                    v.text_box("config$i","${item.key}   ${item.value}",.Fill,.Hug,font(mut v,12.0,INK,ui.FACE_MONO))
+                }
+                v.row("ignore",ui.Box { h: .Fixed(32.0),align: .Center }) { mut v =>
+                    txt(mut v,"title",a.translate("Ignored files"),13.0,INK)
+                    v.space()
+                    quiet(mut v,"rules",".gitignore…",.Rules(.Open(.Ignore)))
+                }
+                hook_settings(a,mut v,info.hooks)
+                v.row("lfs",ui.Box { h: .Fixed(34.0),align: .Center,gap: 8.0 }) { mut v =>
+                    txt(mut v,"label","Git LFS",13.0,INK)
+                    if w>445.0 { badge(mut v,"state",if info.lfs { a.translate("Local cache") } else { a.translate("No cache") },SOFT) }
+                    v.space()
+                    quiet(mut v,"patterns",a.translate("Patterns…"),.Rules(.Open(.Track)))
+                    quiet(mut v,"inventory",a.translate("Browse files…"),.Lfs(.Refresh))
+                }
+                let modules = a.translate("Submodules")
+                v.row("module-head",ui.Box {h:.Fixed(34.0),align:.Center}) { mut v =>
+                    txt(mut v,"modules",if info.count > 100 { "$modules   100 ${a.translate("of")} ${info.count}" } else { "$modules   ${info.count}" },13.0,INK)
+                    v.space()
+                    if !a.read_only { quiet(mut v,"add","Add submodule…",.Submodule(.Add)) }
+                }
+                for n in 0..info.modules.len() {
+                    let module = info.modules[n]
+                    v.row("module$n",ui.Box { h: .Fixed(34.0),align: .Center,gap: 9.0,pad: ui.Insets.xy(9.0,0.0),style: clickable(mut v,false,7.0) }) { mut v =>
+                        v.on_click(.Submodule(.Inspect(module.key.clone())))
+                        mono(mut v,"oid",module.value,11.5,ACCENT)
+                        txt(mut v,"path",fit(mut v,module.key,v.width()*0.2,12.5,ui.FACE_MEDIUM),12.5,INK)
+                        v.space()
+                        txt(mut v,"open",a.translate("Inspect  ›"),12.0,SOFT)
+                    }
+                }
+                if !a.read_only {
+                    group(mut v,"maint",a.translate("Maintenance"))
+                    let kinds: Vec<lizard.core.MaintKind> = [.Gc,.CommitGraph,.PruneRemotes,.PruneWorktrees,.Fsck]
+                    for n in 0..kinds.len() {
+                        let kind = kinds[n]
+                        if kind == .PruneRemotes && !a.repo.remotes.contains("origin") { continue }
+                        v.row("maint$n",ui.Box { h: .Fixed(44.0),align: .Center,gap: 10.0 }) { mut v =>
+                            v.col("words",ui.Box { w: .Fill,gap: 2.0 }) { mut v =>
+                                txt(mut v,"title",a.translate(kind.title()),13.0,INK)
+                                txt(mut v,"note",fit(mut v,a.translate(kind.note()),w-150.0,11.5,ui.FACE_MEDIUM),11.5,DIM)
+                            }
+                            quiet(mut v,"run",a.translate("Review…"),.Maint(kind))
+                            v.describe(0,a.translate(kind.title()))
+                        }
+                    }
+                }
+                rule(mut v,"end-config",false)
+            }
+            group(mut v,"look",a.translate("Appearance"))
+            v.row("appearance",ui.Box { h: .Fixed(34.0), align: .Center }) { mut v =>
+                txt(mut v,"title",a.translate("Theme"),13.0,INK)
+                v.space()
+                let st = v.style(ui.Style { radius: 8.0, bg: .Some(color(HOVER)) })
+                v.row("choices",ui.Box { w: .Hug, gap: 2.0, pad: ui.Insets.all(3.0), style: st }) { mut v =>
+                    theme_choice(a,mut v,.Violet,"Violet",0xaaa2ff)
+                    theme_choice(a,mut v,.Crimson,"Crimson",0xfb4356)
+                    theme_choice(a,mut v,.Light,"Light",0xffd27a)
+                }
+            }
+            if std.os.target_os() == 1 { preference_switch(a,mut v,9,a.translate("Match system appearance"),p.system,w) }
+            preference_switch(a,mut v,5,a.translate("High contrast"),p.contrast,w)
+            preference_switch(a,mut v,8,a.translate("Reduce motion"),p.reduce_motion,w)
+            preference_switch(a,mut v,6,a.translate("Português · interface"),p.portuguese,w)
+            group(mut v,"tree",a.translate("History"))
+            preference_modes(a,mut v,0,"Commit rows","Details","Compact",a.workspace.compact)
+            preference_switch(a,mut v,7,a.translate("Avatars on graph"),p.graph_avatars,w)
+            preference_switch(a,mut v,10,a.translate("Gecko on the current commit"),p.gecko,w)
+            preference_switch(a,mut v,4,a.translate("Activity calendar"),p.shows_calendar(),w)
+            group(mut v,"diffs",a.translate("Diffs and files"))
+            preference_modes(a,mut v,1,"Diff layout","Unified","Split",a.split)
+            preference_switch(a,mut v,2,a.translate("Syntax colors"),p.syntax,w)
+            preference_switch(a,mut v,3,a.translate("Check for external edits"),p.watch,w)
+            if std.os.target_os() == 1 {
+                app_choice(a,mut v,"editor","Editor",false)
+                app_choice(a,mut v,"terminal","Terminal",true)
+            }
+            rule(mut v, "divider", false)
+            v.row("keys",ui.Box { align: .Center,h: .Fixed(38.0) }) { mut v =>
+                txt(mut v,"title",a.translate("Keyboard shortcuts"),14.0,INK)
+                v.space()
+                button(mut v,"edit",a.translate("Customize…"),.KeyboardHelp,false)
+            }
+        }
+    }
+}
+
+priv fn app_choice(a: App, mut v: ui.View<Msg>, key: str, title: str, terminal: bool) {
+    let chosen = if terminal { a.workspace.preferences.terminal.clone() } else { a.workspace.preferences.editor.clone() }
+    v.row(key,ui.Box { h: .Fixed(34.0),align: .Center }) { mut v =>
+        txt(mut v,"label",a.translate(title),13.0,INK)
+        v.space()
+        let style = v.style(ui.Style { radius: 7.0,bg: .Some(color(BUTTON)),hover_bg: .Some(color(BUTTON_HOVER)) })
+        v.row("choose",ui.Box { w: .Hug,h: .Fixed(28.0),align: .Center,gap: 7.0,pad: ui.Insets.xy(10.0,0.0),style }) { mut v =>
+            txt(mut v,"name",if chosen == "" { a.translate("Automatic") } else { chosen.clone() },12.0,INK)
+            txt(mut v,"arrow","⌄",11.0,DIM)
+        }
+        v.on_input() { move e =>
+            if e.kind is .Down { .. } { .Send(.OpenContextMenu(ContextMenu { target: .Apps(terminal),x: e.rect.x+e.rect.w-248.0,y: e.rect.y+e.rect.h+4.0 })) } else { .Pass }
+        }
+        v.describe(0,a.translate(title))
+    }
+}
+
+priv fn group(mut v: ui.View<Msg>, key: str, title: str) {
+    v.row(key,ui.Box { h: .Fixed(34.0),align: .End,pad: ui.Insets { bottom: 5.0 } }) { mut v =>
+        v.text("title",title,font(mut v,12.0,DIM,ui.FACE_SEMIBOLD))
+        v.describe_heading()
+    }
+    rule(mut v,"$key-line",false)
+}
+
+priv fn preference_modes(a: App, mut v: ui.View<Msg>, i: u64, title: str, first: str, second: str, active: bool) {
+    v.row("opt$i", ui.Box { h: .Fixed(34.0), align: .Center }) { mut v =>
+        txt(mut v, "label", a.translate(title), 13.0, INK)
+        v.space()
+        let st = v.style(ui.Style { radius: 8.0, bg: .Some(color(HOVER)) })
+        v.row("modes",ui.Box { w: .Hug, pad: ui.Insets.all(3.0), style: st }) { mut v =>
+            mode(mut v,"left",a.translate(first),!active,i)
+            mode(mut v,"right",a.translate(second),active,i)
+        }
+    }
+}
+
+priv fn mode(mut v: ui.View<Msg>, key: str, title: str, active: bool, i: u64) {
+    let style = v.style(ui.Style { radius: 6.0,bg: .Some(color(if active { SELECTED } else { HOVER })),
+        color: .Some(color(if active { INK } else { SOFT })),hover_bg: .Some(color(if active { SELECTED_HOVER } else { BUTTON_HOVER })),
+        font: ui.Font.sized(12.0,ui.FACE_MEDIUM),pad: ui.Insets.xy(3.0,4.0),text_align: .Some(.Center) })
+    v.button_box(key,title,.Fixed(75.0),.Fixed(26.0),style,.SetMode(i,key=="right"))
+    v.describe(if active { ui.SELECTED } else { 0u8 },title)
+}
+
+// The visible title and track form one keyboard and accessibility target.
+priv fn preference_switch(a: App,mut v: ui.View<Msg>, i: u64, title: str, on: bool,w: f32) {
+    v.stack("opt$i",ui.Box { w: .Fill, h: .Fixed(34.0) }) { mut v =>
+        v.row("indicator",ui.Box { w: .Fill,h: .Fill,align: .Center,gap: 10.0,pad: ui.Insets.xy(4.0,0.0) }) { mut v =>
+            v.space()
+            if i == 3 && on && w>410.0 { txt(mut v,"freq",a.translate("Every 10 seconds"),11.5,DIM) }
+            let bg = v.style(ui.Style { radius: 9.0, bg: .Some(color(if on { PRIMARY } else { BUTTON_HOVER })) })
+            let thumb = v.style(ui.Style { radius: 7.0, bg: .Some(color(if on { ON_PRIMARY } else { SOFT })), animate: true, transition: .Curve(ui.motion.Spring { duration: 0.18, bounce: 0.0 }) })
+            v.row("track",ui.Box { w: .Fixed(32.0), h: .Fixed(18.0), align: .Center, pad: ui.Insets.all(2.0), style: bg }) { mut v =>
+                if on { v.space() }
+                v.rect("dot",ui.Box { w: .Fixed(14.0), h: .Fixed(14.0), style: thumb })
+            }
+        }
+        v.decorative()
+        let style = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(ui.Color.from_rgb(INK,0.05)), radius: 6.0,
+            color: .Some(color(INK)), font: ui.Font.sized(13.0,ui.FACE_MEDIUM), text_align: .Some(.Left), pad: ui.Insets.xy(0.0,4.0) })
+        v.button_box("switch",title,.Fill,.Fill,style,.Option(i))
+        v.describe_switch(on)
+    }
+}
+
+priv fn theme_choice(a: App, mut v: ui.View<Msg>, choice: lizard.core.Theme, name: str, swatch: u32) {
+    let active = a.theme() == choice
+    let label = a.translate(name)
+    let face = ui.Font.sized(12.0,ui.FACE_MEDIUM)
+    let margin = (92.0-17.0-v.measure_text(label,face))*0.5
+    let st = v.style(ui.Style { radius: 6.0, bg: .Some(color(if active { SELECTED } else { HOVER })),
+        hover_bg: .Some(color(if active { SELECTED } else { BUTTON_HOVER })), color: .Some(color(if active { INK } else { SOFT })),
+        pad: ui.Insets { left: margin+17.0, right: margin, top: 6.0, bottom: 6.0, specified: true }, text_align: .Some(.Center), font: face })
+    v.stack(name,ui.Box { w: .Fixed(92.0), h: .Fixed(27.0) }) { mut v =>
+        v.button_box("choose",label,.Fill,.Fill,st,.Theme(choice))
+        v.describe(if active { ui.SELECTED } else { 0u8 },label)
+        v.row("sample",ui.Box { w: .Fill,h: .Fill,align: .Center,pad: ui.Insets.xy(margin,0.0) }) { mut v =>
+            let ink = v.style(ui.Style { radius: 5.0, bg: .Some(color(swatch)) })
+            v.rect("dot",ui.Box { w: .Fixed(10.0),h: .Fixed(10.0),style: ink })
+        }
+        v.decorative()
+    }
+}
+
+priv fn fetch_choice(a: App, mut v: ui.View<Msg>, w: f32) {
+    let every = a.workspace.preferences.fetch_every
+    v.row("fetch",ui.Box { h: .Fixed(34.0),align: .Center }) { mut v =>
+        txt(mut v,"label",a.translate(if w > 445.0 { "Fetch in the background" } else { "Auto fetch" }),13.0,INK)
+        v.space()
+        let st = v.style(ui.Style { radius: 8.0,bg: .Some(color(HOVER)) })
+        v.row("minutes",ui.Box { w: .Hug,pad: ui.Insets.all(3.0),style: st }) { mut v =>
+            for n in lizard.core.FETCH_MINUTES {
+                let active = n == every
+                let style = v.style(ui.Style { radius: 6.0,bg: .Some(color(if active { SELECTED } else { HOVER })),
+                    color: .Some(color(if active { INK } else { SOFT })),hover_bg: .Some(color(if active { SELECTED_HOVER } else { BUTTON_HOVER })),
+                    font: ui.Font.sized(12.0,ui.FACE_MEDIUM),pad: ui.Insets.xy(3.0,4.0),text_align: .Some(.Center) })
+                v.button_box("m$n",if n == 0 { a.translate("Off") } else { "$n min" },.Fixed(56.0),.Fixed(26.0),style,.FetchEvery(n))
+                v.describe(if active { ui.SELECTED } else { 0u8 },if n == 0 { "${a.translate("Fetch in the background")}: ${a.translate("Off")}" } else { "${a.translate("Fetch in the background")}: $n min" })
+            }
+        }
+    }
+    if every > 0 && a.fetcher.refused {
+        v.text_box("paused",a.translate("Paused because the server refused access. Fetch once from Sync to resume."),.Fill,.Hug,font(mut v,12.0,GOLD,ui.FACE_MEDIUM))
+    }
+}

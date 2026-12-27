@@ -1,0 +1,56 @@
+namespace lizard.core
+
+test "hosted requests have provider-specific creation and single inline comments" {
+    for project in ["gitlab.com:org/team/repo","bitbucket.org:org/repo","dev.azure.com:org/project/_git/repo"] {
+        let d=destination(project)
+        let q=Proposal { project:project.clone(),source:"feature/a",target:"main",tip:"tip",base:"base",title:"Quoted \"title\"" }
+        let p=Publication { proposal:q.clone(),body:"Message" }
+        assert std.json.Cursor.new(p.payload()).field("title")?.as_str()?==q.title
+        assert p.endpoint().starts_with("https://") && !p.endpoint().contains("state=")
+        assert d.branch_endpoint(q.source).contains("feature%2Fa")
+        p.draft=true
+        assert (p.payload()!="")==d.can_draft()
+        p.draft=false
+        p.number=2
+        p.body=""
+        p.start="target"
+        p.include_notes=true
+        p.comments=[InlineComment { path:"x",line:5,side:"RIGHT",body:"hidden" },InlineComment { path:"lib/one",line:7,side:"LEFT",body:"old" }]
+        p.note_index=1
+        let raw=p.payload()
+        assert !raw.contains("hidden") && raw.contains("old")
+        let doc=std.json.Cursor.new(raw)
+        if d.host=="gitlab.com" {
+            let pos=doc.field("position")?
+            assert pos.u64_or("old_line",0)?==7 && pos.str_or("start_sha","")?=="target"
+            assert p.endpoint().ends_with("/2/discussions")
+        } else if d.host=="bitbucket.org" {
+            assert doc.field("inline")?.u64_or("from",0)?==7 && p.endpoint().ends_with("/2/comments")
+        } else {
+            assert doc.field("threadContext")?.field("leftFileStart")?.u64_or("line",0)?==7
+            assert p.endpoint().ends_with("/2/threads?api-version=7.1")
+        }
+        p.verdict=.Approve
+        assert p.payload()==""
+        p.include_notes=false
+        assert (p.payload()!="")==d.can_approve()
+    }
+}
+
+test "hosted discussion links use trusted IDs for replies and thread states" {
+    let gh=read_posts("[{\"id\":8,\"in_reply_to_id\":3,\"user\":{\"login\":\"A\"},\"body\":\"line\",\"path\":\"x\",\"line\":5}]","github.com",false)?.posts
+    assert gh[0].nested && gh[0].line==5
+    let p=Publication { proposal:Proposal { project:"org/repo",source:"f",target:"m",tip:"tip",base:"base" },number:3,thread:.Some(gh[0].clone()),body:"Reply" }
+    assert p.endpoint().ends_with("/3/comments/3/replies") && p.payload()=="{\"body\":\"Reply\"}"
+    let bb=read_posts("{\"values\":[{\"id\":4,\"user\":{},\"inline\":{\"from\":9,\"path\":\"x\"},\"content\":{\"raw\":\"note\"}}]}","bitbucket.org",false)?.posts
+    p.proposal.project="bitbucket.org:org/repo"
+    p.thread=.Some(bb[0].clone())
+    assert std.json.Cursor.new(p.payload()).field("parent")?.u64_or("id",0)?==4 && bb[0].line==9
+    let az=read_posts("{\"value\":[{\"id\":2,\"status\":\"fixed\",\"comments\":[{\"author\":{},\"content\":\"topic\",\"id\":7}]}]}","dev.azure.com",false)?.posts
+    p.proposal.project="dev.azure.com:a/b/_git/c"
+    p.thread=.Some(az[0].clone())
+    assert p.endpoint().contains("/threads/2/comments?") && p.payload().contains("\"parentCommentId\":7")
+    p.toggle=true
+    p.body=""
+    assert p.method()=="PATCH" && p.payload()=="{\"status\":\"active\"}"
+}

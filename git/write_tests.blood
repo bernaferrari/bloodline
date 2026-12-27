@@ -1,0 +1,67 @@
+namespace lizard.git
+
+test "quick_apply stages and commits over 100 files and lifts blocking ceilings" {
+    provide { std.sys.Host, Always } {
+        std.r#test.with_temp_dir("wave1-batch") { root =>
+            let _ = run(root, ["init", "-b", "main"])?
+            let _ = run(root, ["config", "--local", "user.name", "Ada"])?
+            let _ = run(root, ["config", "--local", "user.email", "ada@example.invalid"])?
+            let paths: Vec<str> = []
+            for i in 0..120u64 {
+                let name = "file_$i.txt"
+                std.sys.write_text("$root/$name", "line $i\n")?
+                paths.push(name)
+            }
+            let _ = quick_apply(root, "", "main", .Batch { paths, reverse: false }, false)?
+            let status_after = run(root, ["status", "--porcelain=v1"])?
+            assert status_after.lines().len() == 120
+            let _ = quick_apply(root, "", "main", .Record(lizard.core.Draft { subject: "Add 120 files" }), false)?
+            assert run(root, ["status", "--porcelain=v1"])? == ""
+            let count = line(root, ["rev-list", "--count", "HEAD"])?
+            assert count == "1"
+        }?
+    }
+}
+
+test "CommitAll stages everything and rolls back index when hook rejects commit" {
+    provide { std.sys.Host, Always } {
+        std.r#test.with_temp_dir("wave1-commitall") { root =>
+            let _ = run(root, ["init", "-b", "main"])?
+            let _ = run(root, ["config", "--local", "user.name", "Ada"])?
+            let _ = run(root, ["config", "--local", "user.email", "ada@example.invalid"])?
+            std.sys.write_text("$root/a.txt", "first\n")?
+            let _ = quick_apply(root, "", "main", .CommitAll(lizard.core.Draft { subject: "Initial" }), false)?
+            let head = line(root, ["rev-parse", "HEAD"])?
+            std.sys.write_text("$root/a.txt", "second\n")?
+            std.sys.write_text("$root/b.txt", "new\n")?
+            let hook = "$root/.git/hooks/pre-commit"
+            {
+                let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(hook), .ReadWriteCreateNew, 448u32)?
+                defer std.sys.Fs.close_quiet(move fd)
+                std.sys.Fs.write_all(fd, "#!/bin/sh\nexit 1\n")?
+            }
+            let failed = try quick_apply(root, head, "main", .CommitAll(lizard.core.Draft { subject: "Blocked" }), false)
+            assert failed.is_err()
+            assert run(root, ["diff", "--cached", "--name-only"])? == ""
+            let _ = std.sys.Fs.remove(hook)?
+            let _ = quick_apply(root, head, "main", .CommitAll(lizard.core.Draft { subject: "Unblocked" }), false)?
+            assert run(root, ["status", "--porcelain=v1"])? == ""
+            assert line(root, ["rev-list", "--count", "HEAD"])? == "2"
+        }?
+    }
+}
+
+test "missing commit identity reports sentinel and save_identity repairs it" {
+    provide { std.sys.Host, Always } {
+        std.r#test.with_temp_dir("wave1-identity") { root =>
+            let _ = run(root, ["init", "-b", "main"])?
+            std.sys.write_text("$root/a.txt", "hi\n")?
+            let res = try plan(root, "", "main", .CommitAll(lizard.core.Draft { subject: "First" }))
+            let err_msg = match res { .Err(Problem { message }) => message.clone(), .Ok(_) => "" }
+            assert err_msg.starts_with("MISSING_IDENTITY:")
+            save_identity(root, "Ada Lovelace", "ada@example.org", false)?
+            let _ = quick_apply(root, "", "main", .CommitAll(lizard.core.Draft { subject: "First" }), false)?
+            assert line(root, ["log", "-1", "--format=%an <%ae>"])? == "Ada Lovelace <ada@example.org>"
+        }?
+    }
+}

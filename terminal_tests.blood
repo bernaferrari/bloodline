@@ -1,0 +1,110 @@
+namespace lizard
+
+priv fn say(mut a: App, text: str) {
+    let data: Vec<u8> = []
+    for b in std.bytes.of_str(text) { data.push(b) }
+    a.shell_news(.Text { run: a.terminal.run,data: move data })
+}
+
+test "the terminal opens on its own, starts once its size is known and leaves room for the list" {
+    let a = sample()
+    let full = a.body_height(860.0)
+    a.locked = true
+    a.act(.Terminal(.Toggle))
+    assert a.terminal.open && a.terminal.asks.is_empty() && a.body_height(860.0) < full
+    let scene = ui.Scene.open<Msg>(16384,1440.0,860.0)
+    let sh = ui.FakeShell {}
+    let _ = scene.step_with(a,mut sh,ui.OutlineText {},draw)
+    assert a.measure_terminal(scene)
+    assert a.terminal.live && a.terminal.asks.len() == 1 && a.terminal.asks[0] is .Start { .. }
+    assert a.terminal.screen.cols > 60 && a.terminal.screen.rows >= 8
+    assert !a.measure_terminal(scene)
+    a.act(.Terminal(.Tall))
+    scene.invalidate()
+    let _ = scene.step_with(a,mut sh,ui.OutlineText {},draw)
+    assert a.measure_terminal(scene) && a.terminal.asks[1] is .Resize { .. }
+    // Hiding keeps the shell. Ending stops it.
+    a.act(.Terminal(.Toggle))
+    assert !a.terminal.open && a.terminal.live && a.body_height(860.0) == full
+    a.act(.Terminal(.End))
+    assert !a.terminal.live && a.terminal.asks[2] is .Stop
+    let viewer = sample()
+    viewer.read_only = true
+    viewer.act(.Terminal(.Toggle))
+    assert !viewer.terminal.open
+}
+
+test "keys go to the shell, commands stay with the window, and late output of an old shell is dropped" {
+    let a = sample()
+    a.act(.Terminal(.Toggle))
+    let _ = a.fit_terminal(720.0,320.0,7.2)
+    a.terminal.asks.clear()
+    let scene = ui.Scene.open<Msg>(16384,1440.0,860.0)
+    let sh = ui.FakeShell {}
+    let _ = scene.step_with(a,mut sh,ui.OutlineText {},draw)
+    a.act(.Terminal(.Toggle))
+    scene.input_with(mut a,.Key { key: .Char { ch: '`' },mods: terminal_toggle(std.os.target_os() == 1) },draw,update)
+    assert a.terminal.open && scene.focused() == terminal_grid()
+    for input in [ui.Input.Commit { text: "ls" },ui.Input.Key { key: .Enter },ui.Input.Key { key: .Escape },ui.Input.Key { key: .Up },ui.Input.Key { key: .Char { ch: 'c' },mods: terminal_toggle(std.os.target_os() == 1) }] {
+        scene.input_with(mut a,input,draw,update)
+    }
+    let sent = ""
+    for ask in a.terminal.asks { if ask is .Bytes(text) { sent.push(text) } }
+    assert sent == "ls\r\x1b\x1b[A\x03"
+    scene.input_with(mut a,.Key { key: .Char { ch: '`' },mods: terminal_toggle(std.os.target_os() == 1) },draw,update)
+    assert !a.terminal.open
+    a.act(.Terminal(.Toggle))
+    a.shell_news(.Text { run: a.terminal.run+9,data: [65u8] })
+    assert a.terminal.screen.text(0,0,1) == " "
+    say(mut a,"\x1b[6n")
+    assert a.terminal.asks[a.terminal.asks.len()-1] is .Bytes(text) && text == "\x1b[1;1R"
+    a.shell_news(.Ended { run: a.terminal.run })
+    let run = a.terminal.run
+    a.act(.Terminal(.Press { press: .Enter,ctrl: false,alt: false,shift: false }))
+    assert a.terminal.starting && a.terminal.run == run+1
+}
+
+test "the wheel reads history, new output keeps the place, and a drag copies" {
+    let a = sample()
+    a.act(.Terminal(.Toggle))
+    let _ = a.fit_terminal(720.0,160.0,7.2)
+    for i in 0..60u64 { say(mut a,"line $i\r\n") }
+    let scene = ui.Scene.open<Msg>(16384,1440.0,860.0)
+    let sh = ui.FakeShell {}
+    let _ = scene.step_with(a,mut sh,ui.OutlineText {},draw)
+    let .Some(r) = scene.rect_of(terminal_grid()) else { assert false; return }
+    scene.input_with(mut a,.Wheel { x: r.x+60.0,y: r.y+30.0,dx: 0.0,dy: -64.0 },draw,update)
+    let back = a.terminal.back
+    assert back > 0
+    say(mut a,"more\r\nmore\r\n")
+    assert a.terminal.back == back+2
+    a.act(.Terminal(.Mark(lizard.core.Spot { line: 3,x: 0 },true)))
+    a.act(.Terminal(.Mark(lizard.core.Spot { line: 4,x: 5 },false)))
+    a.act(.Terminal(.Release))
+    a.act(.Terminal(.Copy))
+    assert a.copy == "line 3\nline 4"
+    a.act(.Terminal(.Text("x")))
+    assert a.terminal.back == 0 && a.terminal.mark.is_none()
+}
+
+test "control reaches the program on every system, and copy has its own chord" {
+    let c = ui.KeyIn.Char { ch: 'c' }
+    assert shell_chord(c,ui.Mods { ctrl: true },true) == .Control && shell_chord(c,ui.Mods { cmd: true },true) == .Copy
+    assert shell_chord(c,ui.Mods { cmd: true },false) == .Control && shell_chord(c,ui.Mods { cmd: true,shift: true },false) == .Copy
+    assert shell_chord(.Char { ch: 'V' },ui.Mods { cmd: true,shift: true },false) == .Paste
+    assert shell_chord(.Char { ch: 'k' },ui.Mods { cmd: true },true) == .Window && shell_chord(.Up,ui.Mods {},false) == .Plain
+    assert shell_chord(.Char { ch: '`' },terminal_toggle(false),false) == .Window
+}
+
+test "a letter also shows and hides the terminal, from inside it too" {
+    let a = sample()
+    let scene = ui.Scene.open<Msg>(4096,1440.0,860.0)
+    let sh = ui.FakeShell {}
+    let _ = scene.step_with(a,mut sh,ui.OutlineText {},draw)
+    let j = ui.Input.Key { key: .Char { ch: 'j' },mods: ui.Mods { cmd: true,shift: true } }
+    scene.input_with(mut a,j,draw,update)
+    assert a.terminal.open
+    let _ = scene.step_with(a,mut sh,ui.OutlineText {},draw)
+    scene.input_with(mut a,j,draw,update)
+    assert !a.terminal.open
+}
