@@ -129,7 +129,7 @@ Bloodline grew out of Git Lizard, an earlier client, which is where the gecko an
 
 Bloodline is about 37,000 lines of Blood, tests included, in layers that don't reach into each other: pure logic in `core/`, Git in `git/`, drawing in `views/`. A script enforces it. If you want to read the code or add to it, start with [the architecture page](docs/ARCHITECTURE.md).
 
-The pictures here are drawn by the app itself from [an invented repository](scripts/demo.py). Only the window frame is added.
+The pictures here are drawn by the app itself from [an invented repository](app/scripts/demo.py). Only the window frame is added.
 
 ## License
 
