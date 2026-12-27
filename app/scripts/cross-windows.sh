@@ -48,7 +48,7 @@ for name in lizard gg; do
             -lgdi32 -lshlwapi -lshell32 -luuid -lcomdlg32 -lcomctl32 -ladvapi32
     )
 done
-cp -f "$tmp/gg.exe" "$tmp/lizard.exe" assets/bloodline.ico LICENSE out/
+cp -f "$tmp/gg.exe" "$tmp/lizard.exe" assets/bloodline.ico ../LICENSE out/
 node scripts/windows-icon.cjs
 (cd out && zip -q -X "$tmp/windows.zip" gg.exe lizard.exe bloodline.ico LICENSE)
 cp -f "$tmp/windows.zip" out/

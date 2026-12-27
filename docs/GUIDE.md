@@ -68,6 +68,8 @@ The macOS Metal material loads only when first opening Orbit. Pause flow stops a
 
 ### Inspection CLI
 
+Run these in the `app/` folder.
+
 ```sh
 blood build lizard.cli.main -o out/gg
 out/gg status .. --json

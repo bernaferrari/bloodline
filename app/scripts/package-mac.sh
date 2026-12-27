@@ -10,7 +10,7 @@ blood build -o "$app/Contents/MacOS/lizard"
 blood build lizard.cli.main -o "$app/Contents/MacOS/gg"
 # A previous local build may contain obsolete native helper programs.
 rm -f "$app/Contents/MacOS/lizard-summary" "$app/Contents/MacOS/lizard-askpass"
-cp -f LICENSE "$app/Contents/Resources/LICENSE"
+cp -f ../LICENSE "$app/Contents/Resources/LICENSE"
 iconset=$(mktemp -d)/Bloodline.iconset
 mkdir -p "$iconset"
 for size in 16 32 128 256 512; do

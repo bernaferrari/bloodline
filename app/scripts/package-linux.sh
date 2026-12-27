@@ -25,7 +25,7 @@ fi
 mkdir -p "$tmp/dist/lib"
 cp -f "$BLOOD_WGPU_DIR/lib/libwgpu_native.so" "$tmp/dist/lib/"
 cp -f VERSION out/lizard out/gg assets/bloodline.svg assets/bloodline.desktop "$tmp/dist/"
-cp -f LICENSE "$tmp/dist/"
+cp -f ../LICENSE "$tmp/dist/"
 ln -s lizard "$tmp/dist/bloodline"
 unset LD_LIBRARY_PATH
 ldd "$tmp/dist/lizard" | grep -F "libwgpu_native.so => $tmp/dist/lib/libwgpu_native.so" >/dev/null

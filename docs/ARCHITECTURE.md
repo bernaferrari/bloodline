@@ -2,6 +2,8 @@
 
 How the code is organised, how to add to it, and where its limits are. User features are in the [guide](GUIDE.md).
 
+Every path and command on this page is relative to the `app/` folder.
+
 ## Ownership and data flow
 
 | Boundary | Responsibility |
@@ -59,7 +61,7 @@ History starts at 200 commits and adds 400 per page. Git walks with an offset an
 
 ## App icon
 
-[The editable SVG](../assets/bloodline.svg) is the source for all three desktop targets. The macOS packager builds the ICNS from the PNG. To regenerate the PNG and Windows ICO locally, run
+[The editable SVG](../app/assets/bloodline.svg) is the source for all three desktop targets. The macOS packager builds the ICNS from the PNG. To regenerate the PNG and Windows ICO locally, run
 
 ```sh
 tools="$(mktemp -d)"
